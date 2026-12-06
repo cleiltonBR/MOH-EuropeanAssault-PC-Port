@@ -23,8 +23,13 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeStatus(): String
@@ -177,6 +182,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             text = "COMPARTILHAR LOGS"
             setOnClickListener { shareDiagnostics() }
         }
+        val shareLogsZipButton = Button(this).apply {
+            text = "COMPARTILHAR LOG (ZIP)"
+            setOnClickListener { shareDiagnosticsZip() }
+        }
         val autopilotButton = Button(this).apply {
             text = "AUTOPILOT: TÍTULO → MENU"
             setOnClickListener {
@@ -204,6 +213,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         actions.addView(startButton)
         actions.addView(importButton)
         actions.addView(shareLogsButton)
+        actions.addView(shareLogsZipButton)
         actions.addView(autopilotButton)
         root.addView(actions, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
@@ -487,6 +497,89 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             appendLocalLog("Diagnostics share failed: " + android.util.Log.getStackTraceString(e))
             Toast.makeText(this, "Não foi possível abrir o compartilhamento: ${e.message}", Toast.LENGTH_LONG).show()
         }
+    }
+
+    // Shares the FULL diagnostic logs as a ZIP file. The text share above is
+    // capped at the last 48 KiB for Android Binder, which hides the early boot
+    // lines; the ZIP streams the complete files instead, so nothing is cut.
+    // The ZIP is written to cacheDir/shared-logs (the only path the
+    // FileProvider exposes) and sent with ACTION_SEND + a content URI — never
+    // through the clipboard, which is what truncated the shared text.
+    private fun shareDiagnosticsZip() {
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+        val zipName = "moh-android-log-$stamp.zip"
+        val shareDir = File(cacheDir, "shared-logs").apply { mkdirs() }
+        // Drop stale ZIPs so the shared directory never accumulates old logs.
+        shareDir.listFiles()?.forEach { if (it.name.endsWith(".zip")) it.delete() }
+        val zipFile = File(shareDir, zipName)
+        try {
+            val header = buildString {
+                append("Medal of Honor: European Assault - Android diagnostic report\n")
+                append("App version: 0.2.0-android-game-code-linked\n")
+                append("Log ZIP generated: ")
+                    .append(java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(java.util.Date())).append("\n")
+                append("Current session crash marker present: ")
+                    .append(File(filesDir, "moh-crash.marker").exists()).append("\n")
+                append("Previous session crash marker preserved: ")
+                    .append(File(filesDir, "moh-crash-previous.marker").exists()).append("\n\n")
+                append("Runtime status: captured from local files; native runtime intentionally not queried.\n")
+                append("Contents: the FULL runtime logs (no 48 KiB truncation), the dedicated\n")
+                append("native crash report, and the Android exit info, when present.\n")
+            }
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zip ->
+                zip.putNextEntry(ZipEntry("diagnostic-report.txt"))
+                zip.write(header.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                addFileToZip(zip, File(filesDir, "moh-runtime.log"), "moh-runtime.log")
+                addFileToZip(zip, File(filesDir, "moh-runtime-previous.log"), "moh-runtime-previous.log")
+                addFileToZip(zip, File(filesDir, "moh-crash-report.log"), "moh-crash-report.log")
+                addFileToZip(zip, File(filesDir, "moh-exit-info-previous.txt"), "moh-exit-info-previous.txt")
+                addFileToZip(zip, File(filesDir, "moh-crash.marker"), "moh-crash.marker")
+                addFileToZip(zip, File(filesDir, "moh-crash-previous.marker"), "moh-crash-previous.marker")
+            }
+        } catch (e: Exception) {
+            appendLocalLog("Diagnostics ZIP share failed to build: " + android.util.Log.getStackTraceString(e))
+            Toast.makeText(this, "Não foi possível criar o ZIP de logs: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        // The debug build appends ".debug" to the application ID, so the
+        // provider authority must come from packageName, not a literal.
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", zipFile)
+        } catch (e: Exception) {
+            appendLocalLog("Diagnostics ZIP share failed to resolve URI: " + android.util.Log.getStackTraceString(e))
+            Toast.makeText(this, "Não foi possível compartilhar o ZIP de logs: ${e.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_SUBJECT, "Medal of Honor Android - logs ($zipName)")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(send, "Compartilhar log (ZIP)"))
+            appendLocalLog("Diagnostics: shared log ZIP $zipName (${zipFile.length()} bytes)")
+        } catch (e: Throwable) {
+            appendLocalLog("Diagnostics ZIP share failed: " + android.util.Log.getStackTraceString(e))
+            Toast.makeText(this, "Não foi possível abrir o compartilhamento: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun addFileToZip(zip: ZipOutputStream, file: File, entryName: String) {
+        if (!file.isFile) return
+        zip.putNextEntry(ZipEntry(entryName))
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count <= 0) break
+                zip.write(buffer, 0, count)
+            }
+        }
+        zip.closeEntry()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
