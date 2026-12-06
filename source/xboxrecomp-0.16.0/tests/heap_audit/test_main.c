@@ -229,6 +229,53 @@ int main(void)
     check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
                               out, sizeof(out)) == 0, "bin 0 clean");
 
+    printf("case 12: flink self-link -- the 18:19 spin shape (round 10)\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1000u, HEAP_BASE + 0x1000u); /* n1 flink -> self */
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 1,
+          "self-link cycle detected");
+    check_contains(out, "bin 26", "cycle message names bin 26");
+    check_contains(out, "0x00002000",
+                   "cycle message names the cycle node (n1)");
+    check_contains(out, "len 1", "cycle length is 1");
+    check_contains(out, "spins here forever",
+                   "cycle message names the effect");
+
+    printf("case 13: 2-node flink cycle with zero headers -- the 18:19\n"
+           "  device shape (zero-size header AND a cycle)\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u, HEAP_BASE + 0x1000u); /* n2 -> n1: cycle */
+    w32(HEAP_BASE + 0x1000u - 8, 0); /* n1 header zeroed */
+    w32(HEAP_BASE + 0x1200u - 8, 0); /* n2 header zeroed */
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "zero-size header still detected");
+    check_contains(out, "zero-size block header", "message names it");
+    check_contains(out, "flink 0x00002200",
+                   "node dump prints the node's flink (n2)");
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 1,
+          "2-node cycle detected despite zero headers");
+    check_contains(out, "len 2", "cycle length is 2");
+
+    printf("case 14: clean heap -- no flink cycle\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 0,
+          "no cycle on clean heap");
+    check_contains(out, "no flink cycle", "clean cycle message");
+
+    printf("case 15: well-formed circular list is NOT a cycle\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 0,
+          "circular-to-head list is well-formed");
+
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

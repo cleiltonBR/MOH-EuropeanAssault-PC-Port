@@ -1,7 +1,7 @@
 /* heap_audit.c -- read-only auditors for the guest CRT heap's metadata.
- * See heap_audit.h for the round-8 background. Pure C11, no platform
- * dependencies: the heartbeat in native_entry.cpp passes heapMem32 as
- * the reader, the host test passes a fake heap. */
+ * See heap_audit.h for the round-8/round-10 background. Pure C11, no
+ * platform dependencies: the heartbeat in native_entry.cpp passes
+ * heapMem32 as the reader, the host test passes a fake heap. */
 #include "heap_audit.h"
 
 #include <stdio.h>
@@ -185,17 +185,25 @@ int moh_heap_audit_bins(moh_heap_read32_fn read, void* ctx,
                  total_nodes, heap_base);
         return 0;
     }
-    /* Dump the corrupt node's neighbours when readable: blink and header
-     * say whether the node looks like a genuine free block with one
-     * overwritten word, or like user data / a foreign struct. */
-    char node_dump[128] = {0};
+    /* Dump the corrupt node's neighbours when readable: flink, blink
+     * and header say whether the node looks like a genuine free block
+     * with one overwritten word, or like user data / a foreign struct.
+     * Round 10: the flink is printed too -- the 18:19 log's bin-26 line
+     * had blink and header but not the flink, and the flink is the word
+     * that decides whether the allocator spins on this node (a
+     * self-linked flink with a zero header loops forever at
+     * loc_001F2EE5 -> loc_001F2F10). */
+    char node_dump[160] = {0};
     if (first.node != 0) {
-        uint32_t blink = 0, header = 0;
+        uint32_t flink = 0, blink = 0, header = 0;
+        const int has_flink = read(first.node, &flink, ctx);
         const int has_blink = read(first.node + 4, &blink, ctx);
         const int has_header = read(first.node - 8, &header, ctx);
-        if (has_blink || has_header) {
-            snprintf(node_dump, sizeof(node_dump), " (node blink 0x%08X"
-                     " header 0x%08X%s%s)",
+        if (has_flink || has_blink || has_header) {
+            snprintf(node_dump, sizeof(node_dump), " (node flink 0x%08X%s"
+                     " blink 0x%08X header 0x%08X%s%s)",
+                     has_flink ? flink : 0,
+                     has_flink ? "" : " unreadable",
                      has_blink ? blink : 0, has_header ? header : 0,
                      has_blink ? "" : " blink unreadable",
                      has_header ? "" : " header unreadable");
@@ -304,4 +312,108 @@ int moh_heap_audit_slist(moh_heap_read32_fn read, void* ctx,
              "%s runaway list: >8192 nodes without NULL terminator"
              " (head slot 0x%08X)", what, head_slot_va);
     return 1;
+}
+
+/* One flink step for the cycle audit: read the flink at `node`, return
+ * 1 with *next set, or 0 when the chain leaves the heap window (bad
+ * link -- the bin auditor's job), is misaligned, or is unreadable. A
+ * step that lands on the bin head ends the chain well-formed. */
+static int cycle_step(moh_heap_read32_fn read, void* ctx, uint32_t node,
+                      uint32_t heap_base, uint32_t mapped_size,
+                      uint32_t* next)
+{
+    uint32_t v = 0;
+    if (!read(node, &v, ctx))
+        return 0;
+    if (!in_heap_range(v, heap_base, mapped_size) || (v & 7u))
+        return 0;
+    *next = v;
+    return 1;
+}
+
+int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
+                               uint32_t heap_base, uint32_t mapped_size,
+                               char* out, size_t out_len)
+{
+    for (int bin = 0; bin < 128; ++bin) {
+        const uint32_t head = heap_base + 0x180u + (uint32_t)bin * 8u;
+        uint32_t first = 0;
+        if (!read(head, &first, ctx))
+            continue; /* unreadable head: the bin auditor reports it */
+        if (first == head)
+            continue; /* empty bin */
+        if (!in_heap_range(first, heap_base, mapped_size) ||
+            (first & 7u))
+            continue; /* bad first flink: the bin auditor reports it */
+        /* Floyd on the flink chain, ignoring headers entirely. A step
+         * landing on the head ends the chain well-formed (circular by
+         * design); a step that fails ends it as not-a-cycle. */
+        uint32_t slow = first, fast = first;
+        int found = 0;
+        for (uint32_t steps = 0; steps < 8192 && !found; ++steps) {
+            uint32_t next_slow = 0, next_fast = 0;
+            if (!cycle_step(read, ctx, slow, heap_base, mapped_size,
+                            &next_slow))
+                break;
+            slow = next_slow;
+            if (slow == head)
+                break;
+            if (!cycle_step(read, ctx, fast, heap_base, mapped_size,
+                            &next_fast))
+                break;
+            fast = next_fast;
+            if (fast == head)
+                break;
+            if (!cycle_step(read, ctx, fast, heap_base, mapped_size,
+                            &next_fast))
+                break;
+            fast = next_fast;
+            if (fast == head)
+                break;
+            if (slow == fast)
+                found = 1;
+        }
+        if (!found)
+            continue;
+        /* Cycle entry (Floyd phase 2) and length. */
+        uint32_t entry = first, probe = slow;
+        while (entry != probe) {
+            uint32_t n1 = 0, n2 = 0;
+            if (!cycle_step(read, ctx, entry, heap_base, mapped_size,
+                            &n1) ||
+                !cycle_step(read, ctx, probe, heap_base, mapped_size,
+                            &n2))
+                break;
+            entry = n1;
+            probe = n2;
+        }
+        uint32_t len = 1;
+        uint32_t walk = entry;
+        while (len < 8192) {
+            uint32_t n = 0;
+            if (!cycle_step(read, ctx, walk, heap_base, mapped_size,
+                            &n))
+                break;
+            walk = n;
+            if (walk == entry)
+                break;
+            ++len;
+        }
+        /* Does the cycle contain the bin head? A cycle through the
+         * head is the allocator's own well-formed circle -- but the
+         * walk above already ended well-formed in that case, so a
+         * cycle found here never contains the head; report it plainly
+         * for the reader. */
+        snprintf(out, out_len,
+                 "[HEAP-CYCLE] bin %d flink cycle at node 0x%08X"
+                 " (len %u, head 0x%08X not in cycle) -- the allocator"
+                 " spins here forever (sub_001F2CC5 loc_001F2EE5 ->"
+                 " loc_001F2F10)",
+                 bin, entry, len, head);
+        return 1;
+    }
+    snprintf(out, out_len,
+             "[HEAP-CYCLE] no flink cycle in 128 bins (heap 0x%08X)",
+             heap_base);
+    return 0;
 }
