@@ -5,7 +5,8 @@
 #include <GLES3/gl3.h>
 #include "d3d8_xbox.h"
 #include "kernel.h"
-#include "xbox_memory_layout.h"
+#include "kernel/xbox_memory_layout.h"
+#include "apu/apu.h"
 #include "moh_android_input.h"
 #include "ohci.h"
 #include <atomic>
@@ -29,6 +30,12 @@
 #include <dlfcn.h>
 
 extern "C" void (*recomp_lookup(uint32_t xbox_va))(void);
+#if defined(MOH_GENERATED_RECOMP_LINKED)
+extern "C" int recomp_dispatch_init(void);
+#endif
+/* APU model (apu/apu.h): assigned by the Android bootstrap in main.c order.
+ * g_apu_state has no header declaration; it is defined in apu_mmio_hook.c. */
+extern "C" MCPXAPUState* g_apu_state;
 /* The recompiler models x86 registers as thread-local state. MemoryLayoutInit
  * initializes ESP to XBOX_STACK_TOP on this render/guest thread. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -66,6 +73,38 @@ std::string g_runtime_status = "waiting for a valid XBE";
 bool g_memory_started = false;
 bool g_kernel_started = false;
 std::vector<uint8_t> g_xbe_image;
+
+/* Lock-free status snapshot for nativeStatus().
+ *
+ * The render thread holds g_game_dir_mutex for the whole duration of
+ * entry(), so nativeStatus() must never take that mutex: the previous
+ * try_to_lock version answered "runtime ocupado" exactly while the guest
+ * was running, i.e. exactly when the status mattered. These cached values
+ * are written (under the mutex) by nativeSetGameDirectory at import time
+ * and are stable afterwards; nativeStatus() reads them plus the atomics
+ * with no lock at all. */
+uint32_t g_xbe_entry_cached = 0;
+uint32_t g_xbe_thunk_cached = 0;
+size_t g_xbe_bytes_cached = 0;
+char g_xbe_validation_cached[64] = "XBE not inspected";
+
+/* Boot clock: monotonic milliseconds since the render thread started. Every
+ * step log and heartbeat line carries it, so the next device log shows not
+ * just the last step reached but how long each step took. */
+std::chrono::steady_clock::time_point g_boot_start = std::chrono::steady_clock::now();
+std::atomic<long long> g_entry_start_ms{-1};
+std::atomic<bool> g_entry_running{false};
+std::atomic<bool> g_heartbeat_stop{false};
+
+/* Render-thread guest TLS, captured just before entry() runs (the kernel
+ * watchdog does the same hand-over). The heartbeat thread reads through
+ * these pointers; the values are word-sized guest registers, so a torn read
+ * is not possible on AArch64 and a slightly stale sample is harmless for
+ * diagnostics. */
+uint32_t* g_hb_esp = nullptr;
+uint32_t* g_hb_eax = nullptr;
+uint32_t* g_hb_ecx = nullptr;
+uint32_t* g_hb_edx = nullptr;
 
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
@@ -126,6 +165,97 @@ void appendRuntimeLog(const char* message) {
     (void)write(fd, message, strlen(message));
     (void)write(fd, "\n", 1);
     close(fd);
+}
+
+long long bootElapsedMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - g_boot_start).count();
+}
+
+/* One timestamped step line: "[+12.34s] BEGIN MemoryLayoutInit". Every
+ * initialize step logs BEGIN before it runs and END after it returns, so
+ * the last BEGIN line in the next device log names the blocking step and
+ * the gap between lines bounds how long it took. */
+void logStep(const char* mark, const char* step) {
+    char line[256];
+    const long long ms = bootElapsedMs();
+    snprintf(line, sizeof(line), "[+%lld.%03llds] %s %s",
+             ms / 1000, ms % 1000, mark, step);
+    appendRuntimeLog(line);
+}
+
+/* Short /proc/self/maps summary. The previous full snapshots (hundreds of
+ * lines each, twice per boot) drowned moh-runtime.log: the device log's
+ * "last 48 KiB" was almost entirely maps, and the runtime lines that name
+ * the blocking step were omitted from the share. Keep only the mappings
+ * that diagnose the guest window (ashmem guest RAM, the native libraries)
+ * plus the total count; the full maps still go to the crash report, where
+ * the Kotlin exporter filters them. */
+void appendMapsSummary(const char* title) {
+    std::ifstream maps("/proc/self/maps");
+    if (!maps) {
+        appendRuntimeLog("Maps: /proc/self/maps unavailable");
+        return;
+    }
+    std::string line;
+    long total = 0;
+    std::vector<std::string> kept;
+    while (std::getline(maps, line)) {
+        ++total;
+        if (kept.size() < 12
+            && (line.find("moh_xbox_map") != std::string::npos
+                || line.find("libmoh") != std::string::npos
+                || line.find("base.apk") != std::string::npos
+                || line.find("libGLESv2") != std::string::npos
+                || line.find("libEGL") != std::string::npos)) {
+            kept.push_back(line);
+        }
+    }
+    appendRuntimeLog(title);
+    for (const auto& keptLine : kept) appendRuntimeLog(keptLine.c_str());
+    char summary[160];
+    snprintf(summary, sizeof(summary),
+             "Maps: %ld total, %zu shown (guest window / native libs only;"
+             " full maps live in the crash report)",
+             total, kept.size());
+    appendRuntimeLog(summary);
+}
+
+/* Heartbeat while entry() runs: every 2 s one line with the stage, the
+ * frame counters and the guest registers sampled through the captured TLS
+ * pointers, plus the indirect-call ring. A stuck boot now shows exactly
+ * how far it got (runtime_stage), for how long (t=+Ns), and whether the
+ * guest PC/ESP is moving between samples. Started just before entry(),
+ * stopped just after it returns. */
+void heartbeatThreadMain() {
+    while (!g_heartbeat_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (g_heartbeat_stop.load()) break;
+        char line[512];
+        const long long ms = bootElapsedMs();
+        const uint32_t esp = g_hb_esp ? *g_hb_esp : 0;
+        const uint32_t eax = g_hb_eax ? *g_hb_eax : 0;
+        const uint32_t ecx = g_hb_ecx ? *g_hb_ecx : 0;
+        const uint32_t edx = g_hb_edx ? *g_hb_edx : 0;
+#if defined(MOH_GENERATED_RECOMP_LINKED)
+        const uint32_t lastIcall =
+            g_icall_trace[(g_icall_trace_idx - 1u) & 15u];
+        snprintf(line, sizeof(line),
+                 "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
+                 " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X"
+                 " icall_count=%llu last_icall=0x%08X",
+                 ms / 1000, ms % 1000, g_runtime_stage.load(),
+                 g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx,
+                 (unsigned long long)g_icall_count, lastIcall);
+#else
+        snprintf(line, sizeof(line),
+                 "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
+                 " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X",
+                 ms / 1000, ms % 1000, g_runtime_stage.load(),
+                 g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx);
+#endif
+        appendRuntimeLog(line);
+    }
 }
 void fatalSignalHandler(int signalNumber, siginfo_t* info, void* rawContext) {
     if (g_crash_logged) _exit(128 + signalNumber);
@@ -334,6 +464,53 @@ void installCrashDiagnostics() {
     sigaction(SIGFPE, &action, nullptr);
 }
 
+/*
+ * POSIX trapped-MMIO fault handler — the Android half the desktop gets
+ * from its VEH, which never existed here.
+ *
+ * The runtime traps three device models by faulting on their registers:
+ * the APU window (first 0x30000 bytes of the MCPX aperture, PROT_NONE
+ * when RECOMP_AC97_READY is set), the AC'97 bus-master page (PROT_READ)
+ * and the two OHCI blocks (PROT_NONE, xbox_OhciInit). Each fault is only
+ * servable through xbox_PosixMmioFault, which decodes the faulting A64
+ * instruction and resumes the thread after the emulated access — but
+ * nothing in production ever called it: its only caller was a unit test.
+ * The only SIGSEGV/SIGBUS handler installed was fatalSignalHandler above,
+ * which logs the fault and re-raises it, i.e. the process dies on the
+ * first device-register access the guest makes.
+ *
+ * That is why the APU bootstrap alone cannot fix the boot: with
+ * g_apu_state set but no handler, the first APU access still dies; and
+ * with no handler at all, the OHCI/AC97 traps are lethal from the moment
+ * they are armed. This handler is installed just before entry() runs
+ * (after MemoryLayoutInit/OhciInit have armed the traps) and replaces the
+ * crash handler for SIGSEGV/SIGBUS only. A fault xbox_PosixMmioFault
+ * declines (genuine bad access) falls through to fatalSignalHandler, so
+ * real crashes still produce the marker, the register dump and the
+ * tombstone exactly as before.
+ *
+ * Only on AArch64: xbox_PosixMmioFault returns 0 everywhere else (no
+ * decoder), so installing it there would only add a hop before the same
+ * crash report.
+ */
+#if defined(__aarch64__)
+static void mmioFaultHandler(int signalNumber, siginfo_t* info, void* rawContext) {
+    if (info && xbox_PosixMmioFault(rawContext, (uintptr_t)info->si_addr))
+        return;
+    fatalSignalHandler(signalNumber, info, rawContext);
+}
+
+void installMmioFaultHandler() {
+    struct sigaction action{};
+    action.sa_sigaction = mmioFaultHandler;
+    sigfillset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, nullptr);
+    sigaction(SIGBUS, &action, nullptr);
+    appendRuntimeLog("Runtime: POSIX MMIO fault handler installed (APU/AC97/OHCI via xbox_PosixMmioFault)");
+}
+#endif
+
 
 uint32_t readLe32(const std::vector<uint8_t>& bytes, size_t offset) {
     return static_cast<uint32_t>(bytes[offset]) |
@@ -409,7 +586,6 @@ void shutdownXboxRuntimeLocked() {
 
 void logGuestAddressDiagnostics(void (*entry)(void)) {
     char line[512];
-    const uintptr_t hostEntry = reinterpret_cast<uintptr_t>(entry);
     void *base = xbox_GetMemoryBase();
     const ptrdiff_t offset = xbox_GetMemoryOffset();
     snprintf(line, sizeof(line),
@@ -433,15 +609,10 @@ void logGuestAddressDiagnostics(void (*entry)(void)) {
             reinterpret_cast<void*>(entry));
         appendRuntimeLog(line);
     }
-    /* Capture mappings before entering generated guest code. Reading procfs
-     * from a fatal signal handler proved unreliable on affected Android builds.
-     * The Kotlin exporter later keeps only rows containing fault_addr, PC, SP or LR. */
-    appendRuntimeLog("CRASH MAP SNAPSHOT BEGIN");
-    std::ifstream maps("/proc/self/maps");
-    std::string mapLine;
-    while (std::getline(maps, mapLine))
-        appendRuntimeLog(mapLine.c_str());
-    appendRuntimeLog("CRASH MAP SNAPSHOT END");
+    /* Short summary only: the full /proc/self/maps dump used to drown the
+     * runtime log (see appendMapsSummary). The crash report keeps the full
+     * snapshot, where the Kotlin exporter filters it. */
+    appendMapsSummary("CRASH MAP SUMMARY");
 }
 
 void initializeXboxRuntimeLocked() {
@@ -460,6 +631,7 @@ void initializeXboxRuntimeLocked() {
         return;
     }
 
+    logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
     g_runtime_stage.store(1);
     g_runtime_status = "reserving the 4 GiB Xbox guest address window";
@@ -494,6 +666,20 @@ void initializeXboxRuntimeLocked() {
      * - RECOMP_TITLE_KEVENTS=1: this title builds KEVENTs itself; without
      *   host shadows its KeWaitForMultipleObjects fails at once and spins
      *   forever.
+     * - RECOMP_DISPATCH_GATE=1: DirectSound guards its voice lists by
+     *   raising to DISPATCH_LEVEL; only the one-CPU gate keeps its DPC and
+     *   interrupt routine out of a list a thread is relinking (the routine
+     *   crashed on a NULL node entering the campaign without it).
+     * - RECOMP_FLUSH_AHEAD=262144: the bounded flush overlap (desktop
+     *   default). The kick is answered at once while the executor is within
+     *   256 KB of commands of the title, so the two overlap a little without
+     *   the title ever getting frames ahead.
+     * - RECOMP_APU_LAG=960 / RECOMP_APU_LAG_BA / RECOMP_APU_LAG_LOOP=2400:
+     *   the music/speech stream is read 20 ms behind the position the title
+     *   refills, so late refills do not whistle and crackle.
+     * RECOMP_FB_WINDOW and RECOMP_GPU are desktop-only (the desktop
+     * framebuffer window); Android renders into the EGL surface, so they
+     * stay unset here.
      * Each is set only if not already present, so a tester can override
      * any of them from the environment. */
     static const char *const kMohRuntimeDefaults[][2] = {
@@ -502,6 +688,11 @@ void initializeXboxRuntimeLocked() {
         {"RECOMP_AC97_READY", "1"},
         {"RECOMP_GUEST_LOCK", "1"},
         {"RECOMP_TITLE_KEVENTS", "1"},
+        {"RECOMP_DISPATCH_GATE", "1"},
+        {"RECOMP_FLUSH_AHEAD", "262144"},
+        {"RECOMP_APU_LAG", "960"},
+        {"RECOMP_APU_LAG_BA", "00001E70-00001E7C"},
+        {"RECOMP_APU_LAG_LOOP", "2400"},
     };
     for (const auto &kv : kMohRuntimeDefaults) {
         if (!getenv(kv[0]) && setenv(kv[0], kv[1], 1) != 0) {
@@ -512,6 +703,8 @@ void initializeXboxRuntimeLocked() {
         }
     }
     appendRuntimeLog("Runtime: Windows-parity runtime switches configured");
+    logStep("END", "runtime switches (Windows parity)");
+    logStep("BEGIN", "MemoryLayoutInit");
     g_runtime_status = "mapping Xbox guest memory and loading XBE sections";
     if (!xbox_MemoryLayoutInit(g_xbe_image.data(), g_xbe_image.size())) {
         xbox_MemoryLayoutShutdown();
@@ -521,38 +714,76 @@ void initializeXboxRuntimeLocked() {
             ? memoryError : "Xbox guest memory initialization failed (no host diagnostic)";
         appendRuntimeLog("Runtime: guest memory initialization FAILED");
         appendRuntimeLog(g_runtime_status.c_str());
+        logStep("END", "MemoryLayoutInit FAILED");
         return;
     }
     g_memory_started = true;
     appendRuntimeLog("Runtime: Xbox guest memory initialized");
+    logStep("END", "MemoryLayoutInit");
+    /* Bring up the emulated APU, in desktop (main.c) order: right after
+     * MemoryLayoutInit, before OHCI and the kernel, gated on the same
+     * RECOMP_AC97_READY that unmaps its registers — the two halves are
+     * useless apart. With the registers trapped and g_apu_state NULL, the
+     * first register DirectSound touches declines the trap and the process
+     * dies; backed as plain memory, the guest's writes go nowhere the APU
+     * can see and DirectSound spins forever on the DSP handshake. This was
+     * the known missing bootstrap: native_entry never called it.
+     * RECOMP_APU_BOOTSTRAP=0 restores the old behaviour (no APU model) for
+     * A/B runs; anything else (including unset) enables it. */
+    logStep("BEGIN", "APU bootstrap");
+    if (getenv("RECOMP_AC97_READY")) {
+        const char* apuSwitch = getenv("RECOMP_APU_BOOTSTRAP");
+        if (!apuSwitch || strcmp(apuSwitch, "0") != 0) {
+            g_apu_state = mcpx_apu_init_standalone(
+                (uint8_t*)xbox_GetMemoryBase());
+            char apuLine[160];
+            snprintf(apuLine, sizeof(apuLine),
+                     "Runtime: emulated APU %s",
+                     g_apu_state ? "up" : "FAILED to initialise");
+            appendRuntimeLog(apuLine);
+            if (!g_apu_state) {
+                g_runtime_stage.store(-1);
+                g_runtime_status = "emulated APU failed to initialise";
+                logStep("END", "APU bootstrap FAILED");
+                xbox_MemoryLayoutShutdown();
+                g_memory_started = false;
+                return;
+            }
+        } else {
+            appendRuntimeLog("Runtime: APU bootstrap disabled by RECOMP_APU_BOOTSTRAP=0");
+        }
+    } else {
+        appendRuntimeLog("Runtime: APU bootstrap skipped (RECOMP_AC97_READY unset)");
+    }
+    logStep("END", "APU bootstrap");
     /* Input: enable the emulated OHCI controller so the guest's own XPP/XID
      * stack enumerates a pad, and initialise the input layer. Must run
      * after guest memory is mapped. Touch / physical gamepad / autopilot
      * inject one port-0 pad state through moh_android_input.c; see
      * android/docs/AUTOPILOT.md. Unverified on device: whether the OHCI
      * trapped-MMIO registration works on this Android/POSIX-A64 build. */
+    logStep("BEGIN", "OHCI+InputInit");
     setenv("RECOMP_USB", "1", 1);
     xbox_OhciInit();
     xbox_InputInit();
     g_runtime_stage.store(2);
-    appendRuntimeLog("Diagnostics: guest memory stage reached; capturing current process mappings");
-    appendRuntimeLog("PRE-ENTRY MAP SNAPSHOT BEGIN");
-    {
-        std::ifstream maps("/proc/self/maps");
-        std::string mapLine;
-        while (std::getline(maps, mapLine)) appendRuntimeLog(mapLine.c_str());
-        if (!maps.eof() && maps.fail())
-            appendRuntimeLog("Diagnostics: /proc/self/maps read ended with an I/O error");
-    }
-    appendRuntimeLog("PRE-ENTRY MAP SNAPSHOT END");
+    logStep("END", "OHCI+InputInit");
+    appendRuntimeLog("Diagnostics: guest memory stage reached; capturing process mapping summary");
+    appendMapsSummary("PRE-ENTRY MAP SUMMARY");
 
-    const std::string save_dir = g_game_dir + "/../saves";
-    xbox_path_init(g_game_dir.c_str(), save_dir.c_str());
+    logStep("BEGIN", "kernel_init");
     appendRuntimeLog("Runtime: initializing Xbox kernel");
     xbox_kernel_init();
     g_kernel_started = true;
     appendRuntimeLog("Runtime: Xbox kernel initialized");
+    logStep("END", "kernel_init");
     g_runtime_stage.store(3);
+
+    /* Desktop order (main.c Step 4): game/save paths after the kernel,
+     * before the thunk bridge. */
+    const std::string save_dir = g_game_dir + "/../saves";
+    xbox_path_init(g_game_dir.c_str(), save_dir.c_str());
+    appendRuntimeLog("Runtime: game/save paths set");
 
     xbox_kernel_get_thunk_address(&thunk_va, &thunk_count);
     {
@@ -573,18 +804,23 @@ void initializeXboxRuntimeLocked() {
         return;
     }
 
+    logStep("BEGIN", "kernel bridge");
     appendRuntimeLog("Runtime: installing Xbox kernel thunk bridge");
     xbox_kernel_bridge_init();
     appendRuntimeLog("Runtime: Xbox kernel thunk bridge installed");
+    logStep("END", "kernel bridge");
     g_runtime_stage.store(4);
 #if defined(MOH_GENERATED_RECOMP_LINKED)
+    logStep("BEGIN", "dispatcher lookup");
     if (!recomp_lookup(g_xbe_entry)) {
         g_runtime_stage.store(-3);
         g_runtime_status = "kernel ready, but generated dispatcher has no function for the XBE entry VA";
         appendRuntimeLog("Runtime: generated dispatcher lookup FAILED");
+        logStep("END", "dispatcher lookup FAILED");
         return;
     }
     appendRuntimeLog("Runtime: generated dispatcher lookup succeeded");
+    logStep("END", "dispatcher lookup");
     /* Match the desktop bootstrap: the generated entry is a void(void)
      * function and consumes the emulated x86 register file/stack. The lookup
      * above only proved that code exists; invoke it now on this same thread,
@@ -606,13 +842,46 @@ void initializeXboxRuntimeLocked() {
         g_runtime_status = "kernel ready, but generated dispatcher has no function for the XBE entry VA";
         return;
     }
+    /* Desktop order (main.c Step 6/7): build the flat dispatch table before
+     * the guest runs. Without it recomp_lookup falls back to a binary search
+     * over the whole function table on every indirect call — for a 21,000+
+     * function title that is what a hang reads as during static init.
+     * Failure is non-fatal by design (the search still works). */
+    logStep("BEGIN", "recomp_dispatch_init");
+    if (!recomp_dispatch_init())
+        appendRuntimeLog("Runtime: flat dispatch unavailable; indirect calls will use the binary search");
+    else
+        appendRuntimeLog("Runtime: flat dispatch table built");
+    logStep("END", "recomp_dispatch_init");
     g_runtime_stage.store(5);
     g_runtime_status = "starting recompiled XBE entry point";
     appendRuntimeLog("Runtime: calling generated XBE entry point");
     appendGuestLayoutDiagnostics(entry);
     logGuestAddressDiagnostics(entry);
     fflush(stdout);
+    /* Install the trapped-MMIO fault handler now: the APU/AC97/OHCI traps
+     * were armed during MemoryLayoutInit/OhciInit, and from here on any
+     * guest access to those registers must reach xbox_PosixMmioFault
+     * instead of the fatal crash reporter (see installMmioFaultHandler). */
+#if defined(__aarch64__)
+    installMmioFaultHandler();
+#endif
+    /* Heartbeat + guest-TLS hand-over for it, then the entry call. The
+     * heartbeat keeps logging every 2 s while entry() runs, so a stuck
+     * boot is visible as a series of Heartbeat lines rather than silence. */
+    g_entry_start_ms.store(bootElapsedMs());
+    g_entry_running.store(true);
+    g_heartbeat_stop.store(false);
+    g_hb_esp = &g_esp;
+    g_hb_eax = &g_eax;
+    g_hb_ecx = &g_ecx;
+    g_hb_edx = &g_edx;
+    std::thread(heartbeatThreadMain).detach();
+    logStep("BEGIN", "entry()");
     entry();
+    logStep("END", "entry() returned");
+    g_entry_running.store(false);
+    g_heartbeat_stop.store(true);
     appendRuntimeLog("Runtime: generated XBE entry point returned");
     g_runtime_stage.store(6);
     g_runtime_status = "recompiled XBE entry point returned";
@@ -756,6 +1025,13 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeSetGameDirectory(
             g_runtime_stage.store(1);
             g_runtime_status = "waiting for EGL render thread";
         }
+        /* Import-time snapshot for the lock-free nativeStatus(): updated
+         * here, under the mutex, and stable afterwards. */
+        g_xbe_entry_cached = g_xbe_entry;
+        g_xbe_thunk_cached = g_xbe_kernel_thunk;
+        g_xbe_bytes_cached = g_xbe_image.size();
+        snprintf(g_xbe_validation_cached, sizeof(g_xbe_validation_cached),
+                 "%s", g_xbe_validation.c_str());
     }
     if (chars) env->ReleaseStringUTFChars(path, chars);
     g_runtime_init_requested.store(false);
@@ -799,19 +1075,29 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeRequestGameStart(JNIEn
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStatus(JNIEnv* env, jobject) {
-    char message[384];
-    /* Status is polled from the UI thread. Never block it while the guest
-     * startup path owns this mutex (including the generated XBE entry call). */
-    std::unique_lock<std::mutex> lock(g_game_dir_mutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        return env->NewStringUTF("runtime ocupado; diagnóstico local disponível");
-    }
+    /* Lock-free on purpose: the render thread holds g_game_dir_mutex for
+     * the whole duration of entry(), and the old try_to_lock version
+     * answered "runtime ocupado" exactly while the guest was running. The
+     * XBE fields below are import-time snapshots (see
+     * nativeSetGameDirectory); everything else is atomic. */
+    char message[512];
     const bool xbeReady = hasGameXbe();
-    snprintf(message, sizeof(message),
-        "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
-        g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
-        xbeReady ? "imported" : "not imported", g_xbe_image.size(), g_xbe_validation.c_str(),
-        g_xbe_entry, g_xbe_kernel_thunk, g_runtime_stage.load(), g_runtime_status.c_str());
+    const long long entryMs = g_entry_start_ms.load();
+    if (g_entry_running.load() && entryMs >= 0) {
+        const long long elapsed = bootElapsedMs() - entryMs;
+        snprintf(message, sizeof(message),
+            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). entry_running=1 elapsed=%llds.",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
+            g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str(),
+            elapsed / 1000);
+    } else {
+        snprintf(message, sizeof(message),
+            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
+            g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str());
+    }
     return env->NewStringUTF(message);
 }
 
