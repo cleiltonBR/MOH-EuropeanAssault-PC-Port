@@ -154,6 +154,18 @@ pid_t g_render_tid = 0;
 volatile sig_atomic_t g_sample_valid = 0;
 volatile uintptr_t g_sample_pc = 0;
 volatile uintptr_t g_sample_sp = 0;
+/* Round 10: the render thread's link register and frame pointer at the
+ * sampled instant. The 18:19 log proved the PC alone does not name the
+ * spinning function: every sample lands inside __emutls_get_address
+ * (the TLS accessor every recompiled function calls), so the PC only
+ * says "some guest code touching TLS". The LR is the return address
+ * into the CALLER -- dladdr on it names the spinning guest function
+ * (sub_001F2CC5 + offset) and its call site, which maps through
+ * llvm-addr2line to a recomp_*.c line and an x86 loc_ label. The FP is
+ * recorded alongside so the frame chain can be walked if the LR ever
+ * turns out to be clobbered (nested call inside the TLS slow path). */
+volatile uintptr_t g_sample_lr = 0;
+volatile uintptr_t g_sample_fp = 0;
 
 static int pc_sample_enabled(void)
 {
@@ -173,9 +185,15 @@ static void pcSampleHandler(int sig, siginfo_t* info, void* rawContext)
     ucontext_t* uc = (ucontext_t*)rawContext;
     if (!uc) return;
     /* Plain stores only: no libc call is safe here, including backtrace
-     * and dladdr. The heartbeat thread does the symbolication. */
+     * and dladdr. The heartbeat thread does the symbolication. Round
+     * 10: also store x30 (LR) and x29 (FP) -- the PC alone lands inside
+     * __emutls_get_address on every sample, so only the LR names the
+     * spinning guest function. A BL through the PLT does not touch LR,
+     * so regs[30] is the return address into the direct caller. */
     g_sample_pc = (uintptr_t)uc->uc_mcontext.pc;
     g_sample_sp = (uintptr_t)uc->uc_mcontext.sp;
+    g_sample_lr = (uintptr_t)uc->uc_mcontext.regs[30];
+    g_sample_fp = (uintptr_t)uc->uc_mcontext.regs[29];
     g_sample_valid = 1;
 #else
     (void)rawContext;
@@ -529,20 +547,58 @@ void heartbeatThreadMain() {
          * log, so a missed signal now falls back to a ptrace GETREGS
          * sample of the render thread's Linux TID (same process, own
          * thread -- no PC or ADB needed), and a failed pthread_kill
-         * logs its errno instead of failing silently. */
+         * logs its errno instead of failing silently. Round 10: the
+         * [SAMPLE] line also carries the caller's LR (x30) and FP --
+         * the PC alone lands inside __emutls_get_address on every
+         * sample (the 18:19 log), so only the LR names the spinning
+         * guest function and its call site. */
         if (frozenSamples >= 3 && (frozenSamples - 3) % 5 == 0) {
             if (pc_sample_enabled() && g_render_pthread_valid) {
-                /* Shared symbolication for both mechanisms. */
+                /* Shared symbolication for both mechanisms. Round 10:
+                 * the LR (x30) is symbolicated too: the PC alone lands
+                 * inside __emutls_get_address on every sample (the
+                 * 18:19 log), so only the caller's return address
+                 * names the spinning guest function. Both addresses
+                 * carry their file offset so they resolve offline with
+                 * llvm-addr2line to a recomp_*.c line and x86 loc_. */
                 auto logSample = [](uintptr_t pc, uintptr_t sp,
+                                    uintptr_t lr, uintptr_t fp,
                                     const char* via) {
                     Dl_info info{};
-                    char sample[576];
-                    if (dladdr((const void*)pc, &info) &&
-                        info.dli_sname) {
+                    Dl_info lrInfo{};
+                    const bool hasPc =
+                        dladdr((const void*)pc, &info) && info.dli_sname;
+                    const bool hasLr =
+                        lr != 0 && dladdr((const void*)lr, &lrInfo) &&
+                        lrInfo.dli_sname;
+                    char sample[960];
+                    char caller[384];
+                    if (hasLr) {
+                        snprintf(caller, sizeof(caller),
+                                 " caller LR=0x%016llX %s+0x%llX"
+                                 " (file offset 0x%llX)",
+                                 (unsigned long long)lr,
+                                 lrInfo.dli_sname,
+                                 (unsigned long long)((uintptr_t)lr -
+                                     (uintptr_t)lrInfo.dli_saddr),
+                                 (unsigned long long)((uintptr_t)lr -
+                                     (uintptr_t)lrInfo.dli_fbase));
+                    } else if (lr != 0) {
+                        snprintf(caller, sizeof(caller),
+                                 " caller LR=0x%016llX (no symbol;"
+                                 " resolve with addr2line against"
+                                 " libmoh_android.so)",
+                                 (unsigned long long)lr);
+                    } else {
+                        snprintf(caller, sizeof(caller),
+                                 " caller LR=0 (none recorded)");
+                    }
+                    if (hasPc) {
                         snprintf(sample, sizeof(sample),
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX %s+0x%llX (so base"
-                                 " 0x%016llX, file offset 0x%llX) via %s"
+                                 " 0x%016llX, file offset 0x%llX)%s"
+                                 " fp=0x%016llX via %s"
                                  " -- guest function spinning in pure"
                                  " guest code",
                                  (unsigned long long)pc,
@@ -553,15 +609,18 @@ void heartbeatThreadMain() {
                                  (unsigned long long)(uintptr_t)info.dli_fbase,
                                  (unsigned long long)((uintptr_t)pc -
                                                       (uintptr_t)info.dli_fbase),
+                                 caller,
+                                 (unsigned long long)fp,
                                  via);
                     } else {
                         snprintf(sample, sizeof(sample),
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX (no symbol; resolve with"
-                                 " addr2line against libmoh_android.so)"
-                                 " via %s",
+                                 " addr2line against libmoh_android.so)%s"
+                                 " fp=0x%016llX via %s",
                                  (unsigned long long)pc,
-                                 (unsigned long long)sp, via);
+                                 (unsigned long long)sp, caller,
+                                 (unsigned long long)fp, via);
                     }
                     appendRuntimeLog(sample);
                 };
@@ -573,8 +632,10 @@ void heartbeatThreadMain() {
                 if (g_sample_valid) {
                     const uintptr_t pc = g_sample_pc;
                     const uintptr_t sp = g_sample_sp;
+                    const uintptr_t lr = g_sample_lr;
+                    const uintptr_t fp = g_sample_fp;
                     g_sample_valid = 0;
-                    logSample(pc, sp, "SIGUSR1");
+                    logSample(pc, sp, lr, fp, "SIGUSR1");
                 } else if (killRc != 0) {
                     char missed[256];
                     snprintf(missed, sizeof(missed),
@@ -589,7 +650,7 @@ void heartbeatThreadMain() {
                      * beyond same-UID; every failure mode logs its
                      * errno so the next log says why it could not. */
                     bool traced = false;
-                    uintptr_t pc = 0, sp = 0;
+                    uintptr_t pc = 0, sp = 0, lr = 0, fp = 0;
                     if (ptrace(PTRACE_ATTACH, g_render_tid, nullptr,
                                nullptr) == 0) {
                         int status = 0;
@@ -602,7 +663,10 @@ void heartbeatThreadMain() {
                              * aarch64 in Bionic's NDK headers; the
                              * arm64 way is GETREGSET with NT_PRSTATUS
                              * into a user_regs_struct (regs[31], sp,
-                             * pc, pstate). */
+                             * pc, pstate). Round 10: regs[30] is the
+                             * LR (return into the spinning guest
+                             * function) and regs[29] the FP, same
+                             * as the SIGUSR1 handler records. */
                             struct user_regs_struct regs{};
                             struct iovec regset{&regs, sizeof(regs)};
                             if (ptrace(PTRACE_GETREGSET, g_render_tid,
@@ -611,6 +675,8 @@ void heartbeatThreadMain() {
                                        &regset) == 0) {
                                 pc = (uintptr_t)regs.pc;
                                 sp = (uintptr_t)regs.sp;
+                                lr = (uintptr_t)regs.regs[30];
+                                fp = (uintptr_t)regs.regs[29];
                                 traced = true;
                             } else {
                                 char fail[256];
@@ -635,7 +701,7 @@ void heartbeatThreadMain() {
                                  " (errno=%d)", errno);
                         appendRuntimeLog(fail);
                     }
-                    if (traced) logSample(pc, sp, "ptrace");
+                    if (traced) logSample(pc, sp, lr, fp, "ptrace");
                 } else {
                     appendRuntimeLog("[SAMPLE] render thread PC sample"
                                      " missed (no signal delivery, no"
@@ -655,8 +721,19 @@ void heartbeatThreadMain() {
          * [HEAP] covers the 128 small-bin free lists (round 7);
          * [REGION] covers the heap's region-descriptor list headed at
          * heap+0x38 -- the list sub_001F19DF walks in the heap-grow
-         * path, which the round-7 diagnosis missed and which is the
-         * prime spin suspect now (see BOOT-HANG-DIAGNOSIS.md round 8).
+         * path. Round 10 CORRECTS round 8: the 18:19 log shows the
+         * region list EMPTY, not cyclic -- sub_001F19DF is exonerated
+         * and the spin is back in the allocator itself (sub_001F2CC5's
+         * loc_001F2EE5 loop: a zero header takes the loc_001F2F10
+         * small-block path, which advances only the flink -- a flink
+         * cycle there spins forever). So [HEAP-CYCLE] now walks the
+         * flink chains ignoring headers and reports the cycle itself,
+         * and the first frozen beat also dumps the heap header words
+         * and all 128 bin-head flinks ([HEAP-HEAD]/[HEAP-BINS], once)
+         * -- that pattern discriminates the three live hypotheses
+         * about the 22+ zeroed headers: heap never initialized
+         * (header words zero), zeroed after init (valid signature,
+         * zeroed lists), or wrong heap base (garbage throughout).
          * heapBase is the blocked CS minus 0x580 (the heap lock lives
          * at heap+0x580); audits only run once a block has named it. */
         {
@@ -701,6 +778,9 @@ void heartbeatThreadMain() {
                 static char lastRegion[640] = {0};
                 static char pendingRegion[640] = {0};
                 static long long firstRegionMs = -1;
+                static char lastCycle[640] = {0};
+                static char pendingCycle[640] = {0};
+                static long long firstCycleMs = -1;
                 char audit[512];
                 (void)moh_heap_audit_bins(heapRead32Adapter, nullptr,
                                           heapBase, mapped,
@@ -716,6 +796,62 @@ void heartbeatThreadMain() {
                 confirmAndLog(region, lastRegion, sizeof(lastRegion),
                               pendingRegion, sizeof(pendingRegion),
                               &firstRegionMs, ms);
+                char cycle[512];
+                (void)moh_heap_audit_flink_cycles(heapRead32Adapter,
+                                                  nullptr, heapBase,
+                                                  mapped, cycle,
+                                                  sizeof(cycle));
+                confirmAndLog(cycle, lastCycle, sizeof(lastCycle),
+                              pendingCycle, sizeof(pendingCycle),
+                              &firstCycleMs, ms);
+                /* Round 10: one-time dump of the heap header words and
+                 * every bin-head flink, on the first beat the heap is
+                 * known. The [HEAP] line alone cannot say whether the
+                 * 22+ zeroed headers mean "never initialized",
+                 * "zeroed after init" or "wrong heap base" -- the raw
+                 * words do. 22 short lines, once per boot. */
+                static bool heapDumped = false;
+                if (!heapDumped) {
+                    heapDumped = true;
+                    for (uint32_t off = 0; off < 0x180u; off += 0x40u) {
+                        char line[512];
+                        int n = snprintf(line, sizeof(line),
+                                         "[HEAP-HEAD] heap+0x%03X:",
+                                         off);
+                        for (uint32_t w = 0; w < 16u; ++w) {
+                            uint32_t v = 0;
+                            if (heapMem32(heapBase + off + w * 4u, &v))
+                                n += snprintf(line + n, sizeof(line) - n,
+                                              " %08X", v);
+                            else
+                                n += snprintf(line + n, sizeof(line) - n,
+                                              " ????????");
+                            if (n >= (int)sizeof(line) - 10)
+                                break;
+                        }
+                        appendRuntimeLog(line);
+                    }
+                    for (int bin = 0; bin < 128; bin += 8) {
+                        char line[512];
+                        int n = snprintf(line, sizeof(line),
+                                         "[HEAP-BINS] bins %d-%d flinks:",
+                                         bin, bin + 7);
+                        for (int b = 0; b < 8; ++b) {
+                            uint32_t v = 0;
+                            if (heapMem32(heapBase + 0x180u +
+                                              (uint32_t)(bin + b) * 8u,
+                                          &v))
+                                n += snprintf(line + n, sizeof(line) - n,
+                                              " %08X", v);
+                            else
+                                n += snprintf(line + n, sizeof(line) - n,
+                                              " ????????");
+                            if (n >= (int)sizeof(line) - 10)
+                                break;
+                        }
+                        appendRuntimeLog(line);
+                    }
+                }
             }
         }
 #else
