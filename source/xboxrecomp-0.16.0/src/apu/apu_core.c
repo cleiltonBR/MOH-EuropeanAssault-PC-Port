@@ -1247,9 +1247,14 @@ static void apu_irq_stats_line(MCPXAPUState *d)
  * lock held, and its interrupt routine waits on the same lock: the frame
  * thread blocked in the routine, nothing cleared the doorbell, and loading a
  * campaign level hung for good. The frame thread still polls too; clearing an
- * already clear slot is harmless. */
-#if defined(_WIN32)
-static unsigned __stdcall mcpx_apu_doorbell_thread(void *arg)
+ * already clear slot is harmless.
+ *
+ * This used to be a Windows-only thread (_beginthreadex). The frame thread
+ * runs the guest interrupt routine on POSIX too (apu_deliver_irq calls it
+ * inline when the dispatch gate allows), so the same hang is live on Android
+ * -- which is where MoH loads its campaign levels. It is created with the
+ * same qemu_thread_create the frame thread uses, and joined at shutdown. */
+static void *mcpx_apu_doorbell_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
 
@@ -1257,9 +1262,8 @@ static unsigned __stdcall mcpx_apu_doorbell_thread(void *arg)
         mcpx_apu_dsp_ack_poll(d);
         Sleep(1);
     }
-    return 0;
+    return NULL;
 }
-#endif
 
 static void *mcpx_apu_frame_thread(void *arg)
 {
@@ -1507,14 +1511,10 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
     mcpx_apu_wait_for_idle(d);
     qemu_mutex_unlock(&d->lock);
-#if defined(_WIN32)
-    {
-        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, mcpx_apu_doorbell_thread,
-                                          d, 0, NULL);
-        if (h)
-            CloseHandle(h);
-    }
-#endif
+    /* The doorbell thread stands in for the GP DSP (see above): it must run
+     * on every platform, not only Windows. */
+    qemu_thread_create(&d->apu_doorbell_thread, "mcpx.apu_doorbell",
+                       mcpx_apu_doorbell_thread, d, QEMU_THREAD_JOINABLE);
 
     fprintf(stderr, "[APU] MCPX APU initialized (standalone)\n");
     fprintf(stderr, "[APU]   RAM pointer: %p\n", (void *)ram_ptr);
@@ -1541,6 +1541,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
      * after this point finds no instance; a play already in flight is not
      * serialised against shutdown. */
     qemu_thread_join(&d->apu_thread);
+    qemu_thread_join(&d->apu_doorbell_thread);
     g_state = NULL;
     mcpx_apu_vp_finalize(d);
     mcpx_apu_dsp_finalize(d);
