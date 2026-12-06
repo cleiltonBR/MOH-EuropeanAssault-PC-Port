@@ -182,18 +182,39 @@ static uint32_t *dsp_ack_auto_slot(MCPXAPUState *d)
  * So once DirectSound has booted the EP the first time (it programs the EP's
  * output registers there, 0x402C/0x403C), the signature word reads what the
  * image put there. ponytail: the signature only, not the image -- nothing
- * runs it. */
+ * runs it.
+ *
+ * The gate is either output FIFO's current pointer (EPOFCUR0 or EPOFCUR1):
+ * the comment above used to name both registers but the code only tested
+ * CUR1, so a title that programs FIFO 0 alone -- the main stereo output --
+ * never got the marker and kept paying the 10 ms reset every pass (Playbook
+ * cap. 9, bug B-0026). Either pointer non-zero means DirectSound has
+ * programmed an EP output, which is all "booted" needs to mean here.
+ *
+ * RECOMP_APU_EP_SIGNATURE=0 turns the write off again, for A/B runs. */
 #define EP_PMEM_SIGNATURE_VA 0xFE85A018u
 #define EP_IMAGE_SIGNATURE   0x00CCCCCCu
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
+
+static int ep_image_signature_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_APU_EP_SIGNATURE");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
 
 static void ep_image_signature(MCPXAPUState *d)
 {
     volatile uint32_t *w;
     ptrdiff_t off = xbox_GetMemoryOffset();
 
-    if (!off || !qatomic_read(&d->regs[0x403C]))
+    if (!off || !ep_image_signature_on()
+            || (!qatomic_read(&d->regs[NV_PAPU_EPOFCUR0])
+                && !qatomic_read(&d->regs[NV_PAPU_EPOFCUR1])))
         return;                         /* the EP not booted yet */
     w = (volatile uint32_t *)((uintptr_t)EP_PMEM_SIGNATURE_VA + off);
     if (*w != EP_IMAGE_SIGNATURE) {
