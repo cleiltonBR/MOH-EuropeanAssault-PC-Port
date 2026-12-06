@@ -295,8 +295,8 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
 }
 
 /* Backport experiment: rePOP's "anywhere" first-fit (FulGerNet/rePOP,
- * guest_vmem_allocate, 0.13.1). RECOMP_VMEM_ANYWHERE (default 1; "0"
- * restores the pre-experiment behaviour): a base==0 pure MEM_RESERVE
+ * guest_vmem_allocate, 0.13.1). RECOMP_VMEM_ANYWHERE (default 0 since
+ * round 9; "1" enables the experiment): a base==0 pure MEM_RESERVE
  * request — how the retail CRT reserves growing heap segments — is
  * placed first-fit, 64 KiB aligned, in the extended-VMA range above
  * the RAM mirrors ([s_lo, s_top), up to 0x7FFE0000) instead of falling
@@ -306,7 +306,15 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
  * is the corruption placement-dependent? If the freeze follows the
  * heap above the mirrors, the writer is guest code and a runtime
  * pivot would reproduce it; if the freeze disappears, placement was
- * the cause and the backport stays. One deliberate deviation from
+ * the cause and the backport stays. Round 9 gated it off by default:
+ * the 17:40 device test crashed on INICIAR JOGO with a build
+ * containing the backport, and the same test showed the game newly
+ * calling HalReturnToFirmware(2) instead of continuing to D3D init
+ * -- the backport is the only guest-visible change that could have
+ * flipped that early file-open outcome. The abort itself is a host
+ * thread in the HalReturnToFirmware exit path, not a VMEM failure,
+ * and the experiment is untouched: set RECOMP_VMEM_ANYWHERE=1 to
+ * run it once the crash is cleared. One deliberate deviation from
  * rePOP: if no free range fits, this returns "not handled" so the
  * caller falls back to the bump heap (today's behaviour) instead of
  * failing the reservation with STATUS_NO_MEMORY — a hard fail at heap
@@ -318,7 +326,15 @@ static int vmem_anywhere_enabled(void)
     static int cached = -1;
     if (cached < 0) {
         const char *v = getenv("RECOMP_VMEM_ANYWHERE");
-        cached = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+        /* Round 9: default OFF. The 17:40 device test crashed on
+         * INICIAR JOGO with a build containing the backport, and the
+         * game newly called HalReturnToFirmware(2) instead of
+         * continuing to D3D init -- the backport is the only
+         * guest-visible change that could have flipped that early
+         * file-open outcome. Off by default until the crash is
+         * cleared, so the next test isolates the variable; "=1"
+         * still runs the experiment. */
+        cached = (v && strcmp(v, "0") != 0) ? 1 : 0;
     }
     return cached;
 }
