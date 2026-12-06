@@ -6,6 +6,8 @@
 #include "d3d8_xbox.h"
 #include "kernel.h"
 #include "xbox_memory_layout.h"
+#include "moh_android_input.h"
+#include "ohci.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -474,6 +476,42 @@ void initializeXboxRuntimeLocked() {
         return;
     }
     appendRuntimeLog("Runtime: RECOMP_EXT_VMA=1 configured");
+    /* Mirror the runtime switches the Windows entry point forces in
+     * source/mygame/src/main.c (WinMain), with the same reasons. The
+     * Android bootstrap previously set none of these, so:
+     * - RECOMP_PB_EXEC=1: D3D's fence waits need the pushbuffer executed
+     *   (see the sub_002DE0C0_enter hook). Without it the executor never
+     *   runs, the 17 game functions that write push-buffer commands via
+     *   D3D_MakeRequestedSpace are never consumed, and fence waits can
+     *   sleep forever. See android/docs/ADR-0001-renderer-route.md.
+     * - RECOMP_VBLANK=paced: D3D's mode set waits on the vblank event.
+     * - RECOMP_AC97_READY=1: without the codec, DirectSound divides by
+     *   zero in its init.
+     * - RECOMP_GUEST_LOCK=1: one guest CPU, as on the console; without it
+     *   the loader threads race and boot crashes in a different place
+     *   every run. The generated code is the same lift the Windows build
+     *   uses (with --back-edge-yield), so the gate applies here too.
+     * - RECOMP_TITLE_KEVENTS=1: this title builds KEVENTs itself; without
+     *   host shadows its KeWaitForMultipleObjects fails at once and spins
+     *   forever.
+     * Each is set only if not already present, so a tester can override
+     * any of them from the environment. */
+    static const char *const kMohRuntimeDefaults[][2] = {
+        {"RECOMP_PB_EXEC", "1"},
+        {"RECOMP_VBLANK", "paced"},
+        {"RECOMP_AC97_READY", "1"},
+        {"RECOMP_GUEST_LOCK", "1"},
+        {"RECOMP_TITLE_KEVENTS", "1"},
+    };
+    for (const auto &kv : kMohRuntimeDefaults) {
+        if (!getenv(kv[0]) && setenv(kv[0], kv[1], 1) != 0) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "Runtime: setenv(%s) failed errno=%d", kv[0], errno);
+            appendRuntimeLog(line);
+        }
+    }
+    appendRuntimeLog("Runtime: Windows-parity runtime switches configured");
     g_runtime_status = "mapping Xbox guest memory and loading XBE sections";
     if (!xbox_MemoryLayoutInit(g_xbe_image.data(), g_xbe_image.size())) {
         xbox_MemoryLayoutShutdown();
@@ -487,6 +525,15 @@ void initializeXboxRuntimeLocked() {
     }
     g_memory_started = true;
     appendRuntimeLog("Runtime: Xbox guest memory initialized");
+    /* Input: enable the emulated OHCI controller so the guest's own XPP/XID
+     * stack enumerates a pad, and initialise the input layer. Must run
+     * after guest memory is mapped. Touch / physical gamepad / autopilot
+     * inject one port-0 pad state through moh_android_input.c; see
+     * android/docs/AUTOPILOT.md. Unverified on device: whether the OHCI
+     * trapped-MMIO registration works on this Android/POSIX-A64 build. */
+    setenv("RECOMP_USB", "1", 1);
+    xbox_OhciInit();
+    xbox_InputInit();
     g_runtime_stage.store(2);
     appendRuntimeLog("Diagnostics: guest memory stage reached; capturing current process mappings");
     appendRuntimeLog("PRE-ENTRY MAP SNAPSHOT BEGIN");
@@ -727,6 +774,17 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeConfigureLogging(
         installCrashDiagnostics();
         appendRuntimeLog("Diagnostics: native crash handlers installed");
     }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeSetPadState(
+    JNIEnv*, jobject, jint buttons, jint a, jint b, jint x, jint y,
+    jint black, jint white, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
+    const uint8_t analog[8] = {
+        (uint8_t)a, (uint8_t)b, (uint8_t)x, (uint8_t)y,
+        (uint8_t)black, (uint8_t)white, (uint8_t)lt, (uint8_t)rt };
+    moh_android_pad_set((uint16_t)buttons, analog,
+                        (int16_t)lx, (int16_t)ly, (int16_t)rx, (int16_t)ry);
 }
 
 extern "C" JNIEXPORT void JNICALL
