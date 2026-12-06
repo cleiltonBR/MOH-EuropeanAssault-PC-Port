@@ -15,6 +15,30 @@
  */
 
 #include "kernel.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+/* Round 5 (2026-12-06): cap on INFINITE waits. An INFINITE wait on an
+ * object that is never signalled is indistinguishable from a hang: the
+ * 2026-12-06 boot froze for 60+ s with all five guest threads parked in
+ * waits (ordinals 234/158/99, all INFINITE) and the main thread blocked
+ * on the heap lock one of them holds. Capping an INFINITE wait at
+ * RECOMP_WAIT_CAP_MS (default 10 s) turns the freeze into a TIMEOUT the
+ * guest's own wrappers already handle (sub_001ED659 returns on 0x102;
+ * the timer worker re-waits), so a worker holding the heap lock across
+ * a wait gets a chance to proceed and release it. Finite waits are
+ * untouched. RECOMP_WAIT_CAP_MS=0 disables the cap. */
+long xbox_wait_cap_ms(void)
+{
+    static long cap = -1;
+    if (cap < 0) {
+        const char* v = getenv("RECOMP_WAIT_CAP_MS");
+        cap = v ? atol(v) : 10000;
+        if (cap < 0)
+            cap = 0;
+    }
+    return cap;
+}
 
 /* ============================================================================
  * Helper: Convert NT 100ns interval to Win32 milliseconds
@@ -27,8 +51,22 @@
 
 static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
 {
-    if (!Timeout)
+    if (!Timeout) {
+        /* Round 5: NULL = INFINITE. Cap it (see xbox_wait_cap_ms); the
+         * first few caps are logged so a device log shows the cap fired. */
+        long cap = xbox_wait_cap_ms();
+        if (cap > 0) {
+            static int capped_logs = 0;
+            if (capped_logs < 8) {
+                capped_logs++;
+                fprintf(stderr, "  [WAIT] capped INFINITE wait -> %ld ms"
+                                " (RECOMP_WAIT_CAP_MS)\n", cap);
+                fflush(stderr);
+            }
+            return (DWORD)cap;
+        }
         return INFINITE;
+    }
 
     if (Timeout->QuadPart == 0)
         return 0;

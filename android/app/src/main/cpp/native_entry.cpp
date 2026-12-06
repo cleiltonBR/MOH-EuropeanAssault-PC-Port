@@ -68,6 +68,8 @@ extern volatile uint32_t g_moh_blocked_waiter_tid;
  * thread that has dispatched a kernel call, so a worker holding a lock
  * is visible even though the heartbeat samples the render thread. */
 extern "C" void moh_thread_calls_snapshot(char* buf, size_t len);
+/* CS take/release balance (kernel_rtl.c): enters - leaves = locks held. */
+extern "C" void xbox_cs_counts(int* enters, int* leaves);
 #endif
 extern "C" int moh_android_is_foreground(void);
 
@@ -319,9 +321,14 @@ void heartbeatThreadMain() {
         }
         /* Every guest thread's last kernel call (kernel_bridge.c), so a
          * worker holding a lock is visible even though the registers
-         * above are the render thread's. */
+         * above are the render thread's. Round 5: each thread also
+         * reports holds= (CSs it owns) and wait= (object it waits on),
+         * because the 15:07 log proved the sticky cs= alone cannot name
+         * the heap-lock holder. */
         char threadCalls[1024] = {0};
         moh_thread_calls_snapshot(threadCalls, sizeof(threadCalls));
+        int csEnters = 0, csLeaves = 0;
+        xbox_cs_counts(&csEnters, &csLeaves);
         if (g_icall_count > 0 && lastIcall == lastSeenIcall &&
             g_moh_blocked_caller == lastSeenCaller &&
             g_moh_blocked_cs_va == lastSeenCs) {
@@ -338,6 +345,7 @@ void heartbeatThreadMain() {
                  " icall_count=%llu last_icall=0x%08X"
                  " blocked_caller=0x%08X blocked_cs=0x%08X blocked_ord=%u blocked_slot=%u"
                  " holder_tid=%u waiter_tid=%u owner_site=0x%08X depth=%u"
+                 " cs_enters=%d cs_leaves=%d"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
                  " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
@@ -348,6 +356,7 @@ void heartbeatThreadMain() {
                  g_moh_blocked_holder_tid, g_moh_blocked_waiter_tid,
                  g_moh_blocked_owner_site,
                  g_moh_blocked_depth,
+                 csEnters, csLeaves,
                  stackRet[0], stackRet[1], stackRet[2], stackRet[3],
                  g_icall_trace[(g_icall_trace_idx - 1u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
@@ -361,16 +370,29 @@ void heartbeatThreadMain() {
         }
         if (frozenSamples == 3 ||
             (frozenSamples > 3 && frozenSamples % 10 == 0)) {
+            /* Round 5: never print "held by host thread 0" again. A 0
+             * holder id means the owner record is empty (the 15:07 log:
+             * a spurious Leave cleared it while the pthread unlock
+             * failed), not that thread 0 holds the lock -- say so. */
+            char holder[192];
+            if (g_moh_blocked_holder_tid)
+                snprintf(holder, sizeof(holder),
+                         "thread %u (took it at guest 0x%08X, depth %u)",
+                         g_moh_blocked_holder_tid,
+                         g_moh_blocked_owner_site, g_moh_blocked_depth);
+            else
+                snprintf(holder, sizeof(holder),
+                         "unknown thread (owner record empty -- see [CS]"
+                         " UNBALANCED LEAVE / Threads: holds=)");
             char dead[1024];
             snprintf(dead, sizeof(dead),
                      "[DEADLOCK?] no guest progress for %us: last_icall=0x%08X"
                      " blocked_caller=0x%08X blocked_cs=0x%08X (ordinal %u slot %u)"
-                     " held by host thread %u (took it at guest 0x%08X, depth %u)"
+                     " held by %s cs_enters=%d cs_leaves=%d"
                      " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X",
                      frozenSamples * 2, lastIcall, g_moh_blocked_caller,
                      g_moh_blocked_cs_va, g_moh_blocked_ordinal,
-                     g_moh_blocked_slot, g_moh_blocked_holder_tid,
-                     g_moh_blocked_owner_site, g_moh_blocked_depth,
+                     g_moh_blocked_slot, holder, csEnters, csLeaves,
                      stackRet[0], stackRet[1], stackRet[2], stackRet[3]);
             appendRuntimeLog(dead);
         }
@@ -814,10 +836,27 @@ void initializeXboxRuntimeLocked() {
      *   answer them. RECOMP_CS_MODE=per-thread is the new bisect mode
      *   (one recursive mutex per (guest CS, thread); unsafe to ship —
      *   two threads could run the heap's linked-list surgery at once).
-     *   The 2026-12-06 boot hang is not a lock-mode bug: the main
-     *   thread's malloc at 0x001F2D1A waits on the heap lock because a
-     *   worker holds it, and the per-thread kernel-call table now
-     *   exposes which worker that is.
+     *   Round 5 correction: the 2026-12-06 boot hang is a lock-cycle
+     *   bug after all, but not a lock-MODE bug. The main thread's
+     *   malloc at 0x001F2D1A waits on the heap lock 0x00F81610 while a
+     *   worker holds it across an INFINITE wait (ord 234/158/99), and
+     *   the round-4 per-thread table did NOT expose the holder: its
+     *   cs= is only the last Enter arg, and the slot owner read 0
+     *   because an unbalanced Leave cleared it while the pthread
+     *   unlock failed (EPERM). Round 5 adds holds=/wait= per thread,
+     *   the Leave guard, and the wait cap below instead of changing
+     *   the lock mode.
+     * - RECOMP_WAIT_CAP_MS=10000 (round 5): INFINITE waits (NULL
+     *   timeout, Sleep(INFINITE) sentinel) return TIMEOUT after 10 s
+     *   instead of parking forever. The guest's wait wrappers already
+     *   handle TIMEOUT, so a worker holding the heap lock across a
+     *   wait wakes and can release it. Finite waits are untouched.
+     *   RECOMP_WAIT_CAP_MS=0 disables the cap.
+     * - RECOMP_CS_GUARD=1 (round 5, default in kernel_rtl.c): a Leave
+     *   from a thread that is not the recorded owner is skipped and
+     *   logged ([CS] UNBALANCED LEAVE) instead of clearing the owner
+     *   record and attempting a doomed unlock. RECOMP_CS_GUARD=0
+     *   restores the old behaviour.
      * RECOMP_FB_WINDOW and RECOMP_GPU are desktop-only (the desktop
      * framebuffer window); Android renders into the EGL surface, so they
      * stay unset here.
@@ -834,6 +873,7 @@ void initializeXboxRuntimeLocked() {
         {"RECOMP_APU_LAG", "960"},
         {"RECOMP_APU_LAG_BA", "00001E70-00001E7C"},
         {"RECOMP_APU_LAG_LOOP", "2400"},
+        {"RECOMP_WAIT_CAP_MS", "10000"},
     };
     for (const auto &kv : kMohRuntimeDefaults) {
         if (!getenv(kv[0]) && setenv(kv[0], kv[1], 1) != 0) {

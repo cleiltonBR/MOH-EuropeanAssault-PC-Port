@@ -437,6 +437,9 @@ volatile uint32_t g_moh_blocked_cs_va = 0;    /* RtlEnterCriticalSection arg, 0 
  * One slot per runtime thread id; last writer wins per slot. Read by
  * the Android heartbeat (moh_thread_calls_snapshot). */
 #define MOH_THREAD_CALL_SLOTS 16
+/* A thread holds at most a handful of guest CSs at once (heap lock + timer
+ * CS + one or two more); 8 covers the boot path with room. */
+#define MOH_THREAD_HOLDS_MAX 8
 typedef struct {
     volatile uint32_t tid;      /* GetCurrentThreadId() */
     volatile uint32_t caller;   /* guest return address */
@@ -444,6 +447,18 @@ typedef struct {
     volatile uint32_t slot;
     volatile uint32_t cs_va;    /* RtlEnterCriticalSection arg, or 0 */
     volatile uint32_t seq;      /* g_kernel_call_count at this entry */
+    /* Round 5: what this thread is doing RIGHT NOW, not just its last
+     * call. cs_va above is sticky (last Enter arg); holds[] is the set
+     * of CSs the thread currently owns, maintained by
+     * moh_thread_hold_note() from the CS take/release paths, so a worker
+     * that took the heap lock and then entered another CS before waiting
+     * still shows the heap lock. wait_obj/wait_ms describe the wait the
+     * thread is blocked in, if any (see moh_thread_wait_note). */
+    volatile uint32_t holds[MOH_THREAD_HOLDS_MAX];
+    volatile uint32_t holds_count;
+    volatile uint32_t wait_obj;     /* guest token/VA waited on, 0 = sleep */
+    volatile uint32_t wait_ms;      /* 0xFFFFFFFF = INFINITE, else ms */
+    volatile uint32_t wait_active;  /* 1 while inside the wait */
 } moh_thread_call_t;
 static moh_thread_call_t g_moh_thread_calls[MOH_THREAD_CALL_SLOTS];
 
@@ -460,6 +475,10 @@ static void moh_thread_call_note(uint32_t caller, uint32_t ordinal,
             if (cs_va)
                 g_moh_thread_calls[i].cs_va = cs_va;
             g_moh_thread_calls[i].seq = (uint32_t)g_kernel_call_count;
+            /* Round 5: a new kernel call means the previous wait returned
+             * (or the thread never waited). The wait bridges re-set
+             * wait_active below when they block. */
+            g_moh_thread_calls[i].wait_active = 0;
             return;
         }
         if (free_slot < 0 && g_moh_thread_calls[i].tid == 0)
@@ -472,13 +491,24 @@ static void moh_thread_call_note(uint32_t caller, uint32_t ordinal,
         g_moh_thread_calls[free_slot].slot = slot;
         g_moh_thread_calls[free_slot].cs_va = cs_va;
         g_moh_thread_calls[free_slot].seq = (uint32_t)g_kernel_call_count;
+        g_moh_thread_calls[free_slot].wait_active = 0;
     }
 }
 
 /* One line per guest thread that has dispatched a kernel call, for the
  * Android heartbeat. Format per slot: "tid=1009 caller=0x001EFE1E
  * ord=145 cs=0x00000000". Called from the heartbeat thread; no lock —
- * torn reads land on plausible values. */
+ * torn reads land on plausible values.
+ *
+ * Round 5: each slot also carries what the thread HOLDS and what it is
+ * WAITING on, because the 15:07 log proved the sticky cs= (last Enter
+ * arg) cannot name the heap-lock holder: "tid=1003 caller=0x001F2D1A
+ * ord=277 cs=0x00F81610 | tid=1008 caller=0x001ED67C ord=234
+ * cs=0x003827E0 holds=0x00F81610 wait=0x00F7FBFC/INF" would have named
+ * it. holds= lists every CS the thread currently owns (empty = none);
+ * wait= is the object token, or "sleep" for KeDelayExecutionThread,
+ * with /INF for an infinite timeout (capped to RECOMP_WAIT_CAP_MS by
+ * the wait itself) or /Nms otherwise. */
 void moh_thread_calls_snapshot(char *buf, size_t len)
 {
     size_t used = 0;
@@ -486,6 +516,7 @@ void moh_thread_calls_snapshot(char *buf, size_t len)
     buf[0] = '\0';
     for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
         uint32_t tid = g_moh_thread_calls[i].tid;
+        uint32_t j;
         int n;
         if (!tid)
             continue;
@@ -498,6 +529,39 @@ void moh_thread_calls_snapshot(char *buf, size_t len)
         if (n < 0 || (size_t)n >= len - used)
             break;
         used += (size_t)n;
+        if (g_moh_thread_calls[i].holds_count) {
+            n = snprintf(buf + used, len - used, " holds=");
+            if (n < 0 || (size_t)n >= len - used)
+                break;
+            used += (size_t)n;
+            for (j = 0; j < g_moh_thread_calls[i].holds_count &&
+                        j < MOH_THREAD_HOLDS_MAX; j++) {
+                n = snprintf(buf + used, len - used, "%s0x%08X",
+                             j ? "," : "",
+                             g_moh_thread_calls[i].holds[j]);
+                if (n < 0 || (size_t)n >= len - used)
+                    break;
+                used += (size_t)n;
+            }
+        }
+        if (g_moh_thread_calls[i].wait_active) {
+            if (g_moh_thread_calls[i].wait_obj)
+                n = snprintf(buf + used, len - used, " wait=0x%08X/",
+                             g_moh_thread_calls[i].wait_obj);
+            else
+                n = snprintf(buf + used, len - used, " wait=sleep/");
+            if (n < 0 || (size_t)n >= len - used)
+                break;
+            used += (size_t)n;
+            if (g_moh_thread_calls[i].wait_ms == 0xFFFFFFFFu)
+                n = snprintf(buf + used, len - used, "INF");
+            else
+                n = snprintf(buf + used, len - used, "%ums",
+                             g_moh_thread_calls[i].wait_ms);
+            if (n < 0 || (size_t)n >= len - used)
+                break;
+            used += (size_t)n;
+        }
     }
 }
 
@@ -523,6 +587,135 @@ static void moh_bridge_logf(const char *fmt, ...)
     moh_android_log(buf);
 }
 #endif
+
+/* Round 5: per-thread held-lock set. Called from xbox_cs_note_owner (take)
+ * and xbox_cs_clear_owner (release at depth 0) in kernel_rtl.c. The slot
+ * owner alone cannot name the heap-lock holder -- the 15:07 log read
+ * holder_tid=0 -- so the heartbeat prints holds= per thread. Written on
+ * the same path as the slot owner, so if the take went through the tracked
+ * Enter the holder is visible here even if a later unbalanced Leave
+ * destroyed the slot record (the round-5 Leave guard now prevents that,
+ * but the held set is the independent witness). */
+void moh_thread_hold_note(uint32_t cs_va, int take)
+{
+    uint32_t tid = (uint32_t)GetCurrentThreadId();
+    int i;
+    int free_slot = -1;
+    moh_thread_call_t* slot = NULL;
+    for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
+        if (g_moh_thread_calls[i].tid == tid) {
+            slot = &g_moh_thread_calls[i];
+            break;
+        }
+        if (free_slot < 0 && g_moh_thread_calls[i].tid == 0)
+            free_slot = i;
+    }
+    if (!slot) {
+        if (free_slot < 0)
+            return;
+        slot = &g_moh_thread_calls[free_slot];
+        slot->tid = tid;
+    }
+    if (take) {
+        uint32_t j;
+        for (j = 0; j < slot->holds_count && j < MOH_THREAD_HOLDS_MAX; j++)
+            if (slot->holds[j] == cs_va)
+                return; /* already recorded (recursive take) */
+        if (slot->holds_count < MOH_THREAD_HOLDS_MAX)
+            slot->holds[slot->holds_count++] = cs_va;
+    } else {
+        uint32_t j, k;
+        for (j = 0; j < slot->holds_count && j < MOH_THREAD_HOLDS_MAX; j++) {
+            if (slot->holds[j] == cs_va) {
+                for (k = j + 1; k < slot->holds_count; k++)
+                    slot->holds[k - 1] = slot->holds[k];
+                slot->holds_count--;
+                return;
+            }
+        }
+    }
+}
+
+/* Round 5: record the wait a thread is about to block in, called from the
+ * wait bridges before the xbox_* wait. timeout_ptr is the guest VA of the
+ * LARGE_INTEGER, 0 for a NULL (INFINITE) timeout. The snapshot shows
+ * wait=<object>/INF or wait=sleep/<ms>; the 15:07 log's frozen workers
+ * (ord 234/158/99) never said what they waited on, so the next log can
+ * say whether the main thread's heap-lock holder is parked on an object
+ * only the main thread can signal. When the timeout is INFINITE the
+ * wait itself is capped to RECOMP_WAIT_CAP_MS (kernel_sync.c); the cap
+ * is logged here once per ordinal so the device log proves it fired. */
+void moh_thread_wait_note(uint32_t ordinal, uint32_t wait_obj,
+                          uint32_t timeout_ptr)
+{
+    uint32_t tid = (uint32_t)GetCurrentThreadId();
+    uint32_t wait_ms = 0xFFFFFFFFu; /* INFINITE */
+    int i;
+    int free_slot = -1;
+    moh_thread_call_t* slot = NULL;
+
+    if (timeout_ptr && timeout_ptr >= 0x10000u && timeout_ptr < 0x80000000u) {
+        const LARGE_INTEGER* li =
+            (const LARGE_INTEGER*)XBOX_TO_NATIVE(timeout_ptr);
+        int64_t q = li->QuadPart;
+        if (q == (int64_t)0x8000000000000000LL) {
+            wait_ms = 0xFFFFFFFFu; /* Sleep(INFINITE) sentinel */
+        } else if (q == 0) {
+            wait_ms = 0;
+        } else if (q < 0) {
+            int64_t ms = (-q) / 10000;
+            wait_ms = ms <= 0 ? 1u : (ms > 0xFFFFFFFEll ? 0xFFFFFFFEu
+                                                        : (uint32_t)ms);
+        } else {
+            wait_ms = 0xFFFFFFFEu; /* absolute time */
+        }
+    }
+    if (wait_ms == 0xFFFFFFFFu) {
+        long cap = xbox_wait_cap_ms();
+        if (cap > 0) {
+            /* One log line per ordinal, so the device log shows the cap
+             * fired without spamming every 10 s re-wait. */
+            static uint32_t capped_ordinals[8];
+            static int capped_count = 0;
+            int seen = 0, k;
+            for (k = 0; k < capped_count; k++)
+                if (capped_ordinals[k] == ordinal)
+                    seen = 1;
+            if (!seen && capped_count < 8) {
+                capped_ordinals[capped_count++] = ordinal;
+#ifdef __ANDROID__
+                moh_bridge_logf("[WAIT] ord=%u INFINITE wait on 0x%08X"
+                                " capped to %ld ms (RECOMP_WAIT_CAP_MS)",
+                                ordinal, wait_obj, cap);
+#else
+                fprintf(stderr, "  [WAIT] ord=%u INFINITE wait capped to"
+                                " %ld ms (RECOMP_WAIT_CAP_MS)\n",
+                        ordinal, cap);
+                fflush(stderr);
+#endif
+            }
+            wait_ms = (uint32_t)cap;
+        }
+    }
+
+    for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
+        if (g_moh_thread_calls[i].tid == tid) {
+            slot = &g_moh_thread_calls[i];
+            break;
+        }
+        if (free_slot < 0 && g_moh_thread_calls[i].tid == 0)
+            free_slot = i;
+    }
+    if (!slot) {
+        if (free_slot < 0)
+            return;
+        slot = &g_moh_thread_calls[free_slot];
+        slot->tid = tid;
+    }
+    slot->wait_obj = wait_obj;
+    slot->wait_ms = wait_ms;
+    slot->wait_active = 1;
+}
 
 /* ── Per-ordinal bridge functions ─────────────────────────
  *
@@ -2289,6 +2482,9 @@ static void bridge_KeWaitForSingleObject(void)
     uint32_t timeout_ptr = STACK_ARG(4);
     HANDLE h;
 
+    /* Round 5: name the waited object in the heartbeat (Threads: line). */
+    moh_thread_wait_note(159, object, timeout_ptr);
+
     {   /* An event the title built itself (see ke_guest_event). Its
          * SignalState in guest memory is the truth -- XDK code resets it by
          * writing 0 there -- so bring the host event in line first. */
@@ -2339,6 +2535,9 @@ static void bridge_NtWaitForSingleObject(void)
     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
     uint32_t alertable   = STACK_ARG(1);
     uint32_t timeout_ptr = STACK_ARG(2);
+
+    /* Round 5: name the waited object in the heartbeat (Threads: line). */
+    moh_thread_wait_note(233, STACK_ARG(0), timeout_ptr);
 
     if (bridge_run_io_apcs(alertable, 1))
         return;
@@ -2404,6 +2603,10 @@ static void bridge_NtWaitForSingleObjectEx(void)
     uint32_t wait_mode   = STACK_ARG(1);
     uint32_t alertable   = STACK_ARG(2);
     uint32_t timeout_ptr = STACK_ARG(3);
+
+    /* Round 5: name the waited object in the heartbeat (Threads: line).
+     * Tids 1008/1010 park here at boot (ord 234). */
+    moh_thread_wait_note(234, token, timeout_ptr);
 
     static int logged = 0;
     if (logged++ < 20) {
@@ -2474,6 +2677,8 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
         g_eax = 0xC000000Du;             /* STATUS_INVALID_PARAMETER */
         return;
     }
+    /* Round 5: name the first waited object in the heartbeat. */
+    moh_thread_wait_note(235, BRIDGE_MEM32(handles_va), timeout_ptr);
     for (i = 0; i < count; i++)
         handles[i] = bridge_resolve_handle(BRIDGE_MEM32(handles_va + i * 4));
 
@@ -2599,6 +2804,9 @@ static void bridge_KeDelayExecutionThread(void)
     uint32_t interval_ptr = STACK_ARG(2);
 
 
+    /* Round 5: a sleep is a wait with no object; the heartbeat shows
+     * wait=sleep/<ms>. Tid 1011 parks here at boot (ord 99). */
+    moh_thread_wait_note(99, 0, interval_ptr);
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
     g_eax = (uint32_t)xbox_KeDelayExecutionThread(
@@ -6170,6 +6378,10 @@ static void bridge_KeWaitForMultipleObjects(void)
     }
     if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
         count = BRIDGE_MAXIMUM_WAIT_OBJECTS;
+    /* Round 5: name the first waited object in the heartbeat. Tid 1009
+     * (the CRT timer worker) parks here at boot (ord 158). */
+    moh_thread_wait_note(158, objects_va ? BRIDGE_MEM32(objects_va) : 0,
+                         timeout_va);
     /* Resolve each object to a host handle, keeping only the ones that
      * resolve. An object with no host counterpart is dropped, not passed
      * as the guest VA itself: a bogus handle makes the polling wait report

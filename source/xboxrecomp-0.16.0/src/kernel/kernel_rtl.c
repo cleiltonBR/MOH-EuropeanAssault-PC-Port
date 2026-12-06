@@ -354,6 +354,13 @@ static void xbox_guest_backtrace(int depth)
 static LONG g_cs_contention_reports;
 static LONG g_cs_enters, g_cs_leaves;
 
+/* Round 5: heartbeat balance (enters - leaves = locks currently held). */
+void xbox_cs_counts(int* enters, int* leaves)
+{
+    if (enters) *enters = (int)g_cs_enters;
+    if (leaves) *leaves = (int)g_cs_leaves;
+}
+
 /* Holder of the lock a thread is currently blocked on (Android heartbeat).
  * Set in the contention path of xbox_RtlEnterCriticalSection; read by the
  * heartbeat alongside g_moh_blocked_cs_va. Never cleared: when the boot
@@ -479,6 +486,11 @@ static void xbox_cs_note_owner(CRITICAL_SECTION* cs)
     slot->owner_site = g_xbox_kernel_caller;
     slot->owner_tid  = GetCurrentThreadId();
     slot->depth++;
+    /* Round 5: per-thread held set (kernel_bridge.c). The slot owner
+     * alone cannot name the heap-lock holder -- the 15:07 log read
+     * holder_tid=0 -- so the heartbeat prints holds= per thread. */
+    moh_thread_hold_note(
+        (uint32_t)((uintptr_t)slot->key - (uintptr_t)g_xbox_mem_offset), 1);
 }
 
 static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
@@ -489,6 +501,10 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     if (--slot->depth <= 0) {
         slot->depth = 0;
         slot->owner_tid = 0;
+        /* Round 5: full release -- drop it from the thread's held set. */
+        moh_thread_hold_note(
+            (uint32_t)((uintptr_t)slot->key - (uintptr_t)g_xbox_mem_offset),
+            0);
     }
 }
 
@@ -617,6 +633,14 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
             g_moh_blocked_depth = (uint32_t)slot->depth;
         } else {
             g_moh_blocked_holder_tid = (uint32_t)(uintptr_t)cs->OwningThread;
+            /* Round 5: these are NOT left alone here. The old code only
+             * wrote them in the if-branch, so when the slot owner was 0
+             * the heartbeat printed whatever a previous, unrelated
+             * contention had left behind -- in the 15:07 log they read
+             * 0 only because nothing had ever written them. Zero them
+             * so "owner unknown" is explicit, not stale. */
+            g_moh_blocked_owner_site = 0;
+            g_moh_blocked_depth = 0;
         }
         g_moh_blocked_waiter_tid = (uint32_t)GetCurrentThreadId();
     }
@@ -696,6 +720,27 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     }
 }
 
+/* Round 5: RECOMP_CS_GUARD (default 1, 0 disables). A Leave from a thread
+ * that is not the recorded owner is unbalanced: on the real Xbox kernel
+ * RtlLeaveCriticalSection does not validate the owner, but here the
+ * pthread unlock by a non-owner fails with EPERM while the old code had
+ * already cleared the slot owner -- so the mutex stayed locked with
+ * owner_tid=0 and the heartbeat could not name the holder. That is the
+ * 15:07 log's state (heap lock 0x00F81610, holder_tid=0, depth=0). The
+ * guard skips the clear and the unlock for such a Leave and logs it, so
+ * the owner record survives and the culprit is visible; the owner thread's
+ * own later Leave still releases the lock. A Leave on a lock nobody holds
+ * is skipped the same way. */
+static int xbox_cs_leave_guard(void)
+{
+    static int guard = -1;
+    if (guard < 0) {
+        const char* v = getenv("RECOMP_CS_GUARD");
+        guard = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return guard;
+}
+
 VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
 #ifndef _WIN32
@@ -715,6 +760,52 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
 #endif
     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
     if (cs) {
+        if (xbox_cs_leave_guard()) {
+            XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
+            if (slot && slot->depth > 0 &&
+                (unsigned long)slot->owner_tid !=
+                    (unsigned long)GetCurrentThreadId()) {
+                static int unbalanced_logs = 0;
+                if (unbalanced_logs < 8) {
+                    unbalanced_logs++;
+                    fprintf(stderr, "  [CS] UNBALANCED LEAVE cs=0x%08X"
+                                    " caller=0x%08X owner_tid=%lu depth=%ld"
+                                    " -- skipped, lock stays with its owner\n",
+                            (uint32_t)((uintptr_t)CriticalSection
+                                     - (uintptr_t)g_xbox_mem_offset),
+                            g_xbox_kernel_caller,
+                            slot->owner_tid, slot->depth);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    {
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                                 "[CS] UNBALANCED LEAVE cs=0x%08X caller=0x%08X"
+                                 " owner_tid=%lu depth=%ld -- skipped",
+                                 (uint32_t)((uintptr_t)CriticalSection
+                                          - (uintptr_t)g_xbox_mem_offset),
+                                 g_xbox_kernel_caller,
+                                 slot->owner_tid, slot->depth);
+                        moh_android_log(buf);
+                    }
+#endif
+                }
+                return;
+            }
+            if (slot && slot->depth <= 0) {
+                static int unheld_logs = 0;
+                if (unheld_logs < 8) {
+                    unheld_logs++;
+                    fprintf(stderr, "  [CS] LEAVE on unheld lock cs=0x%08X"
+                                    " caller=0x%08X -- skipped\n",
+                            (uint32_t)((uintptr_t)CriticalSection
+                                     - (uintptr_t)g_xbox_mem_offset),
+                            g_xbox_kernel_caller);
+                    fflush(stderr);
+                }
+                return;
+            }
+        }
         InterlockedIncrement(&g_cs_leaves);
         crt_lock_trace("drop", CriticalSection);
         xbox_cs_clear_owner(cs);

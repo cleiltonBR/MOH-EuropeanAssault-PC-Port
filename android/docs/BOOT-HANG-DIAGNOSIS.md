@@ -492,3 +492,208 @@ In order, after INICIAR JOGO:
    names where it took the heap lock, and `stack_ret=` holds real
    guest return addresses inside `0x00011000..0x0053D700`. Send the
    whole log either way.
+
+## Round 5 — the holder is a worker parked in an INFINITE wait; the owner record was destroyed by an unbalanced Leave (2026-12-06, 15:07 log)
+
+### The evidence (APK from run #264, head `327f0bb2`, round-4 diagnostics)
+
+The round-4 diagnostics work — the `Threads:` line, the `caller=` fields
+and the `KeSetEvent` line all appear — but the boot is still frozen, and
+the log contradicts two round-4 expectations:
+
+- `KeSetEvent: startup event 0x00F7FBFC signalled caller=0x001EFE20`
+  appears. The startup signal works; the timer worker spawns.
+- Frozen t=+23.077 s to +83.083 s: `stage=5`, `render_frames=218`,
+  `game_frames=0`, `esp=0x00F7F554`, `icall_count=3649`,
+  `last_icall=0xFE000004`, `blocked_caller=0x001F2D1A`,
+  `blocked_cs=0x00F81610`, `blocked_ord=277`, `blocked_slot=1`,
+  `stack_ret=0x002BEDA2,0x00268AD5,0x00000000,0x00000000`, icall ring
+  alternating `0xFE000004/0xFE000008` (Enter/Leave).
+- `Threads:` line, frozen:
+  `tid=1003 caller=0x001F2D1A ord=277 cs=0x00F81610 | tid=1008
+  caller=0x001ED67C ord=234 cs=0x003827E0 | tid=1009 caller=0x001EFE55
+  ord=158 cs=0x00382804 | tid=1010 caller=0x001ED67C ord=234
+  cs=0x83912EF0 | tid=1011 caller=0x001ED6CE ord=99 cs=0x003827E0`.
+- **But `holder_tid=0`, `waiter_tid=0`, `owner_site=0x00000000`,
+  `depth=0` — identical to before round 4 — and `[DEADLOCK?]` still
+  says "held by host thread 0". And NO thread in the `Threads:` line
+  has `cs=0x00F81610` except tid 1003 itself (the waiter).**
+  Round 4's expectation (5) — "the `Threads:` line names the holder
+  thread, `holder_tid=` is a real runtime thread id, `owner_site=`
+  names where it took the heap lock" — did NOT happen.
+
+### What the worker threads are actually doing
+
+Ordinals from `recompilation/xbe-analysis.json` (`kernel_imports`, 120
+entries; thunk base `0x002FE5C0`, 4 bytes per slot):
+
+| ordinal | slot | function | thread | what it waits on |
+|---|---|---|---|---|
+| 234 | 22 | `NtWaitForSingleObjectEx` | 1008, 1010 | a handle, via the retry wrapper `sub_001ED659` (retries only on `0x101` ALERTED, returns on signal / `0x102` TIMEOUT / error) |
+| 158 | 67 | `KeWaitForMultipleObjects` | 1009 | the CRT timer worker's loop (`sub_001EFDB1`): timer-queue events — its normal parked state |
+| 99 | 23 | `KeDelayExecutionThread` | 1011 | a sleep, via wrapper `sub_001ED69D` (retries only on `0x101` when alertable) |
+
+All three waits are **INFINITE** in this boot: `icall_count` is frozen
+for 60+ s, so no worker wakes and re-waits (a finite timeout would
+advance the count on every retry). `sub_001ED659` converts the caller's
+millisecond timeout with `sub_001F0906` (`-ms*10000` 100 ns units;
+`0xFFFFFFFF` → NULL = infinite); `sub_001ED69D` builds the
+`Sleep(INFINITE)` sentinel `0x8000000000000000` when its millisecond
+argument is `0xFFFFFFFF`.
+
+The workers are generic CRT callback workers (`sub_001BFE7E` trampoline:
+copies a 16-byte context, calls the function pointer in it). Their
+waits are legitimate parked waits — **except that one of them holds
+the heap lock across its wait**, which is the circular wait: the main
+thread needs the heap lock to run D3D init (which is what would
+eventually signal those waits), and the worker needs the main thread's
+progress to wake up.
+
+CSs in the `Threads:` line (`cs=` is the sticky last-Enter arg, not
+necessarily what the thread holds now):
+
+- `0x003827E0` — a CRT lock referenced from `0x001EF13C`/`0x001EF304`
+  (CRT init walker); tids 1008/1011 last entered it.
+- `0x00382804` — the CRT timer-queue CS (referenced from inside
+  `sub_001EFDB1`); tid 1009 (timer worker) last entered it.
+- `0x83912EF0` — tid 1010's last Enter; a guest VA in the kernel
+  range, also the lock tid 1010 waited on in the 14:32 log. Entered
+  via the locked-accessor wrapper `sub_001C01C3` (return `0x001C01D1`).
+
+None of them is the heap lock `0x00F81610`, because `cs=` only shows
+the LAST Enter — a worker that took the heap lock and then entered
+another CS before waiting shows the other CS.
+
+### What the main thread was allocating (stack_ret)
+
+- `0x002BEDA2` is in `sub_002BED7C` (`0x002BED7C–0x002BEDA3`, called by
+  `sub_002BEDA3`); `0x00268AD5` is in `sub_00268A70`
+  (`0x00268A70–0x00268AEB`, called only by `sub_000E6410`). The malloc
+  chain is `sub_000E6410` → `sub_00268A70` → `sub_002BED7C` → …
+  → `sub_001F093C` → `sub_001F0167` (malloc wrapper) → `sub_001F2CC5`
+  (CRT heap allocator) → `RtlEnterCriticalSection` (heap lock).
+  `sub_001F093C` is called by D3D-section helpers (`sub_002D9380`,
+  `sub_002DC240`, …), so the main thread is in **D3D init** when it
+  hits the heap lock. The allocator itself is balanced (one Enter, one
+  Leave, flag-guarded at `[ebp-26]`); inside the locked region it calls
+  `NtAllocateVirtualMemory`/`NtFreeVirtualMemory` (heap growth, via
+  `sub_001F2470`) and `RtlRaiseException` — no wait. So no worker is
+  stuck *inside* `sub_001F2CC5` while in a wait; the holder took the
+  lock in an outer scope and then waited.
+
+### Why holder_tid is still 0 — correction of round 4
+
+Round 4 assumed the owner record would name the holder once
+`OwningThread` was written. It does not, and the pushed snapshot was
+verified to contain the round-4 code (`git diff
+origin/android-port-playable 37990c6` is empty; `win32_compat.c` in
+`327f0bb2` has the writes), so this is a runtime failure, not a
+missing push. The mechanism, established from the code:
+
+1. The holder takes the heap lock through `xbox_RtlEnterCriticalSection`
+   (the only take path — `RtlTryEnterCriticalSection`, ordinal 306, is
+   NOT imported by this XBE, and no host code Enters a guest shadow CS
+   directly). `xbox_cs_note_owner` records `owner_tid`/`owner_site`/
+   `depth`, and `win32_compat.c` writes `OwningThread`.
+2. **A spurious/unbalanced Leave then runs** (a `RtlLeaveCriticalSection`
+   from a thread that is not the recorded owner — the guest's CRT heap
+   code is balanced, so the culprit is elsewhere in the title's code).
+   The old `xbox_RtlLeaveCriticalSection` called `xbox_cs_clear_owner`
+   (slot `owner_tid` → 0) and then `LeaveCriticalSection`, whose
+   pthread unlock by a non-owner fails with EPERM — **the mutex stays
+   locked by the real holder while every record of the holder is
+   erased**. The win32 `LeaveCriticalSection` also clears `OwningThread`,
+   so the heartbeat's fallback read is 0 too.
+3. `owner_site=0x00000000` and `depth=0` are **stale zeros, not proof
+   the owner was never recorded**: the contention path only writes
+   `g_moh_blocked_owner_site`/`g_moh_blocked_depth` in its if-branch
+   (slot owner present); in the else-branch (owner 0) it left them
+   untouched, so they printed whatever was there from boot (0).
+   Round 5 zeroes them explicitly in that branch.
+
+The holder is therefore a live worker thread (one of 1008/1010, in
+`NtWaitForSingleObjectEx`, or 1011, asleep) that took the heap lock,
+was parked in an INFINITE wait, and whose owner record was destroyed
+by the unbalanced Leave. `RECOMP_CS_MODE` is still unset; the mutex is
+the shared recursive one, so this is not a self-deadlock.
+
+### Round 5 changes (branch `android-port-playable`)
+
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_rtl.c`:
+  - **Leave guard** (`RECOMP_CS_GUARD`, default 1, `0` disables): a
+    Leave from a thread that is not the recorded owner, or on a lock
+    nobody holds, is skipped and logged (`[CS] UNBALANCED LEAVE
+    cs=… caller=… owner_tid=… depth=… -- skipped`, first 8, stderr +
+    `moh-runtime.log`) instead of clearing the owner record and
+    attempting a doomed unlock. The owner thread's own later Leave
+    still releases the lock. This is the fix for the destroyed owner
+    record; it does not by itself unlock the mutex.
+  - Per-thread held-lock set: `xbox_cs_note_owner` /
+    `xbox_cs_clear_owner` now also maintain it
+    (`moh_thread_hold_note`, kernel_bridge.c), so the heartbeat's
+    `Threads:` line prints `holds=0x…` per thread — the independent
+    witness that names the holder even if the slot record is lost.
+  - Contention path zeroes `g_moh_blocked_owner_site`/`depth` in the
+    else-branch (no more stale values).
+  - `xbox_cs_counts()` accessor for the heartbeat balance.
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_sync.c` /
+  `kernel_thread.c`:
+  - **INFINITE-wait cap** (`RECOMP_WAIT_CAP_MS`, default `10000`):
+    `xbox_nt_timeout_to_ms` returns the cap instead of `INFINITE`
+    for a NULL timeout, and `xbox_KeDelayExecutionThread` caps the
+    `Sleep(INFINITE)` sentinel `0x8000000000000000` the same way
+    (the generic path would turn it into a huge ms via signed
+    overflow on `INT64_MIN`). Finite waits are untouched. A capped
+    wait returns `STATUS_TIMEOUT` (`0x102`), which the guest's
+    wrappers already handle, so a worker holding the heap lock
+    across a wait wakes after 10 s and can proceed to release it.
+    `RECOMP_WAIT_CAP_MS=0` disables the cap. First 8 caps logged
+    (`[WAIT] capped …`, stderr) and once per ordinal in
+    `moh-runtime.log` (`[WAIT] ord=… INFINITE wait on 0x… capped to
+    10000 ms`).
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_bridge.c`:
+  - Thread-call table gains `holds[]` (up to 8 CSs per thread),
+    `wait_obj` / `wait_ms` / `wait_active`; `moh_thread_wait_note`
+    is called from the six wait bridges (ord 159/233/234/235/158/99)
+    before the wait, so the snapshot shows `wait=0x…/INF`,
+    `wait=0x…/Nms` or `wait=sleep/INF`. A new kernel call clears
+    `wait_active` (the wait returned).
+  - Snapshot format now prints `holds=` and `wait=` per thread.
+- `source/xboxrecomp-0.16.0/src/kernel/kernel.h`: declarations for
+  `moh_thread_hold_note`, `moh_thread_wait_note`,
+  `moh_thread_calls_snapshot`, `xbox_cs_counts`, `xbox_wait_cap_ms`.
+- `android/app/src/main/cpp/native_entry.cpp`:
+  - `RECOMP_WAIT_CAP_MS=10000` added to the Windows-parity defaults
+    (with the `RECOMP_CS_GUARD` note); the `RECOMP_CS_MODE` comment
+    is corrected — the round-4 claim that "the per-thread kernel-call
+    table now exposes which worker" the holder is was wrong.
+  - Heartbeat v4: `cs_enters=%d cs_leaves=%d` on every line;
+    `[DEADLOCK?]` prints `held by unknown thread (owner record
+    empty …)` instead of `held by host thread 0` when the holder id
+    is 0.
+
+### What the next device run should show
+
+In order, after INICIAR JOGO:
+
+1. `[WAIT] ord=234 INFINITE wait on 0x… capped to 10000 ms` (and/or
+   ord 158/99) — the cap fired. If no `[WAIT]` line appears, the
+   waits were finite after all and the freeze has another cause.
+2. `[CS] UNBALANCED LEAVE cs=0x00F81610 caller=0x… owner_tid=…` — if
+   it appears, it names the thread that destroyed the owner record
+   and confirms the round-5 mechanism. (Its absence is also
+   informative: it would mean the spurious Leave already happened
+   before this build's guard, i.e. only once per boot.)
+3. The `Threads:` line now carries `holds=` and `wait=`, e.g.
+   `tid=1008 … holds=0x00F81610 wait=0x00F7FBFC/10000ms` — the thread
+   whose `holds=` contains `0x00F81610` IS the heap-lock holder, and
+   its `wait=` names the object it is parked on.
+4. Either the boot proceeds — `icall_count` advances past 3649 within
+   ~10 s of the freeze, `D3D/NV2A synchronization installed` appears
+   and `game_frames` becomes non-zero (menu) — **or** the heartbeat
+   freezes again with a NAMED holder (`holds=0x00F81610` on one
+   thread, `holder_tid=` a real id, `cs_enters - cs_leaves` showing
+   the outstanding locks). Send the whole log either way; if it still
+   freezes with a named holder parked on a named object, the next
+   round signals that object (or bounds that wait) instead of
+   guessing.
