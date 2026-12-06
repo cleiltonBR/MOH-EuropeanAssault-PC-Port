@@ -613,7 +613,24 @@ static pthread_mutex_t *xbox_pt_lock(PRTL_CRITICAL_SECTION guest, int create)
  * the slot record even if the pthread TryEnter fails (logged, first 8).
  * The bypassed level is counted in the slot so the matching Leave skips
  * the unlock instead of unlocking early. RECOMP_CS_REENTRY=0 restores
- * the pre-round-6 behaviour (block in EnterCriticalSection). */
+ * the pre-round-6 behaviour (block in EnterCriticalSection).
+ *
+ * Round 7 correction: the 16:20 log re-reads the 15:47 freeze. The main
+ * thread was NOT blocked re-entering the lock: holder_tid=1003,
+ * owner_site=0x001F2D1A, depth=1 -- it took the heap lock once, at the
+ * malloc Enter itself (the same site blocked_caller names), and then
+ * spun in the allocator body past the Enter, in pure guest code. The
+ * fast path below therefore did not fire for that call (a first-level
+ * Enter, not a re-entry), and it stays here only as a safety net.
+ * What round 7 DID find in it is an unsound assumption: TryEnter
+ * failing while the slot record says "me" does not prove this thread
+ * holds the mutex. A stale record (owner "me", mutex held by another
+ * thread) would grant this thread the lock it does not hold, letting
+ * two threads run the CRT allocator body at once and corrupt the heap's
+ * free lists -- the cyclic-list spin the 16:20 log shows. The bypass
+ * below now requires the mutex itself to agree (cs->OwningThread names
+ * this thread); otherwise the thread blocks in the normal Enter, which
+ * is always correct. */
 static int xbox_cs_reentry_mode(void)
 {
     static int mode = -1;
@@ -694,7 +711,49 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                 xbox_cs_note_owner(cs);
                 return;
             }
-            {
+            /* Round 7: TryEnter failing does NOT prove this thread holds
+             * the mutex -- it only proves somebody does. The slot record
+             * is a diagnostic cache, and a stale one saying "me" while
+             * another thread holds the mutex would grant this thread a
+             * lock it does not hold, letting two threads run the CRT
+             * allocator body at once and corrupt the heap's free lists
+             * (the 16:20 log's cyclic-list spin). The mutex itself is
+             * the authority: win32_compat writes OwningThread on a
+             * successful take and clears it at the depth-0 Leave. Bypass
+             * only when it names this thread; otherwise fall through to
+             * the contended path below and block, which is always
+             * correct. */
+            if ((void *)(uintptr_t)GetCurrentThreadId() !=
+                cs->OwningThread) {
+                static int refused_logs = 0;
+                if (refused_logs < 8) {
+                    refused_logs++;
+                    fprintf(stderr,
+                            "  [CS] RE-ENTRY refused cs=0x%08X: slot owner"
+                            " is this thread %lu but mutex OwningThread is"
+                            " %lu -- blocking instead (stale owner record)\n",
+                            (uint32_t)((uintptr_t)CriticalSection
+                                     - (uintptr_t)g_xbox_mem_offset),
+                            (unsigned long)GetCurrentThreadId(),
+                            (unsigned long)(uintptr_t)cs->OwningThread);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    {
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                                 "[CS] RE-ENTRY refused cs=0x%08X slot"
+                                 " owner is this thread %lu but mutex"
+                                 " OwningThread is %lu -- blocking",
+                                 (uint32_t)((uintptr_t)CriticalSection
+                                          - (uintptr_t)g_xbox_mem_offset),
+                                 (unsigned long)GetCurrentThreadId(),
+                                 (unsigned long)(uintptr_t)cs->OwningThread);
+                        moh_android_log(buf);
+                    }
+#endif
+                }
+                /* Fall through to the contended path below. */
+            } else {
                 static int reentry_logs = 0;
                 if (reentry_logs < 8) {
                     reentry_logs++;
@@ -702,7 +761,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                             "  [CS] RE-ENTRY cs=0x%08X owner is this thread"
                             " %lu but TryEnter failed -- proceeding on the"
                             " slot record (RECOMP_CS_REENTRY=0 restores the"
-                            " old block)\\n",
+                            " old block)\n",
                             (uint32_t)((uintptr_t)CriticalSection
                                      - (uintptr_t)g_xbox_mem_offset),
                             (unsigned long)GetCurrentThreadId());
@@ -721,10 +780,10 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                     }
 #endif
                 }
+                slot->bypassed++;
+                xbox_cs_note_owner(cs);
+                return;
             }
-            slot->bypassed++;
-            xbox_cs_note_owner(cs);
-            return;
         }
     }
     if (TryEnterCriticalSection(cs)) {

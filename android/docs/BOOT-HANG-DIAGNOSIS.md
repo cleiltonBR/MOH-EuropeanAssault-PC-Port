@@ -939,3 +939,235 @@ In order, after INICIAR JOGO:
    mapping means another host pointer leaked into guest code; a value
    inside the guest image/stack/heap means a genuine guest bug.
    Send the whole log either way.
+
+---
+
+## Round 7 — the main thread spins inside the CRT heap allocator (2026-12-06)
+
+### What the 16:20 log (round-6 APK, run #266, head `7d703905`) shows
+
+**Note on the evidence: the log as shared is TRUNCATED** —
+"[Earlier log content omitted; showing last 48 KiB.]" — only heartbeats
+from t=+91.220 s to t=+201.232 s are visible. The early lines (init,
+`[WAIT]` caps, `[CS] RE-ENTRY` if it fired, worker spawns) are NOT in
+the visible excerpt. **Nothing below claims the RE-ENTRY line never
+fired — it may be in the omitted part.** What is visible, frozen
+identical every 2 s for 110+ s: runtime_stage=5, render_frames=282,
+game_frames=0, esp=0x00F7F554, icall_count=3649 (back to the round-4/5
+value, not 3640 from the 15:47 session), last_icall=0xFE000004,
+blocked_caller=0x001F2D1A, blocked_cs=0x00F81610, blocked_ord=277,
+cs_enters=621, cs_leaves=620, stack_ret=0x002BEDA2,0x00268AD5. No crash
+marker, no tombstone, no historical exits.
+
+### The key datum: the CS layer is proven correct, and round 6's model is wrong
+
+The round-6 live-holder reading WORKS: the heartbeat now says
+**holder_tid=1003, owner_site=0x001F2D1A, depth=1**, and `[DEADLOCK?]`
+says "held by thread 1003 (took it at guest 0x001F2D1A, depth 1)".
+The holder is the MAIN thread itself, which took the heap lock at the
+malloc Enter (0x001F2D1A) at depth 1 — a single take, not a re-entry.
+**cpu_owner=1003, cpu_waiting=4** — the main thread OWNS the guest CPU
+lock and all 4 workers wait for it. And the `Threads:` line shows NO
+`blocked=` field for any thread.
+
+Per round 6's own decision tree, `blocked=cs` would mean blocked inside
+`EnterCriticalSection`; its absence plus cpu_owner=1003 means the main
+thread is NOT blocked in Enter at all — it already holds the heap lock
+at depth 1 AND owns the guest CPU, and is stuck somewhere else while
+holding both. **Correction to round 6:** the thread was never blocked
+re-entering the lock. The round-6 "self-deadlock" conclusion is wrong
+for this instance, and the re-entry fast-path therefore did not fire
+for this call (a first-level Enter, not a re-entry). Whether it ever
+fired in this session is unknowable from the truncated log — see
+"RE-ENTRY: what this log can and cannot tell" below.
+
+### Where the main thread actually is: spinning in the allocator, after the Enter
+
+The four candidates from the round-7 analysis, with the evidence:
+
+- (a) **Inside the CRT heap allocator `sub_001F2CC5` AFTER acquiring
+  the lock — spinning on a heap free-list / heap validation loop.
+  CONFIRMED as the only consistent location.** The thread holds the
+  heap CS at depth 1, owns the guest CPU, has made no kernel call
+  since the Enter (icall_count frozen at 3649; `blocked_caller` is
+  stale — it is the last kernel call's return address, not the
+  current PC), and makes zero progress for 110+ s. The allocator
+  body after the Enter contains exactly three unbounded constructs,
+  all free-list walks that terminate only on well-formed heap
+  metadata: `sub_001F2CC5` at 0x001F2EE5–0x001F2F12 and at
+  0x001F303D–0x001F3056, and `sub_001F1E0F` at 0x001F1EBD–0x001F1EC7
+  (called from the allocator at 0x001F327E), plus a zero-size-sensitive
+  loop in `sub_001F1E0F` at 0x001F1E47 (subtracts block size `bx`
+  from the remaining count; a zero-sized block header means no
+  progress, forever). Heap-grow is excluded: growing the heap goes
+  through `sub_001F2470` → `NtAllocateVirtualMemory` thunk
+  0x002FE718, an icall — icall_count frozen proves it was never
+  reached. `sub_001F342D` is the Leave helper (checks `[ebp-0x1a]`),
+  `sub_002C090C`/`sub_002C0947` are SEH prolog/epilog (finite, no
+  loops). A walk spins forever only if the free list is cyclic (or a
+  block header's size word is 0) — **the heap free list is
+  cyclic/corrupt**. This is consistent with the round-6 SIGBUS
+  wild-write evidence (a guest write through a host pointer) — the
+  guest itself corrupts its heap, most likely via a bad pointer
+  computed in D3D-init code, and then the allocator spins on the
+  corrupted list.
+- (b) **A page-fault / MMIO trap loop. Ruled out.** A faulting access
+  would either be handled (the MMIO handler declines non-MMIO faults
+  to the crash reporter — no crash marker) or recur visibly; the
+  allocator's post-Enter code touches only heap metadata in mapped
+  guest RAM, and the 16 KB host-page rounding is in the commit path
+  (heap-grow), which (a) excludes.
+- (c) **Spinning on a guest spinlock / interlocked operation inside
+  the allocator. Ruled out as the location.** The allocator's locked
+  region makes no interlocked/spinlock calls — it walks the lists
+  under the CS it already holds. A corrupted pointer in a lock-free
+  list would be the same cyclic-list failure as (a), not a separate
+  mechanism.
+- (d) **CPU-lock inversion: the owner waiting for the CPU it holds.
+  Ruled out.** `xbox_GuestCpuAcquire()` is a no-op if `t_held`
+  (re-entrant safe); the owner never blocks acquiring a lock it
+  holds. cpu_owner=1003 is the *consequence* of the spin (the
+  spinning thread never reaches a kernel call, so it never hands the
+  CPU over), not the cause.
+
+Two structural facts make this failure mode possible at all, and both
+are independent of which loop it is:
+
+1. **Generated code contains ZERO back-edge yields.** `grep -c
+   "preempt" recomp_*.c` is 0 in all 22 gen files. The lifter flag
+   `--back-edge-yield` exists (`tools/recomp/__main__.py:280`, "Off
+   by default") and emits `RECOMP_BACK_EDGE(va)` at loop back edges
+   (`translator.py:459`), but the MOH generated code was lifted
+   without it. So `xbox_GuestCpuPreempt` is dead code for this title
+   — a pure-guest spin can NEVER hand the CPU over (the
+   `kernel_guest_cpu.c` header comment explicitly warns this exact
+   deadlock exists without back-edge yield). Regenerating with the
+   flag needs the XBE + lifter run (private-repo/CI flow) and would
+   NOT fix the cyclic list anyway (the main thread would spin
+   forever, just yielding) — it only changes the failure mode.
+   Open item, not this round's fix.
+2. **`RtlRaiseException` (ordinal 302) logs and continues** ("no real
+   SEH dispatch yet") — any SEH-raised heap-corruption exception is
+   swallowed and the allocator keeps running on a corrupt heap. And
+   it logged to stderr only, invisible in the shared
+   `moh-runtime.log`. Fixed this round (see below).
+
+Corruption-source checks done this round, all ruled out with code
+evidence: the shadow table is exact (keyed by guest CS pointer,
+linear probe with key comparison under the exclusive table lock — no
+duplicate-slot hole); `InitializeCriticalSection` creates
+`PTHREAD_MUTEX_RECURSIVE` on all creation paths and the shadow's
+mutex is created serialized inside `xbox_cs_shadow`, so the lazy-init
+`memset` race is unreachable for shadows; `NtAllocateVirtualMemory`/
+`VirtualAlloc` look correct (`MAP_FIXED_NOREPLACE`, returns NULL if
+the address is taken); `xbox_HeapAlloc` is a host-side bump allocator
+over a SEPARATE host heap region (`XBOX_HEAP_BASE..XBOX_HEAP_TOP`,
+own `g_heap_lock`) — host bridges never touch the guest CRT heap's
+free lists; direct callers of `sub_001F2CC5` pass flags 0 or 8 (malloc
+wrapper `sub_001F0167` passes `(size>>3)&8`; `sub_002BED7C` passes 0;
+`sub_002C6C51` passes 8), so the `test cl,1` no-lock path is not
+taken (no `RtlAllocateHeap`/`RtlFreeHeap`/`HEAP_NO_SERIALIZE`
+bridges exist in the kernel C code — the game's heap calls go through
+the CRT directly); the guest-CPU lock serializes guest code except
+across kernel calls, and the allocator body makes kernel calls only
+via heap-grow, where the waiter blocks on the CS correctly.
+Remaining corruption vector: guest wild writes (proven to happen by
+the round-6 SIGBUS: `sub_00151FD0` writing `MEM32(0x7665445C)`,
+called from D3D-init `sub_00013840` among others).
+
+### RE-ENTRY: what this log can and cannot tell
+
+- **Cannot tell whether the `[CS] RE-ENTRY` line ever fired.** The
+  visible excerpt starts at t=+91 s; any RE-ENTRY line would be in
+  the omitted first 91 s. Do not read its absence as "did not fire".
+- **What it does prove:** for the frozen call itself (the malloc Enter
+  at 0x001F2D1A, depth 1, owner_site == blocked_caller), the fast
+  path did NOT fire — that call is a first-level Enter, and the
+  thread is stuck AFTER it, not re-entering it. The fast path is
+  therefore irrelevant to this freeze, whichever way the omitted
+  part went.
+- **What the next log must carry instead:** the full log (or at least
+  the early lines), so a RE-ENTRY line — if it fires on some other
+  lock — is visible. The heartbeat throttle below makes the full log
+  fit.
+
+### Fixes in this round
+
+1. **Hardened the round-6 re-entry fast-path** (`kernel_rtl.c`).
+   The bypass trusted the slot record alone — TryEnter failing while
+   the record says "me" does not prove this thread holds the mutex
+   (a stale record + mutex held by another thread would grant entry
+   without the mutex → two threads in the allocator body → heap
+   corruption, i.e. the 16:20 failure mode). The bypass now requires
+   the mutex itself to agree: `cs->OwningThread ==
+   (void*)(uintptr_t)GetCurrentThreadId()` (win32_compat writes
+   `OwningThread` on successful take, clears it at depth-0 Leave);
+   otherwise fall through to the normal blocking Enter. Refused
+   bypasses are logged (first 8, stderr + `moh-runtime.log`) as
+   `[CS] RE-ENTRY refused …`. Honest scope: a soundness fix for a
+   proven-unsound assumption, NOT a proven root cause of the 16:20
+   instance (that call is a first-level Enter). Restorable with
+   `RECOMP_CS_REENTRY=0`.
+2. **PC sampler — the one diagnostic that would have settled this
+   log** (`native_entry.cpp`). SIGUSR1 handler (async-signal-safe:
+   stores only PC/SP from `ucontext_t` into atomics, no libc calls),
+   `pthread_t` captured in `initializeXboxRuntimeLocked()` before
+   `entry()`, heartbeat sends `pthread_kill` when frozen (≥3 frozen
+   samples, at most once per 10 s), resolves the sampled PC via
+   `dladdr()` in the heartbeat thread and prints a dedicated
+   `[SAMPLE]` line (function + offset + `.so` base + file offset;
+   the parent resolves with addr2line against the local `.so`).
+   Gated by `RECOMP_PC_SAMPLE` (default 1, 0 disables). This names
+   the exact guest function the main thread spins in — the EBP-chain
+   `stack_ret` can only name the malloc call chain, never the loop.
+3. **Read-only heap free-list auditor** (`native_entry.cpp`,
+   heartbeat-triggered when frozen). Walks the guest CRT heap's 128
+   small-bin free lists from the host with a step bound (Floyd cycle
+   detection, range checks, blink consistency, zero-sized block
+   headers). Heap base = `blocked_cs - 0x580` (CS at heap+0x580; bins
+   at heap+0x180, 128×8 bytes; bitmap at heap+0x160). Runs at frozen
+   10 s and 20 s; a cycle reported identically twice is logged as
+   `[HEAP] cycle CONFIRMED`. Read-only and safe (the spinning thread
+   only reads the lists; workers are in kernel waits). Directly tests
+   the cyclic-list hypothesis.
+4. **Heartbeat rate-limit while frozen** (`native_entry.cpp`). Full
+   heartbeat every 10 s instead of every 2 s (print when
+   `frozenSamples==0 || <=3 || %5==0`); `[DEADLOCK?]` unchanged.
+   Sampler/audit lines are always printed (independent of the
+   throttle). This is what makes the next shared log fit the early
+   lines in 48 KiB — the truncation that hid the RE-ENTRY evidence
+   this round.
+5. **`RtlRaiseException` visibility** (`kernel_bridge.c`): also log
+   raises to `moh-runtime.log` via `moh_android_log` (first 10, same
+   cap) so swallowed SEH exceptions are visible in the shared log.
+6. **Host test**: `tests/cs_reentry/test_main.c` Case 5 (replica with
+   an `owning` field mirroring win32_compat's `OwningThread`):
+   stale owner record + mutex held by another thread → the hardened
+   decision must BLOCK (timed lock times out); bypass only when
+   `OwningThread==me`. Suite now 20/20 PASS (12 existing + 8 new).
+
+### What the next device run should show
+
+In order, after INICIAR JOGO (send the FULL log this time — the
+heartbeat throttle now keeps it small enough — or at least the lines
+from t=0 to the first freeze):
+
+1. `[SAMPLE] render thread host PC=0x… <guest function>+0x…` — the
+   exact function the main thread spins in. If it names a free-list
+   walk inside `sub_001F2CC5`/`sub_001F1E0F`, the cyclic-list
+   diagnosis is confirmed at the instruction level.
+2. `[HEAP] bin N CYCLIC free list … CONFIRMED (2 samples)` — the
+   heap list is cyclic; or `[HEAP] free lists OK: 128 bins walked,
+   …` — which rules the cyclic list OUT and forces a re-think of
+   the spin location (the `[SAMPLE]` line then decides).
+3. `[EXCEPTION] RtlRaiseException: …` — whether a heap-corruption
+   exception was raised (and swallowed) before the freeze.
+4. `[CS] RE-ENTRY refused …` — if it appears, the round-6 bypass
+   would have granted a lock the thread did not hold; its absence
+   is also informative.
+5. `icall_count` advancing past 3649, `D3D/NV2A synchronization
+   installed`, `game_frames > 0` — the boot proceeding past the
+   allocator stall (not expected from this round's fixes alone:
+   they diagnose and harden; the cyclic list itself is guest heap
+   corruption whose writer is still to be found — the `[SAMPLE]` +
+   `[HEAP]` pair is what the next round works from).

@@ -5910,6 +5910,22 @@ static void bridge_RtlRaiseException(void)
         fprintf(stderr, "  [KERNEL] RtlRaiseException: record=0x%08X code=0x%08X (#%d)\n",
                 record_ptr, code, raise_count);
         fflush(stderr);
+#ifdef __ANDROID__
+        /* Round 7: the stderr line never reaches the log the user
+         * shares (moh-runtime.log), so a heap-corruption exception
+         * raised by the CRT and swallowed here was invisible -- the
+         * allocator then kept running on a corrupt heap and spun on
+         * its free lists (the 16:20 log). Say it in moh-runtime.log
+         * too, with the code, so the next log shows whether an
+         * exception preceded the freeze. */
+        {
+            char buf[192];
+            snprintf(buf, sizeof(buf),
+                     "[EXCEPTION] RtlRaiseException: record=0x%08X code=0x%08X (#%d) -- swallowed, execution continues",
+                     record_ptr, code, raise_count);
+            moh_android_log(buf);
+        }
+#endif
     }
 
     /* Handle float exceptions by clearing the FPU status.
