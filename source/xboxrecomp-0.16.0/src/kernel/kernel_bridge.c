@@ -4731,6 +4731,36 @@ static NTSTATUS bridge_create_file_open(
  * overlay watches for the screen it takes over). Set by the title's main. */
 void (*g_xbox_open_hook)(const char *path);
 
+#ifdef __ANDROID__
+/* Round 10: mirror one [FILE] line into moh-runtime.log (stderr is
+ * never shared -- the 17:40 reboot run proved it: the file that opened
+ * successfully on the HalReturnToFirmware path was invisible, and
+ * NtOpenFile successes do not even reach stderr by default). Capped
+ * at 64 lines per boot: the reboot path fires at ~125 icalls, well
+ * inside the cap, and a streaming title must not flood the log.
+ * RECOMP_LOG_FILE_OPENS=0 disables the mirror. */
+static void moh_log_file_open(const char* line)
+{
+    static int logged = 0;
+    static int suppressed_note = 0;
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_LOG_FILE_OPENS");
+        enabled = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    if (!enabled)
+        return;
+    if (logged < 64) {
+        ++logged;
+        moh_bridge_logf("%s", line);
+    } else if (!suppressed_note) {
+        suppressed_note = 1;
+        moh_bridge_logf("[FILE] ... (further file opens suppressed;"
+                        " 64 logged)");
+    }
+}
+#endif
+
 static NTSTATUS bridge_create_file_impl(
     uint32_t handle_va, ACCESS_MASK access, uint32_t obj_attrs_va,
     uint32_t iostatus_va, ULONG file_attrs, ULONG share,
@@ -4767,19 +4797,33 @@ static NTSTATUS bridge_create_file_impl(
              * are counted rather than printed: a looping stream re-opens a
              * missing file every loop (97 lines in 100 s on one title). The
              * report decides; with it off, every attempt prints as before. */
-            if (!xbox_missing_is_reported(gpath))
-                fprintf(stderr, "  [FILE] t=%lu %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s)\n",
-                        (unsigned long)GetTickCount(), gpath, (unsigned)disposition, status, _e,
-                        _e == 32u ? " ERROR_SHARING_VIOLATION"
-                      : _e ==  2u ? " ERROR_FILE_NOT_FOUND"
-                      : _e ==  3u ? " ERROR_PATH_NOT_FOUND" : "");
+            if (!xbox_missing_is_reported(gpath)) {
+                char line[512];
+                snprintf(line, sizeof(line),
+                         "  [FILE] t=%lu %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s)",
+                         (unsigned long)GetTickCount(), gpath, (unsigned)disposition, status, _e,
+                         _e == 32u ? " ERROR_SHARING_VIOLATION"
+                       : _e ==  2u ? " ERROR_FILE_NOT_FOUND"
+                       : _e ==  3u ? " ERROR_PATH_NOT_FOUND" : "");
+                fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+                moh_log_file_open(line);
+#endif
+            }
             if (name.Buffer)
                 xbox_missing_note(gpath, status, (uint32_t)access,
                                   (uint32_t)disposition, (uint32_t)options, 0);
-        } else if (ntcreate || xbox_missing_verbose())
-            fprintf(stderr, "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X\n",
-                    gpath, (unsigned)disposition, (unsigned)options,
-                    g_xbox_kernel_caller, status);
+        } else if (ntcreate || xbox_missing_verbose()) {
+            char line[512];
+            snprintf(line, sizeof(line),
+                     "  [FILE] %s (disp %u opts 0x%X from 0x%08X) -> 0x%08X",
+                     gpath, (unsigned)disposition, (unsigned)options,
+                     g_xbox_kernel_caller, status);
+            fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+            moh_log_file_open(line);
+#endif
+        }
     }
     fflush(stderr);
     return st;
