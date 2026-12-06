@@ -1449,3 +1449,180 @@ After INICIAR JOGO (send the log via the ZIP button):
    mirrors). The experiment is inconclusive on placement; the
    fallback behaviour is exactly the pre-experiment one, so the
    log is still the round-8 log — work from `[SAMPLE]`/`[REGION]`.
+
+## Round 9 — REGRESSION: SIGABRT on INICIAR JOGO instead of the hang (2026-12-06, 17:40 log)
+
+### What happened
+
+Cleilton installed the latest APK and tapped INICIAR JOGO twice. Both
+times the app **crashed immediately** instead of hanging: two Android
+exit records, both `reason=2 status=6` (SIGABRT), pids 18493 and 18200.
+Deterministic, at the same early point. The ZIP log (session 17:40:56)
+shows init passing, `entry()` at +9.791 s, the round-8
+`[SAMPLE] SIGUSR1 was BLOCKED on the render thread; unblocking it`
+line, then `PsCreateSystemThreadEx #1`, then immediately:
+
+```
+FATAL NATIVE SIGNAL: 6 fault_addr=0x2B240000483D fault_guest_va=0x2AAED29DE83D
+si_code=-1 pc=0x798B4B420C sp=0x76DF575A10 lr=0x798B4B41E8
+x0=0x0 x1=0x4862 x2=0x6 x3=0x76DF575A10 x4=x5=x6=0x6B6B60621F6A626E
+x7=0x7F7F7F7F7F7F7F7F x8=0xF0 ... x19=0x483D x20=0x4862 ...
+guest_x86{eax=0x0 ecx=0x0 edx=0x0 ebx=0x0 esi=0x0 edi=0x0 esp=0x0
+icall_count=0x7D icall=0xFE000038 ...}
+```
+
+No `[VMEM]`, no `[WAIT]`, no heartbeat, no `[HEAP]`/`[REGION]`/`[SAMPLE]`
+PC line, no `[CS] RE-ENTRY` — the crash happens ~125 icalls into
+`entry()`, before any of those. Which APK this is is **not established
+from the log**: the `[SAMPLE]` line proves round-8 code (head `8f5fd6cc`,
+run #269) is in the build, and the backport build (head `31d97ee1`, run
+#271) contains the same round-8 code; no `[VMEM]` line appeared before
+the crash (and it goes to stderr, not `moh-runtime.log`), so the log
+cannot distinguish #269 from #271. Do not assume either.
+
+### The title called HalReturnToFirmware(2) — a reboot request
+
+The icall ring (newest first) decodes to kernel calls, the newest being
+`0xFE000038` = `HalReturnToFirmware` (ordinal 49, thunk slot 14). The
+callers, from `recompilation/disasm/xrefs.json`:
+
+- `sub_001F0593` (call at `0x001F06FB`, called by `sub_001ED307` and
+  `sub_001F0714`) and `sub_001ED48E` (call at `0x001ED4C4`, called by
+  `sub_001F0593`): both parse a drive-letter path (`D:\`, `T:\$U\`,
+  `Y:\`), call the open wrapper `sub_001ED349`, and **on SUCCESS call
+  `HalReturnToFirmware(2)`**; on failure they return
+  `RtlNtStatusToDosError`. Routine 2 is the "quick reboot" — on real
+  hardware this loads another image (a title update / new XBE).
+- `sub_001F0EDE` (call at `0x001F0F3C`, called by `sub_001EF021` — the
+  main-thread routine — and by `sub_001EF095` — the entry point itself)
+  is the same pattern.
+
+So the game, ~125 icalls into `entry()`, tried to open a file and the
+open **succeeded**, so it asked for a reboot. Our bridge
+(`bridge_HalReturnToFirmware`, `kernel_bridge.c`) treats routine 2 as
+"title is exiting" and calls `ExitProcess(0)`. The ring also shows a
+`RtlNtStatusToDosError` (a *different* open failed) and
+`MmAllocateContiguousMemory` + `MmPersistContiguousMemory` just before
+the reboot call — consistent with the game preparing launch data, then
+rebooting.
+
+**This is new behaviour.** In rounds 5–8 the same early code ran and
+the game continued to D3D init (3649 icalls, then the malloc freeze).
+Now the open succeeds and the game reboots instead. The only
+guest-visible changes since run #267 are round 8 (sampler/auditor only
+— no guest-visible behaviour change) and the backport
+(`guest_vmem_allocate` anywhere branch — changes allocation
+addresses). So **if** the APK is #271, the backport is the only change
+that could have flipped that early file-open outcome; **if** the APK
+is #269, the flip is unexplained by our changes (nondeterminism in
+the file bridge, or game-dir state). Which file it opened, and why
+the outcome flipped, is an open question for the next round — the
+bridge should log the path on this path (see "What the next log must
+show").
+
+### The abort: a host thread, via a normal abort()
+
+Decoding the crash report (not guesswork):
+
+- Signal 6 = SIGABRT. `si_code=-1` = `SI_TKILL` (sent via a
+  thread-directed kill). `x8=0xF0` (240) is `__NR_rt_tgsigqueueinfo`
+  on aarch64; `x1=0x4862` (18530) is the target tid, `x2=6` the
+  signal, `x3` a stack address (the `siginfo_t*` argument), `x0=0`
+  is the syscall's return value (success) — the registers at the
+  syscall, not at an arbitrary PC. `pc` is in libc (not
+  `libmoh_android.so`); `lr` is 0x24 below it, inside the caller.
+  This is a **normal `abort()` / `raise(SIGABRT)` call**, not a fault.
+- `fault_addr=0x2B240000483D` is meaningless for SIGABRT (`si_addr`
+  is garbage for kill-type signals; its low 32 bits are the pid
+  0x483D = 18493).
+- **The aborting thread never ran guest code**: `guest_x86` is all
+  zero, and the handler reads `g_eax` etc. as `__thread` (RECOMP_TLS)
+  of the *signalled* thread — a thread that ran guest code would show
+  `esp=0x00F7Fxxx` at least. The round-6 SIGBUS proved the TLS read
+  works (it printed coherent non-zero regs); a local test confirmed
+  the handler reads the correct TLS value during a `~std::thread`
+  abort on the render thread. So the observed abort is on a **host
+  thread**, not the render thread.
+- The heartbeat thread is excluded (first tick is +2 s after
+  `entry()`; the crash is earlier — no heartbeat line exists). The
+  APU doorbell thread is blocked on its wait (no DirectSound yet at
+  icall 125). Remaining candidates: the AAudio callback thread, the
+  NV2A ack thread, the UI thread — or any host thread tripping a
+  scudo host-heap-corruption abort (the wild-write family of round 6
+  / bin 26; the ring shows `NtDeviceIoControlFile` x2 just before the
+  crash, and an IOCTL copying into a bad guest buffer is a concrete
+  way a wild write lands in host memory). **Not proven from this
+  log** — the report carried no tid and no host backtrace, so the
+  thread stayed unidentified. Round 9 adds both (below).
+
+### The proven latent abort in the exit path: exit() vs _exit()
+
+`bridge_HalReturnToFirmware` → `ExitProcess(0)` →
+`win32_compat.c:1418`: `VOID ExitProcess(UINT exitCode) {
+exit((int)exitCode); }`. That is semantically wrong: on Windows
+`ExitProcess()` does **not** run atexit handlers or C++ static
+destructors; `exit()` does both. Our Android `.so` owns a joinable
+global `std::thread g_thread` (the render thread,
+`native_entry.cpp:97`), whose destructor calls `std::terminate()` →
+`abort()` when the process exits from that very thread. **Proven
+locally** with a minimal program (joinable global `std::thread` +
+`exit(0)` from the thread): `terminate called without an active
+exception` → `Aborted`, exit code 134 — exactly this crash's
+signature (SIGABRT, status 6). A second test with a `__thread`
+variable proved the handler reads TLS correctly during that abort,
+so the all-zero TLS in the device log means the observed abort is a
+*different* host thread that aborted first — but the `~g_thread`
+abort would fire right after it, so the exit path as written could
+never succeed. The watchdog already uses `_exit` for the same
+reason; `ExitProcess` was the outlier.
+
+### Fixes (round 9)
+
+1. **POSIX `ExitProcess` now uses `_exit()`** (`win32_compat.c`),
+   with `fflush(NULL)` first so the exit line is not lost. This
+   matches Windows semantics and removes the proven `~g_thread`
+   terminate-abort. POSIX-only file (`#if !defined(_WIN32)`);
+   Windows untouched.
+2. **Backport gated OFF by default** (`guest_vmem.c`:
+   `vmem_anywhere_enabled()` now defaults to 0 when
+   `RECOMP_VMEM_ANYWHERE` is unset; `=1` still runs the experiment).
+   The abort itself is a host thread in the `HalReturnToFirmware`
+   exit path, not a VMEM failure — but the same test showed the
+   game newly rebooting instead of continuing to D3D init, and the
+   backport is the only guest-visible change that could have
+   flipped that early file-open outcome. Off by default until the
+   crash is cleared, so the next test isolates the variable; the
+   experiment is preserved, not deleted.
+3. **Crash report now names the aborting thread**: the fatal-signal
+   handler prints `abort_tid=0x…` (`syscall(SYS_gettid)`,
+   async-signal-safe) and `host_bt=0x…,0x…` (up to 12 frames via
+   `backtrace()`, best-effort — the handler already does file I/O).
+   Addresses resolve offline against `libmoh_android.so` / libc
+   using the dispatcher line's module base; subtract 1 from each
+   return address before `addr2line`, as usual.
+4. No CS/heap code touched; no renderer change; no XBE/assets/
+   generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-9 CI run, INICIAR JOGO, share via ZIP:
+
+1. **The crash is gone**: either the game proceeds past 125 icalls
+   (heartbeat lines, `icall_count` advancing, eventually the round-8
+   freeze at 3649 icalls with `[HEAP]`/`[REGION]`/`[SAMPLE]` — i.e.
+   back to the debuggable hanging state), **or** a clean exit with
+   status 0 (the title asked for a reboot; the process exits 0
+   instead of aborting — Android exit info `status=0`). If it still
+   aborts, the report now carries `abort_tid=` and `host_bt=` — that
+   pair names the thread and the aborting function, which is the
+   whole next diagnosis.
+2. **If the hang returns** (backport off by default): the heap is
+   back at `0x00F81090` and the round-8 evidence applies unchanged.
+   The backport experiment is then re-run cleanly with
+   `RECOMP_VMEM_ANYWHERE=1` (a build-time default change, or the
+   switch if exposed) — see the backport section for the two
+   outcomes.
+3. **If the reboot recurs** (game calls `HalReturnToFirmware(2)`
+   again with the backport off): the file-open flip is independent
+   of the backport and needs its own round — the bridge must log
+   which file `sub_001ED349` opened successfully on this path.
