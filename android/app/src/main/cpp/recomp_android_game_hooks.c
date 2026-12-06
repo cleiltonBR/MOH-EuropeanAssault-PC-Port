@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <android/log.h>
 #include "platform/xbox_winnt.h"
@@ -28,6 +30,22 @@ void game_patch_00196467(void);
 void game_sampler_note_thread(void) {}
 
 extern void moh_android_note_frame(void);
+
+/* Log to both logcat and moh-runtime.log (native_entry.cpp). The hook used
+ * to bail silently (see sub_002DE0C0_enter): if it bails on the first
+ * BlockOnTime the semaphore target is never installed and the guest's
+ * fence spin can never exit — and nothing in the shared log said so. */
+extern void moh_android_log(const char* message);
+
+static void moh_hook_logf(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "MOH-Recomp", "%s", buf);
+    moh_android_log(buf);
+}
 
 /* Note: this file previously used the g_xbox_mem_offset global in
  * moh_guest_read32() without declaring it, which broke the NDK build of
@@ -173,25 +191,54 @@ void sub_002DE0C0_enter(void)
     uint32_t device, semaphore;
     uint64_t semaphore_ptr_va;
 
-    if (s_d3d_pb_hooks_installed
-            || !moh_guest_dword_readable(MOH_GAME_D3D_DEVICE_PTR))
+    if (s_d3d_pb_hooks_installed)
         return;
+
+    /* Every bail below is logged to moh-runtime.log: this hook runs at the
+     * entry of every D3D_BlockOnTime, and if it bails on the FIRST call the
+     * semaphore target is never installed, the guest's fence spin
+     * (while fence < *semaphore) can never exit, and there is no retry
+     * because the first BlockOnTime never returns. Silence here was the
+     * difference between a diagnosable hang and a mystery. */
+    if (!moh_guest_dword_readable(MOH_GAME_D3D_DEVICE_PTR)) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: device pointer 0x%08X unreadable",
+                      MOH_GAME_D3D_DEVICE_PTR);
+        return;
+    }
 
     device = moh_guest_read32(MOH_GAME_D3D_DEVICE_PTR);
     semaphore_ptr_va = (uint64_t)device + 0x30u;
-    if (!device || semaphore_ptr_va > UINT32_MAX
-            || !moh_guest_dword_readable((uint32_t)semaphore_ptr_va))
+    if (!device) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: device pointer is 0");
         return;
+    }
+    if (semaphore_ptr_va > UINT32_MAX
+            || !moh_guest_dword_readable((uint32_t)semaphore_ptr_va)) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: semaphore pointer 0x%08X unreadable (device=0x%08X)",
+                      (uint32_t)semaphore_ptr_va, device);
+        return;
+    }
 
     semaphore = moh_guest_read32((uint32_t)semaphore_ptr_va);
-    if (!semaphore || (semaphore & 3u)
-            || !moh_guest_dword_readable(semaphore))
+    if (!semaphore) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: semaphore is 0 (device=0x%08X)",
+                      device);
         return;
+    }
+    if ((semaphore & 3u)) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: semaphore 0x%08X unaligned (device=0x%08X)",
+                      semaphore, device);
+        return;
+    }
+    if (!moh_guest_dword_readable(semaphore)) {
+        moh_hook_logf("D3D/NV2A sync NOT installed: semaphore word 0x%08X unreadable (device=0x%08X)",
+                      semaphore, device);
+        return;
+    }
 
     nv2a_pb_set_semaphore_target(semaphore);
     nv2a_pb_set_swmethod_handler(moh_d3d_swmethod);
     s_d3d_pb_hooks_installed = 1;
-    __android_log_print(ANDROID_LOG_INFO, "MOH-Recomp",
-        "D3D/NV2A synchronization installed: device=0x%08X semaphore=0x%08X",
-        device, semaphore);
+    moh_hook_logf("D3D/NV2A synchronization installed: device=0x%08X semaphore=0x%08X",
+                  device, semaphore);
 }

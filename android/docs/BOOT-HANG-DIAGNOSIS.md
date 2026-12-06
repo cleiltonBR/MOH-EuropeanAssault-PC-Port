@@ -27,11 +27,71 @@ all historical exits are `[REMOVE TASK]`.
    is therefore stuck in plain-RAM spins, kernel waits, file I/O, D3D /
    vblank waits, or very slow static initialisation — all upstream of
    audio, USB and the D3D fence.
+   (Correction: the `runtime_stage=1` in the first screenshot was the
+   pre-start import stage, not the hang stage — the status line at hang
+   time was unreadable because of the mutex. The heartbeat added below
+   reports the real `runtime_stage` while the guest runs.)
 3. **The old status line hid this.** `nativeStatus()` could not report
    `stage` / `runtime_stage` / `game_frames` while the guest ran, and
    `moh-runtime.log`'s last 48 KiB were almost entirely two full
    `/proc/self/maps` dumps, so the runtime lines naming the blocking step
    were omitted from the shared log.
+
+## Entry path (disassembly, `recompilation/` metadata)
+
+`xbe_entry_point` (0x001EF095, `gen/recomp_0014.c:6211`) →
+`sub_001EF420` → `PsCreateSystemThreadEx` with routine `0x1EF388`
+(run **inline** on the calling thread: Android never calls
+`xbox_SetThreadMode(SPAWN)`, default is `INLINE`) → CRT trampoline
+`sub_001EF388` → game's main thread `sub_001EF021` (CRT init,
+`_initterm`, C++ static initialisers) → game main `sub_000120E0` →
+`sub_00011F90` (D3D-init container) → `sub_00013840` → `sub_001C2480`
+(D3D device/mode setup) → `sub_002D9CE0` / `sub_002D8750` /
+`sub_002DBF80` → `D3D_BlockOnTime` (`sub_002DE0C0`).
+
+**D3D runs before DirectSound** (proven): DirectSound creation
+(`sub_00197022`) is reached only via `sub_00081B30`, called from game
+main *after* D3D init. So the APU/DSP handshake cannot be the boot
+blocker — the APU bootstrap and MMIO handler are still required (the
+guest dies or spins there later), but they are not what is stuck now.
+`game_frames=0` bounds the block to before the first frame hook
+(`sub_000137C0`, first reached inside `sub_0007FCA0`/`sub_000806B0`).
+
+## Ranked block hypotheses (inside `D3D_BlockOnTime`)
+
+- **H1 (leading) — fence stall.** Three unbounded plain-RAM spins in
+  the BlockOnTime neighbourhood: (A) semaphore tail,
+  `while (fence < *semaphore)` (`gen/recomp_0020.c:31587`) — the
+  semaphore word is written only by the push-buffer executor on
+  `BACK_END_WRITE_SEMAPHORE_RELEASE`, and only if `s_sem_va` was set
+  via `nv2a_pb_set_semaphore_target`; (B) PFB flush bit,
+  `while (MEM32(reg+0x100410) & 0x10000)` (`sub_002DDDF0`), cleared
+  only by the `nv2a_flush_ack_thread` when lag ≤ `s_flush_ahead`
+  (262144); (C) register-block flag poll via `sub_002E1A30` (clearer
+  undetermined). **The failure mode:** `sub_002DE0C0_enter`
+  (Android hook) installs the semaphore target + sw-method handler, but
+  **bails silently, with no log**, if the device pointer is unreadable,
+  the device is 0, the semaphore pointer/word is unreadable, or the
+  semaphore is 0/unaligned. If it bails on the *first* BlockOnTime,
+  `s_sem_va` stays 0 and the tail spin can never exit — and there is no
+  retry, because the first BlockOnTime never returns. The hook now logs
+  every bail reason to `moh-runtime.log` (see below).
+- **H2 (close second) — DMA_GET poll** (`sub_002E0B30`,
+  `gen/recomp_0021.c:2236`): `while ((MEM32(dev+0x24) ^
+  MEM32([dev+0x1C20]+0x44)) & 0xFFFFFFF)` — waits for DMA_GET to catch
+  the submitted counter; nothing in the loop advances it, it depends
+  entirely on the host ack thread's scan setting GET=PUT. Reached via
+  `sub_002D9CE0`, the 2nd D3D call in `sub_001C2480`, before
+  `sub_002D8750`'s BlockOnTime.
+- **H3 (demoted) — CRT timer-worker wait** (`sub_001EFF99`): infinite
+  `KeWaitForSingleObject` after spawning a worker, but gated by
+  `MEM32(0x5282E0) != 0` and xrefs show zero writes to `0x5282E0`
+  (BSS → 0 at boot).
+- **Ruled out:** `NtWriteFile` + infinite wait (`sub_001EF5A6`) is only
+  reachable at the very end of game main, after all frame-hook calls;
+  vblank (no vblank wait site in the traced prefix; `AvSetDisplayMode`
+  is never called from generated code); the fence-ring scan in
+  `sub_002DDBF0` is bounded (64 entries).
 
 ## Root causes found by comparing `native_entry.cpp` with desktop `main.c`
 
@@ -94,13 +154,24 @@ untouched.
    - `Runtime: POSIX MMIO fault handler installed …` — the handler is in
      place before the entry call.
    - `Runtime: flat dispatch table built` — dispatch init worked.
+   - **`D3D/NV2A synchronization installed: device=0x… semaphore=0x…`**
+     — decisive for H1. **Absence + hang = the `_enter` hook bailed on
+     the first BlockOnTime** (the log now also prints the exact bail
+     reason: device unreadable / device 0 / semaphore unreadable /
+     semaphore 0 / unaligned). Presence proves the semaphore target was
+     registered, and the stall is downstream (executor/ack thread not
+     running the release).
    - The last `[+…] BEGIN …` line with no matching `END` — **that is the
      blocking step** (memory init / APU / OHCI / kernel / bridge /
      dispatcher lookup / entry).
-   - `Heartbeat:` lines every 2 s with `esp`/`last_icall`: if `esp` and
-     `last_icall` change between samples the guest is making progress
-     (slow init); if they are frozen for minutes it is spinning on one
-     spot — send those two values, they name the loop.
+   - `Heartbeat:` lines every 2 s with `esp`/`last_icall`: guest ESP
+     ranges pinpoint the spin — `0x002DE000–0x002DE208` ⇒ inside
+     BlockOnTime (H1); `0x002E0B30–0x002E0D00` ⇒ DMA_GET poll (H2);
+     `0x002D8750` range ⇒ reg-flag poll; `0x001EFxxx` ⇒ timer wait (H3);
+     `0x001C2xxx` ⇒ D3D init before BlockOnTime; `0x001F0xxx` ⇒ CRT
+     init. If `esp` and `last_icall` change between samples the guest is
+     making progress (slow init); if they are frozen for minutes it is
+     spinning on one spot — send those two values, they name the loop.
    - A `FATAL NATIVE SIGNAL` line means a fault the MMIO handler declined:
      send the `fault_addr`/`pc`/`guest_x86` block, it names the exact
      access.
