@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>   /* GetSystemInfo: host page size */
+#else
+#include <unistd.h>   /* sysconf(_SC_PAGESIZE) */
+#endif
+
 #define VMEM_PAGE           4096u
 
 #define MEM_COMMIT_FLAG     0x1000u
@@ -147,12 +153,43 @@ void guest_vmem_shutdown(void)
 }
 
 /* Commits [start, end) of the host reservation. Zeroes the pages, as
- * VirtualAlloc does. */
+ * VirtualAlloc does.
+ *
+ * The guest commits in 4 KB pages, but the host need not: Android 15+ and
+ * macOS arm64 use 16 KB pages (Playbook cap. 4). A 4 KB commit is a host
+ * mprotect underneath (the POSIX VirtualAlloc shim), and mprotect on a
+ * 4 KB slice that is not host-page aligned fails with EINVAL -- so three
+ * of every four guest pages in this range could not commit at all on a
+ * 16 KB host. Widen the commit to the host pages the range touches, the
+ * "coarse host pages" fix: the tracker above still accounts in 4 KB
+ * pages, and the reservation itself is 64 KB aligned, so the widened
+ * range never leaves it. */
+static size_t host_page_size(void)
+{
+    static size_t page = 0;
+    if (!page) {
+#if defined(_WIN32)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        page = si.dwPageSize ? (size_t)si.dwPageSize : 4096;
+#else
+        long p = sysconf(_SC_PAGESIZE);
+        page = p > 0 ? (size_t)p : 4096;
+#endif
+    }
+    return page;
+}
+
 static int extvma_commit(uint32_t start, uint32_t end)
 {
     void *host = (void *)((uintptr_t)start + (uintptr_t)s_offset);
+    size_t hpage = host_page_size();
+    uintptr_t hstart = (uintptr_t)host & ~(hpage - 1);
+    uintptr_t hend = ((uintptr_t)host + (uintptr_t)(end - start)
+                      + hpage - 1) & ~(hpage - 1);
 
-    if (!VirtualAlloc(host, (SIZE_T)(end - start), MEM_COMMIT, PAGE_READWRITE)) {
+    if (!VirtualAlloc((void *)hstart, (SIZE_T)(hend - hstart), MEM_COMMIT,
+                      PAGE_READWRITE)) {
         fprintf(stderr, "guest_vmem: failed to commit %p (%u bytes, error %lu)\n",
                 host, end - start, GetLastError());
         return 0;

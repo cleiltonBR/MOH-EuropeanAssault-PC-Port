@@ -1,3 +1,6 @@
+/* _POSIX_C_SOURCE before any include: setenv/nanosleep under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
+
 /* The APU brought up and torn down several times in one process.
  *
  * Two kinds of state outlived an instance. The DSP doorbell ack keeps its
@@ -19,6 +22,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>   /* Sleep */
+#endif
 
 #if defined(__APPLE__)
 #  include <malloc/malloc.h>
@@ -131,6 +139,44 @@ static void gate_case(uint8_t *ram)
     mcpx_apu_shutdown(d);
 }
 
+/* The doorbell thread clears the doorbell on its own.
+ *
+ * After init the frame thread is paused (pause_requested), so it polls
+ * nothing until something resumes it -- and on the frame thread alone the
+ * ack stopped whenever that thread ran DirectSound's interrupt routine
+ * (MoH posts doorbell command 3 with DirectSound's lock held, and its
+ * routine waits on the same lock). Only the doorbell thread can clear
+ * the word here, so a clear within the deadline proves it runs. */
+static void test_sleep_ms(int ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static void thread_case(uint8_t *ram)
+{
+    MCPXAPUState *d;
+    int waited = 0;
+
+    set_ack_env("auto");
+    d = bring_up(ram);
+    if (!d) { failures++; return; }
+    *dword(ram, DOORBELL) = 0x44;
+    while (*dword(ram, DOORBELL) != 0 && waited < 2000) {
+        test_sleep_ms(5);
+        waited += 5;
+    }
+    check(*dword(ram, DOORBELL) == 0,
+          "doorbell thread clears it while the frame thread is paused");
+    mcpx_apu_shutdown(d);
+}
+
 /* The ack setting is read again by each instance. */
 static void config_case(uint8_t *ram)
 {
@@ -190,6 +236,7 @@ int main(void)
     if (!ram) { fprintf(stderr, "out of memory\n"); return 2; }
     setvbuf(stdout, NULL, _IONBF, 0);
     gate_case(ram);
+    thread_case(ram);
     config_case(ram);
     cycle_case(ram);
     printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
