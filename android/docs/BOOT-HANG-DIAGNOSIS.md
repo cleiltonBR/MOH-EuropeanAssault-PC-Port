@@ -1366,3 +1366,86 @@ delivered the full 20 KB log last time):
    region list (if confirmed) is guest heap corruption whose writer
    still needs to be found — the `[SAMPLE]` + `[REGION]` + first-seen
    time is what the next round works from.
+
+## Backport experiment — rePOP's "anywhere" first-fit: is the heap corruption placement-dependent? (2026-12-06)
+
+### Why this experiment
+
+After round 8, the user chose to revisit the Vulkan/rePOP pivot
+rather than continue log-rounds. A second pivot study audited the
+host writes into guest memory and rePOP's heap path and concluded
+the writer is guest-side (~80%): the CRT heap is created and
+written by guest code, the host never writes free-list links, and
+the corrupt value `0x0003118D` is a guest `.text` address no host
+writer can produce — so a full pivot would most likely reproduce
+the same freeze with fewer diagnostics. But the study found one
+real difference in rePOP's heap path that could matter: **where
+the heap sits**.
+
+Our 0.16.0 `guest_vmem_allocate` refuses a `base == 0` request
+(`*base < s_mirror_lo` → not handled), so the bridge falls through
+to the bump allocator in low RAM and the CRT heap lands at
+`0x00F81090`. rePOP 0.13.1 treats `base == 0` + pure `MEM_RESERVE`
+as "anywhere" and places it first-fit, 64 KiB aligned, in the
+extended-VMA range above the RAM mirrors (`[s_lo, s_top)`, up to
+`0x7FFE0000`). If the corruption depends on the heap's neighbours
+(an overrun from an adjacent block, an aliasing mirror address),
+moving the heap fixes it; if the writer is a guest wild pointer,
+the corruption follows the heap. This backport tests exactly that
+in one device test, for ~30 lines, instead of a 3–6 week pivot.
+
+### What was backported (branch `android-port-playable`)
+
+`source/xboxrecomp-0.16.0/src/kernel/guest_vmem.c` only:
+
+- `guest_vmem_allocate` gains the `anywhere` branch, ported
+  verbatim from rePOP 0.13.1 (`port/third_party/xboxrecomp/src/
+  kernel/guest_vmem.c`, `guest_vmem_allocate`): round the size up
+  to 4 KiB, scan 64 KiB-aligned candidates from `s_lo` upward for
+  the first free run, allocate it with the existing
+  `allocate_locked` (which refuses mirror addresses and hands
+  `MEM_COMMIT` to `extvma_commit`).
+- Switch `RECOMP_VMEM_ANYWHERE` (default **1** for this experiment
+  build; `=0` restores the pre-experiment behaviour — bump heap in
+  low RAM). Read with the usual cached-`getenv` pattern.
+- Observability: a successful placement logs
+  `[VMEM] anywhere-reserve: base=0x… size=0x… (RECOMP_VMEM_ANYWHERE)`.
+  The `[HEAP]` auditor already prints the heap base
+  (`blocked_cs - 0x580`), so the moved heap shows there too.
+- One deliberate deviation from rePOP: if **no** free range fits
+  above the mirrors, this returns "not handled" and the caller
+  falls back to the bump heap (today's behaviour) instead of
+  failing the reservation with `STATUS_NO_MEMORY` — a hard fail at
+  heap creation would kill boot before the experiment starts.
+  The fallback logs `[VMEM] anywhere-reserve: no free range …;
+  falling back to the bump heap`, and a heap still at `0x00F81090`
+  proves placement was impossible on this device.
+- Untouched on purpose: the 16 KiB host-page commit widening in
+  `extvma_commit()` (rePOP 0.13.1 lacks it — losing it would
+  regress 16 KiB-page phones), the CS layer, the wait cap, the
+  round-8 auditors and PC sampler, the renderer, Windows, no
+  XBE/assets/generated code.
+
+### The two outcomes, and what each proves
+
+After INICIAR JOGO (send the log via the ZIP button):
+
+1. `[VMEM] anywhere-reserve: base=0x74… size=0x…` — the heap
+   moved above the mirrors. Then either:
+   - **Freeze gone**: `icall_count` advances past 3649,
+     `D3D/NV2A synchronization installed`, `game_frames > 0` —
+     **placement was the cause**. Keep the backport (and the
+     switch stays on); no pivot needed at all. Next milestone is
+     the menu, then the Vulkan backend decision.
+   - **Same freeze, `[HEAP] bin 26` with the same bad flink
+     `0x0003118D` at the new heap base** — the corruption followed
+     the heap. **Placement exonerated; the writer is guest code;
+     the pivot is ruled out on evidence.** The next round works
+     from round 8's `[SAMPLE]`/`[REGION]`/first-seen evidence to
+     name and fix the writer at the guest level.
+2. `[VMEM] anywhere-reserve: no free range … falling back` and the
+   heap still at `0x00F81090` — placement was impossible on this
+   device (the host did not reserve the full range above the
+   mirrors). The experiment is inconclusive on placement; the
+   fallback behaviour is exactly the pre-experiment one, so the
+   log is still the round-8 log — work from `[SAMPLE]`/`[REGION]`.
