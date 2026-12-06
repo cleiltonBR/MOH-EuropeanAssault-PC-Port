@@ -1415,7 +1415,18 @@ VOID OutputDebugStringA(LPCSTR str)
     if (str) fputs(str, stderr);
 }
 
-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
+/* Round 9: _exit, not exit. On Windows ExitProcess() does NOT run atexit
+ * handlers or C++ static destructors; exit() does both. Our Android .so
+ * owns a joinable global std::thread (g_thread, the render thread in
+ * native_entry.cpp), whose destructor calls std::terminate() -> abort()
+ * when the process exits from that very thread -- proven locally: a
+ * joinable global std::thread + exit(0) from the thread aborts with
+ * SIGABRT (exit code 134), the exact signature of the 17:40 crash. The
+ * title calls HalReturnToFirmware(2) -> ExitProcess(0) on the render
+ * thread, so exit() could never succeed on this path. _exit() matches
+ * Windows semantics (the watchdog already uses _exit for the same
+ * reason); stdio is flushed first so the exit line is not lost. */
+VOID ExitProcess(UINT exitCode) { fflush(NULL); _exit((int)exitCode); }
 
 BOOL IsDebuggerPresent(void)
 {
