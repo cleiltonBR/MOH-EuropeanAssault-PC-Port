@@ -294,16 +294,93 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
     return 1;
 }
 
+/* Backport experiment: rePOP's "anywhere" first-fit (FulGerNet/rePOP,
+ * guest_vmem_allocate, 0.13.1). RECOMP_VMEM_ANYWHERE (default 1; "0"
+ * restores the pre-experiment behaviour): a base==0 pure MEM_RESERVE
+ * request — how the retail CRT reserves growing heap segments — is
+ * placed first-fit, 64 KiB aligned, in the extended-VMA range above
+ * the RAM mirrors ([s_lo, s_top), up to 0x7FFE0000) instead of falling
+ * through to the bump heap in low RAM, where the CRT heap currently
+ * lands at 0x00F81090 and freezes on a corrupted free-list (bin 26,
+ * flink 0x0003118D). The question this answers in one device test:
+ * is the corruption placement-dependent? If the freeze follows the
+ * heap above the mirrors, the writer is guest code and a runtime
+ * pivot would reproduce it; if the freeze disappears, placement was
+ * the cause and the backport stays. One deliberate deviation from
+ * rePOP: if no free range fits, this returns "not handled" so the
+ * caller falls back to the bump heap (today's behaviour) instead of
+ * failing the reservation with STATUS_NO_MEMORY — a hard fail at heap
+ * creation would kill boot before the experiment starts. The 16 KB
+ * host-page commit widening in extvma_commit() is untouched (rePOP
+ * 0.13.1 lacks it; losing it would regress 16 KB-page phones). */
+static int vmem_anywhere_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("RECOMP_VMEM_ANYWHERE");
+        cached = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
 int guest_vmem_allocate(uint32_t *base, uint32_t *size, uint32_t alloc_type,
                         uint32_t protect, uint32_t *status)
 {
     int handled;
 
-    /* base = 0 means "anywhere", and anything below the mirrors is the heap's. */
-    if (!s_pages || *base < s_mirror_lo)
+    /* base = 0 means "anywhere", and anything below the mirrors is the heap's.
+     * With RECOMP_VMEM_ANYWHERE, a base==0 pure MEM_RESERVE is the
+     * exception: it is placed above the mirrors (see vmem_anywhere_enabled). */
+    int anywhere = vmem_anywhere_enabled()
+        && *base == 0 && alloc_type == MEM_RESERVE_FLAG;
+    if (!s_pages || (!anywhere && *base < s_mirror_lo))
         return 0;
     AcquireSRWLockExclusive(&s_lock);
-    handled = allocate_locked(base, size, alloc_type, protect, status);
+    if (anywhere) {
+        uint64_t rounded = ((uint64_t)*size + VMEM_PAGE - 1)
+            & ~(uint64_t)(VMEM_PAGE - 1);
+        uint32_t candidate;
+        int placed = 0;
+        handled = 1;
+        *status = *size ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+        if (rounded && rounded <= (uint64_t)(s_top - s_lo)) {
+            for (candidate = (s_lo + 0xFFFFu) & ~0xFFFFu;
+                 (uint64_t)candidate + rounded <= s_top;
+                 candidate += 0x10000u) {
+                if (range_is_free(candidate,
+                                  candidate + (uint32_t)rounded)) {
+                    uint32_t chosen = candidate, amount = *size;
+                    allocate_locked(&chosen, &amount, alloc_type, protect,
+                                    status);
+                    if (!*status) {
+                        *base = chosen;
+                        *size = amount;
+                        placed = 1;
+                        fprintf(stderr,
+                                "  [VMEM] anywhere-reserve: base=0x%08X "
+                                "size=0x%08X (RECOMP_VMEM_ANYWHERE)\n",
+                                *base, *size);
+                        fflush(stderr);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!placed) {
+            /* Deviation from rePOP (see above): no free range above the
+             * mirrors — fall back to the bump heap instead of failing the
+             * reservation. The missing [VMEM] line plus a heap at
+             * 0x00F81090 proves placement was impossible on this device. */
+            fprintf(stderr,
+                    "  [VMEM] anywhere-reserve: no free range for size=0x%08X "
+                    "above the mirrors; falling back to the bump heap\n",
+                    *size);
+            fflush(stderr);
+            handled = 0;
+        }
+    } else {
+        handled = allocate_locked(base, size, alloc_type, protect, status);
+    }
     ReleaseSRWLockExclusive(&s_lock);
     return handled;
 }
