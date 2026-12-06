@@ -459,6 +459,13 @@ typedef struct {
     volatile uint32_t wait_obj;     /* guest token/VA waited on, 0 = sleep */
     volatile uint32_t wait_ms;      /* 0xFFFFFFFF = INFINITE, else ms */
     volatile uint32_t wait_active;  /* 1 while inside the wait */
+    /* Round 6: 1 while this thread is inside the blocking
+     * EnterCriticalSection of a contended CS (kernel_rtl.c). The
+     * heartbeat's blocked_caller/cs say which CS the thread entered, not
+     * whether it is still inside the Enter or already past it waiting
+     * for the guest CPU -- the 15:47 log's main thread could be either,
+     * and the two need opposite fixes. */
+    volatile uint32_t blocked_stage; /* 1 = blocked in CS Enter */
 } moh_thread_call_t;
 static moh_thread_call_t g_moh_thread_calls[MOH_THREAD_CALL_SLOTS];
 
@@ -562,6 +569,13 @@ void moh_thread_calls_snapshot(char *buf, size_t len)
                 break;
             used += (size_t)n;
         }
+        /* Round 6: blocked inside the CS Enter (see blocked_stage). */
+        if (g_moh_thread_calls[i].blocked_stage) {
+            n = snprintf(buf + used, len - used, " blocked=cs");
+            if (n < 0 || (size_t)n >= len - used)
+                break;
+            used += (size_t)n;
+        }
     }
 }
 
@@ -634,6 +648,34 @@ void moh_thread_hold_note(uint32_t cs_va, int take)
             }
         }
     }
+}
+
+/* Round 6: record whether this thread is inside the blocking
+ * EnterCriticalSection of a contended CS (kernel_rtl.c sets 1 before the
+ * Enter and 0 after it returns). The snapshot prints blocked=cs, so the
+ * next log can tell a thread blocked in the CS Enter apart from one that
+ * already holds the CS and is waiting for the guest CPU instead. */
+void moh_thread_block_note(uint32_t stage)
+{
+    uint32_t tid = (uint32_t)GetCurrentThreadId();
+    int i;
+    int free_slot = -1;
+    moh_thread_call_t* slot = NULL;
+    for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
+        if (g_moh_thread_calls[i].tid == tid) {
+            slot = &g_moh_thread_calls[i];
+            break;
+        }
+        if (free_slot < 0 && g_moh_thread_calls[i].tid == 0)
+            free_slot = i;
+    }
+    if (!slot) {
+        if (free_slot < 0)
+            return;
+        slot = &g_moh_thread_calls[free_slot];
+        slot->tid = tid;
+    }
+    slot->blocked_stage = stage;
 }
 
 /* Round 5: record the wait a thread is about to block in, called from the

@@ -697,3 +697,245 @@ In order, after INICIAR JOGO:
    freezes with a named holder parked on a named object, the next
    round signals that object (or bounds that wait) instead of
    guessing.
+
+## Round 6 — the wait cap fires but unblocks nothing; the main thread holds its own lock; first real crash (2026-12-06, 15:47 log)
+
+APK from PR #2 run #265, head `17bfc11a` (round 5). Two sessions in
+one log: a previous session that ended in the first real native crash,
+and the current session (start tap at +1.07 s) that hangs.
+
+### The evidence (current session, 15:47:40)
+
+- The cap **does** fire: `[WAIT] ord=234 INFINITE wait on 0x48000001
+  capped to 10000 ms`, `[WAIT] ord=159 … 0x00F7FBFC capped to 10000 ms`,
+  `[WAIT] ord=158 … 0x01182D60 capped to 10000 ms`. KeSetEvent startup
+  signalled (caller `0x001EFE20`). Workers spawn normally.
+- But nothing progresses: heartbeat frozen from t=+3.176 s to +69.184 s,
+  `icall_count=3640` frozen, `esp=0x00F7F554`,
+  `blocked_caller=0x001F2D1A`, `blocked_cs=0x00F81610`,
+  `blocked_ord=277`, `game_frames=0`, `render_frames=53` frozen.
+- `Threads:` shows `wait=0x48000001/10000ms` (tid 1008),
+  `wait=0x01182D60/10000ms` (tid 1009), `wait=0x48000002/10000ms`
+  (tid 1010), `wait=sleep/100ms` (tid 1011) — all frozen, none visibly
+  waking in 60+ s.
+- **New key datum:** `tid=1003 caller=0x001F2D1A ord=277
+  cs=0x00F81610 holds=0x00F81610` — the MAIN thread itself is listed as
+  HOLDING the very CS it is blocked entering. `cs_enters=621`,
+  `cs_leaves=620` (exactly one outstanding Enter).
+  `holder_tid`/`owner_site`/`depth` are STILL 0 in the heartbeat (but
+  see the previous session's `[CS]` line below, where `holder_tid` IS
+  correct).
+- `render_frames=53` vs 113/137/218 in earlier sessions: the render
+  thread stopped producing frames much earlier. That is the start tap
+  happening sooner (+1.07 s vs +17–20 s before), so fewer frames
+  accumulated before the freeze — not a separate regression.
+
+### (a) Why the wait cap does not unblock anything — correction of round 5
+
+The cap **is applied**, in every wait path, verified in code (not
+assumed from the log lines):
+
+- `xbox_nt_timeout_to_ms` (`kernel_sync.c`): a NULL timeout returns
+  `RECOMP_WAIT_CAP_MS` (10000) instead of `INFINITE`. It is used by
+  `xbox_NtWaitForSingleObject[Ex]`, `xbox_NtWaitForMultipleObjectsEx`,
+  `xbox_KeWaitForSingleObject` and `xbox_KeWaitForMultipleObjects` —
+  i.e. ordinals 159/233/234/235/158.
+- `xbox_KeDelayExecutionThread` (`kernel_thread.c`): the
+  `Sleep(INFINITE)` sentinel `0x8000000000000000` is capped the same
+  way (ordinal 99).
+- The `[WAIT]` lines in this log are printed by `moh_thread_wait_note`
+  from the cap value, and the wait functions receive the capped ms —
+  the workers DO wake after 10 s (their waits return `STATUS_TIMEOUT`
+  `0x102`, which the guest wrappers handle) and re-wait or return.
+
+So the cap works; it was aimed at the wrong blocker. **No worker holds
+the heap lock** — `holds=` names only the main thread — so waking
+workers cannot release it. The frozen heartbeat is misleading in two
+ways, and round 5's reading of it was wrong:
+
+- `icall_count` is the MAIN thread's TLS counter. It stays frozen
+  because the main thread is blocked; it says nothing about whether
+  workers woke. The workers have their own TLS counters, which the
+  heartbeat never prints.
+- `wait=` is sticky: `wait_active` clears only on the thread's next
+  kernel-call note. A worker that wakes after 10 s and re-waits within
+  one 2 s heartbeat interval looks frozen. The `Threads:` line cannot
+  prove a worker never woke.
+
+Round 5's model ("a worker holds the heap lock parked in an INFINITE
+wait") is therefore **contradicted by this log**, not confirmed by it:
+the cap fired, the workers' waits are capped, and still nothing moves,
+because the holder is the main thread itself.
+
+### (b) Self-deadlock — correction of round 4
+
+Round 4 claimed "the boot hang cannot be a self-deadlock" because
+`InitializeCriticalSection` creates a `PTHREAD_MUTEX_RECURSIVE` mutex
+and the same mutex is locked for every guest thread. That reasoning was
+correct about the code as written, and **the log contradicts it
+anyway**: the main thread holds `0x00F81610` (per `holds=`, updated
+only after a successful Enter, in `xbox_cs_note_owner`) and is blocked
+entering the same CS from the same malloc (`blocked_caller=0x001F2D1A`,
+`sub_001F2CC5` via `sub_001F0167`). The counts agree with exactly one
+outstanding Enter (`621 - 620 = 1`), and no worker lists the heap lock
+in `holds=`.
+
+What the code rules out and what the log shows cannot both be true, so
+one of these must hold on device (the log cannot distinguish them, and
+round 6 fixes the consequence rather than guessing which):
+
+1. The underlying mutex refuses its owner on some creation path — a
+   non-recursive mutex for this CS, or a second mutex object answering
+   for the same guest CS (e.g. the lazy-init race in
+   `win32_compat.c` `EnterCriticalSection`/`TryEnterCriticalSection`:
+   `if (!cs->LockSemaphore) InitializeCriticalSection(cs)`, and
+   `InitializeCriticalSection` does `memset(cs, 0, …)` before creating
+   the mutex — two threads racing first use can leave two mutexes
+   behind one slot). Ordinals 306 (`RtlTryEnterCriticalSection`) and
+   278/295 (`…AndRegion`) are NOT imported by the XBE (verified in
+   `recompilation/xbe-analysis.json`), so the separate try-table in
+   `kernel_bridge.c` is not involved.
+2. The main thread is NOT blocked in the CS Enter at all: it acquired
+   the lock (which is why `holds=` and `enters - leaves = 1` are
+   exactly right) and is blocked afterwards waiting for the guest CPU
+   (`guest_cpu_acquire`), while a worker spins in guest code holding
+   the CPU without a kernel call. `blocked_caller`/`blocked_cs` are set
+   at thunk entry and stay stale either way, so this log cannot tell
+   (1) from (2).
+
+Either way the fix is the same at this layer, and the next log is built
+to tell them apart (see below).
+
+### (c) The first real crash (previous session, 15:47:34)
+
+`FATAL NATIVE SIGNAL: B fault_addr=0x75A6F5445C si_code=2
+pc=0x7648157430 sp=0x76410AE330 lr=0x764815741C`, guest
+`esp=0xF7FAE4 icall_count=0xA4F`, icall ring
+`0xFE000008/0xFE000004/0x1551E0/0x1B5602`, `eax=ebx=0x7665445C`,
+`ecx=0xF7FAEC`, `edx=0x839EC6B0`. Android exit reason=2, status=11,
+pid 20096. Line just before the crash: `[CS] thread 1010 waiting on
+guest lock 0x83912EF0 (held by thread 1003) holder_tid=1003 holder took
+it at guest 0x001C01D1 (depth 1) enters=365 leaves=363` — so the
+round-4 `OwningThread` fix DOES work for that lock.
+
+Identification (hard arithmetic, not a guess):
+
+- `fault_addr - mem_offset = 0x75A6F5445C - 0x7530900000 = 0x7665445C`
+  **exactly equals guest `eax`/`ebx`**. The faulting access was
+  `MEM32(0x7665445C)` — a write through a pointer that is a HOST
+  `.so` address (module base in that session `0x7644d63000`), not a
+  guest VA. A host pointer leaked into guest code.
+- `pc` offset `0x33F4430` into `libmoh_android.so` resolves (local NDK
+  build, `llvm-addr2line`) to `sub_00151FD0` + `0xC70`
+  (`recomp_0009.c:71542`, in the `MEM32(eax) = esi` tail at
+  `loc_00152049/51`, where `eax` is loaded from the guest stack
+  `[esp+0x14]` — a caller-passed out-pointer). Caveat: the device
+  `.so` is the CI build of the same commit, so the function is likely
+  but not certain; the `fault_addr = eax + mem_offset` identity is
+  build-independent.
+- `sub_00151FD0` is a small CRT table/lookup helper (calls
+  `sub_001B87BA`, `sub_001B8880`, `sub_00155010`, `sub_001B8809`,
+  `sub_001B884D`); the icall ring's other guest functions are
+  `sub_001551E0` (range check over a 5-entry table at `0x4F7450`) and
+  `sub_001B5602` (`return ([arg0]+4 == arg1)`). The thread was in CRT
+  init/heap code doing Enter/Leave pairs, before any D3D code.
+- `x0/x1/x2 = 0xB40000778A9406C8 / 0xB4000078CA9BE650` are MTE-tagged
+  heap pointers (top-byte tag), consistent with heap-allocated
+  structures; `x10 = 0x7530900000` is the guest window base.
+
+Most plausible cause: **heap corruption from the heap-lock defect in
+(b)** — the same defect, manifesting as a crash in one run and a hang
+in the next depending on interleaving. A corrupted CRT structure
+holding a host-looking pointer is written through, and the unmapped
+host address faults with SIGBUS. It is not caused by the wait cap or
+by the unbalanced-Leave guard (neither touches the heap's pointers);
+it is a pre-existing fault the hang had previously masked, because
+earlier runs never got far enough into CRT init for the corrupt pointer
+to be dereferenced. The round-6 lock fix is therefore also the crash
+fix; if a crash recurs after it, the `fault_guest_va` field (below)
+will say at once whether a host pointer leaked again.
+
+### Round 6 changes (branch `android-port-playable`)
+
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_rtl.c`:
+  - **Re-entry fast path** (`RECOMP_CS_REENTRY`, default 1, `0`
+    disables): when the shadow slot's recorded owner re-enters its
+    own CS (`slot->depth > 0 && slot->owner_tid == me`), the take is
+    granted. The pthread mutex is tried first — on a healthy
+    recursive mutex nothing changes. If `TryEnter` fails while the
+    slot says this thread owns the lock, the take proceeds on the
+    slot record (logged, first 8, stderr + `moh-runtime.log` as
+    `[CS] RE-ENTRY …`) instead of deadlocking. This is correct Win32
+    semantics (CSs are recursive) and it fixes mechanism (b)(1)
+    regardless of which creation path produced the defective mutex.
+    The bypassed level is counted in the new slot field `bypassed`.
+  - **Bypass accounting in Leave:** a level taken through the fast
+    path never locked the mutex, so its Leave consumes one `bypassed`
+    level instead of unlocking; unlocking there would free the mutex
+    while an outer mutex-backed level still holds it. `bypassed` is
+    reset when the lock is fully released (`depth` hits 0), so a
+    stale count can never skip a future unlock. Windows untouched.
+  - **Blocked stage:** `moh_thread_block_note(1)` before the
+    blocking `EnterCriticalSection` in the contention path, `0` after
+    it returns — so `Threads:` can print `blocked=cs` and the next
+    log can tell mechanism (b)(1) (blocked in the Enter) from (b)(2)
+    (past the Enter, waiting for the CPU).
+  - **`xbox_cs_blocked_holder(cs_va, …)`:** live holder lookup — the
+    heartbeat now reads the shadow slot every sample, the same source
+    the `[CS]` line reads, instead of the first-contention snapshot
+    in `g_moh_blocked_*` (which is why the 15:47 heartbeat still read
+    `holder_tid=0` while the `[CS]` line named thread 1003).
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_bridge.c`:
+  - Thread-call table gains `blocked_stage`; `moh_thread_block_note`
+    sets it; the snapshot prints `blocked=cs` for a thread inside the
+    CS Enter.
+- `source/xboxrecomp-0.16.0/src/kernel/kernel.h`: declarations for
+  `moh_thread_block_note` and `xbox_cs_blocked_holder`.
+- `android/app/src/main/cpp/native_entry.cpp`:
+  - Heartbeat v5: `holder_tid`/`owner_site`/`depth` now come from the
+    live slot lookup (falling back to the globals when the CS has no
+    slot); new fields `cpu_owner=<tid> cpu_waiting=<n>` from
+    `xbox_GuestCpuOwner()`/`xbox_GuestCpuWaiting()`; `[DEADLOCK?]`
+    uses the live holder too.
+  - Crash report gains `fault_guest_va=0x…` (`fault_addr` minus the
+    guest window base), so the next crash log states the leaked guest
+    VA directly.
+- `source/xboxrecomp-0.16.0/tests/cs_reentry/` (new host test):
+  drives the REAL `kernel_rtl.c` + platform shim — nested
+  Enter/Enter/Leave/Leave balances, cross-thread exclusion holds,
+  unbalanced Leave from a non-owner is skipped — plus the fast-path
+  decision pinned with a non-recursive mutex stand-in (the old
+  sequence times out re-entering; the new decision proceeds and
+  balances, with the mutex still held after the bypassed level is
+  left and free after the matching Leave). 12/12 pass on host.
+  Local NDK build exit 0; `libmoh_android.so` contains
+  `moh_thread_block_note` and `xbox_cs_blocked_holder` (`T`); zero
+  undefined `xbox_`/`recomp_`/`ohci`/`apu_` symbols.
+
+### What the next device run should show
+
+In order, after INICIAR JOGO:
+
+1. `[CS] RE-ENTRY cs=0x00F81610 owner is this thread 1003 but TryEnter
+   failed -- proceeding on the slot record` — the fast path fired, i.e.
+   mechanism (b)(1) was real and the re-entry was granted. If this line
+   never appears and the boot still freezes, the thread was never
+   re-entering — see 3.
+2. `icall_count` advancing past 3640 within a few seconds of the
+   freeze point, `D3D/NV2A synchronization installed` appearing and
+   `game_frames` becoming non-zero (menu). That is the boot proceeding
+   past the heap-lock stall.
+3. If it still freezes, the decisive pair is `blocked=cs` on tid 1003
+   vs `cpu_owner=<other tid> cpu_waiting=<n>` with no `blocked=cs`:
+   - `blocked=cs` on the main thread + a `[CS] RE-ENTRY` line absent
+     means the thread is blocked entering a lock it does NOT own —
+     read `holder_tid` (now live) and that thread's `holds=`/`wait=`.
+   - No `blocked=cs` anywhere + `cpu_owner` stuck on one worker tid
+     for 60+ s means mechanism (b)(2): a worker spins in guest code
+     holding the CPU. The next round then targets the guest-CPU lock,
+     not the CS table.
+4. If it crashes again instead of hanging, the crash line now carries
+   `fault_guest_va=0x…`: a value `>= 0x70000000` that is not a guest
+   mapping means another host pointer leaked into guest code; a value
+   inside the guest image/stack/heap means a genuine guest bug.
+   Send the whole log either way.

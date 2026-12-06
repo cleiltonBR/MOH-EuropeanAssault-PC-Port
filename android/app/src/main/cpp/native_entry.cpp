@@ -70,6 +70,14 @@ extern volatile uint32_t g_moh_blocked_waiter_tid;
 extern "C" void moh_thread_calls_snapshot(char* buf, size_t len);
 /* CS take/release balance (kernel_rtl.c): enters - leaves = locks held. */
 extern "C" void xbox_cs_counts(int* enters, int* leaves);
+/* Round 6: live holder of the blocked CS (kernel_rtl.c) and guest-CPU
+ * state (kernel_guest_cpu.c), so the heartbeat reads the same live
+ * source as the [CS] line instead of the first-contention snapshot. */
+extern "C" void xbox_cs_blocked_holder(uint32_t cs_va, uint32_t* tid,
+                                       uint32_t* site, uint32_t* depth);
+extern "C" int xbox_GuestCpuOn(void);
+extern "C" unsigned long xbox_GuestCpuOwner(void);
+extern "C" int xbox_GuestCpuWaiting(void);
 #endif
 extern "C" int moh_android_is_foreground(void);
 
@@ -329,6 +337,21 @@ void heartbeatThreadMain() {
         moh_thread_calls_snapshot(threadCalls, sizeof(threadCalls));
         int csEnters = 0, csLeaves = 0;
         xbox_cs_counts(&csEnters, &csLeaves);
+        /* Round 6: live holder from the shadow slot (the same source the
+         * [CS] line reads), not the first-contention snapshot in the
+         * globals -- the 15:47 log's holder_tid stayed 0 while the [CS]
+         * line named thread 1003. Plus the guest-CPU state: a thread
+         * that already holds the CS and waits for the CPU looks
+         * identical to one blocked in the CS Enter without it. */
+        uint32_t liveHolderTid = g_moh_blocked_holder_tid;
+        uint32_t liveOwnerSite = g_moh_blocked_owner_site;
+        uint32_t liveDepth = g_moh_blocked_depth;
+        if (g_moh_blocked_cs_va)
+            xbox_cs_blocked_holder(g_moh_blocked_cs_va, &liveHolderTid,
+                                   &liveOwnerSite, &liveDepth);
+        const int cpuOn = xbox_GuestCpuOn();
+        const unsigned long cpuOwner = cpuOn ? xbox_GuestCpuOwner() : 0;
+        const int cpuWaiting = cpuOn ? xbox_GuestCpuWaiting() : 0;
         if (g_icall_count > 0 && lastIcall == lastSeenIcall &&
             g_moh_blocked_caller == lastSeenCaller &&
             g_moh_blocked_cs_va == lastSeenCs) {
@@ -346,6 +369,7 @@ void heartbeatThreadMain() {
                  " blocked_caller=0x%08X blocked_cs=0x%08X blocked_ord=%u blocked_slot=%u"
                  " holder_tid=%u waiter_tid=%u owner_site=0x%08X depth=%u"
                  " cs_enters=%d cs_leaves=%d"
+                 " cpu_owner=%lu cpu_waiting=%d"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
                  " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
@@ -353,10 +377,11 @@ void heartbeatThreadMain() {
                  (unsigned long long)g_icall_count, lastIcall,
                  g_moh_blocked_caller, g_moh_blocked_cs_va,
                  g_moh_blocked_ordinal, g_moh_blocked_slot,
-                 g_moh_blocked_holder_tid, g_moh_blocked_waiter_tid,
-                 g_moh_blocked_owner_site,
-                 g_moh_blocked_depth,
+                 liveHolderTid, g_moh_blocked_waiter_tid,
+                 liveOwnerSite,
+                 liveDepth,
                  csEnters, csLeaves,
+                 cpuOwner, cpuWaiting,
                  stackRet[0], stackRet[1], stackRet[2], stackRet[3],
                  g_icall_trace[(g_icall_trace_idx - 1u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
@@ -375,11 +400,11 @@ void heartbeatThreadMain() {
              * a spurious Leave cleared it while the pthread unlock
              * failed), not that thread 0 holds the lock -- say so. */
             char holder[192];
-            if (g_moh_blocked_holder_tid)
+            if (liveHolderTid)
                 snprintf(holder, sizeof(holder),
                          "thread %u (took it at guest 0x%08X, depth %u)",
-                         g_moh_blocked_holder_tid,
-                         g_moh_blocked_owner_site, g_moh_blocked_depth);
+                         liveHolderTid,
+                         liveOwnerSite, liveDepth);
             else
                 snprintf(holder, sizeof(holder),
                          "unknown thread (owner record empty -- see [CS]"
@@ -434,6 +459,24 @@ void fatalSignalHandler(int signalNumber, siginfo_t* info, void* rawContext) {
             static const char addressPrefix[] = " fault_addr=0x";
             (void)writeCrashData(outputFd, addressPrefix, sizeof(addressPrefix) - 1);
             writeHexValue(fd, info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0);
+            /* Round 6: the guest VA the faulting host address translates
+             * to (fault_addr - guest window base). The 15:47 crash faulted
+             * at 0x75A6F5445C, which is guest VA 0x7665445C -- a host .so
+             * address that leaked into guest code (sub_00151FD0 wrote
+             * through it), not a guest mapping. Printing the translation
+             * here makes the next crash log say so directly instead of
+             * needing the arithmetic by hand. xbox_GetMemoryOffset is a
+             * plain global read, safe in a signal handler. */
+            static const char guestVaPrefix[] = " fault_guest_va=0x";
+            (void)writeCrashData(outputFd, guestVaPrefix, sizeof(guestVaPrefix) - 1);
+            {
+                const uintptr_t faultAddr =
+                    info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+                const uintptr_t memOffset =
+                    static_cast<uintptr_t>(xbox_GetMemoryOffset());
+                writeHexValue(fd, faultAddr >= memOffset && memOffset != 0
+                                  ? faultAddr - memOffset : faultAddr);
+            }
             static const char codePrefix[] = " si_code=";
             (void)writeCrashData(outputFd, codePrefix, sizeof(codePrefix) - 1);
             writeHexValue(fd, info ? (uintptr_t)info->si_code : 0);

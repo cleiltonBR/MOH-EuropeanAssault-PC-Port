@@ -526,6 +526,15 @@ void moh_thread_hold_note(uint32_t cs_va, int take);
 void moh_thread_wait_note(uint32_t ordinal, uint32_t wait_obj,
                           uint32_t timeout_ptr);
 void moh_thread_calls_snapshot(char* buf, size_t len);
+/* Round 6: 1 while the calling thread is inside the blocking
+ * EnterCriticalSection of a contended CS; 0 otherwise. The heartbeat's
+ * Threads: line prints blocked=cs for it. */
+void moh_thread_block_note(uint32_t stage);
+/* Round 6: live holder of a guest CS (kernel_rtl.c): the shadow slot's
+ * current owner/site/depth for cs_va, so the heartbeat reads the same
+ * source as the [CS] line instead of the first-contention snapshot. */
+void xbox_cs_blocked_holder(uint32_t cs_va, uint32_t* tid, uint32_t* site,
+                            uint32_t* depth);
 void xbox_cs_counts(int* enters, int* leaves);
 /* Cap (ms) applied to INFINITE waits: Nt/KeWait* with a NULL timeout, and
  * KeDelayExecutionThread with the Sleep(INFINITE) sentinel. 0 disables.

@@ -206,6 +206,12 @@ typedef struct {
     volatile uint32_t      owner_site;
     volatile unsigned long owner_tid;
     volatile long          depth;
+    /* Round 6: levels taken through the re-entry fast path below, whose
+     * pthread mutex was never locked for that level (the underlying mutex
+     * refused a re-entry by the recorded owner). A Leave consumes one
+     * bypassed level instead of unlocking, so the mutex is freed exactly
+     * when the last mutex-backed level is released. */
+    volatile long          bypassed;
 } XBOX_CS_SLOT;
 
 static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
@@ -501,6 +507,10 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     if (--slot->depth <= 0) {
         slot->depth = 0;
         slot->owner_tid = 0;
+        /* Round 6: a fully released lock has no bypassed levels left;
+         * clear any stale count so a later take cannot skip an unlock
+         * it owes. Balanced code always reaches 0 here. */
+        slot->bypassed = 0;
         /* Round 5: full release -- drop it from the thread's held set. */
         moh_thread_hold_note(
             (uint32_t)((uintptr_t)slot->key - (uintptr_t)g_xbox_mem_offset),
@@ -587,6 +597,62 @@ static pthread_mutex_t *xbox_pt_lock(PRTL_CRITICAL_SECTION guest, int create)
 }
 #endif /* _WIN32 */
 
+/* Round 6: RECOMP_CS_REENTRY (default 1, 0 disables). A Win32 critical
+ * section is recursive: re-entry by the owning thread must succeed. The
+ * 15:47 device log froze with the main thread holding the heap lock
+ * 0x00F81610 (Threads: holds=0x00F81610, cs_enters=621, cs_leaves=620)
+ * and blocked re-entering it from malloc (blocked_caller=0x001F2D1A) --
+ * a self-deadlock the code says cannot happen, because
+ * InitializeCriticalSection creates a PTHREAD_MUTEX_RECURSIVE mutex and
+ * xbox_cs_shadow returns the same slot for the same key. Whatever makes
+ * the underlying mutex refuse its owner (a non-recursive mutex on some
+ * creation path, a second mutex object answering for the same guest CS),
+ * the slot record is the authority this layer has: it can only name this
+ * thread because this thread took the lock and never released it to
+ * depth 0. So when the recorded owner re-enters, the take is granted on
+ * the slot record even if the pthread TryEnter fails (logged, first 8).
+ * The bypassed level is counted in the slot so the matching Leave skips
+ * the unlock instead of unlocking early. RECOMP_CS_REENTRY=0 restores
+ * the pre-round-6 behaviour (block in EnterCriticalSection). */
+static int xbox_cs_reentry_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("RECOMP_CS_REENTRY");
+        mode = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return mode;
+}
+
+/* Round 6: live holder of a guest CS, for the Android heartbeat. The
+ * contention path writes g_moh_blocked_* once, at the first contention;
+ * a frozen boot then keeps showing that snapshot even if the owner
+ * changed. The heartbeat calls this every sample so holder_tid /
+ * owner_site / depth read the same live slot the [CS] line reads. 0s
+ * when the CS has no shadow slot. cs_va is the guest VA. */
+void xbox_cs_blocked_holder(uint32_t cs_va, uint32_t *tid, uint32_t *site,
+                            uint32_t *depth)
+{
+    CRITICAL_SECTION *cs;
+    XBOX_CS_SLOT *slot;
+
+    if (tid) *tid = 0;
+    if (site) *site = 0;
+    if (depth) *depth = 0;
+    if (!cs_va)
+        return;
+    cs = xbox_cs_shadow(
+        (PRTL_CRITICAL_SECTION)((uintptr_t)cs_va + (uintptr_t)g_xbox_mem_offset));
+    if (!cs)
+        return;
+    slot = xbox_cs_slot_of(cs);
+    if (!slot)
+        return;
+    if (tid) *tid = (uint32_t)slot->owner_tid;
+    if (site) *site = slot->owner_site;
+    if (depth) *depth = (uint32_t)slot->depth;
+}
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
 #ifndef _WIN32
@@ -613,6 +679,54 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         return;
     InterlockedIncrement(&g_cs_enters);
     crt_lock_trace("take", CriticalSection);
+    /* Round 6 re-entry fast path (see xbox_cs_reentry_mode): the recorded
+     * owner re-entering its own CS must succeed. Try the mutex first --
+     * on a healthy recursive mutex this is the whole story. If it fails
+     * while the slot says this thread owns the lock, proceed on the slot
+     * record instead of deadlocking, and count the bypassed level so the
+     * matching Leave does not unlock early. */
+    if (xbox_cs_reentry_mode()) {
+        XBOX_CS_SLOT *slot = xbox_cs_slot_of(cs);
+        if (slot && slot->depth > 0 &&
+            (unsigned long)slot->owner_tid ==
+                (unsigned long)GetCurrentThreadId()) {
+            if (TryEnterCriticalSection(cs)) {
+                xbox_cs_note_owner(cs);
+                return;
+            }
+            {
+                static int reentry_logs = 0;
+                if (reentry_logs < 8) {
+                    reentry_logs++;
+                    fprintf(stderr,
+                            "  [CS] RE-ENTRY cs=0x%08X owner is this thread"
+                            " %lu but TryEnter failed -- proceeding on the"
+                            " slot record (RECOMP_CS_REENTRY=0 restores the"
+                            " old block)\\n",
+                            (uint32_t)((uintptr_t)CriticalSection
+                                     - (uintptr_t)g_xbox_mem_offset),
+                            (unsigned long)GetCurrentThreadId());
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    {
+                        char buf[256];
+                        snprintf(buf, sizeof(buf),
+                                 "[CS] RE-ENTRY cs=0x%08X owner is this"
+                                 " thread %lu but TryEnter failed --"
+                                 " proceeding on the slot record",
+                                 (uint32_t)((uintptr_t)CriticalSection
+                                          - (uintptr_t)g_xbox_mem_offset),
+                                 (unsigned long)GetCurrentThreadId());
+                        moh_android_log(buf);
+                    }
+#endif
+                }
+            }
+            slot->bypassed++;
+            xbox_cs_note_owner(cs);
+            return;
+        }
+    }
     if (TryEnterCriticalSection(cs)) {
         xbox_cs_note_owner(cs);
         return;
@@ -709,7 +823,13 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     /* Contended: the holder is a guest thread that needs the CPU to leave
      * it (RECOMP_GUEST_LOCK), so tell the waiters the CPU is free now. */
     xbox_GuestCpuBlocked();
+    /* Round 6: name the stage for the heartbeat (Threads: blocked=cs).
+     * blocked_caller/cs alone cannot say whether the thread is inside
+     * this EnterCriticalSection or already past it and waiting for the
+     * guest CPU -- the 15:47 log's main thread could be either. */
+    moh_thread_block_note(1);
     EnterCriticalSection(cs);
+    moh_thread_block_note(0);
     xbox_cs_note_owner(cs);
     if (g_cs_contention_reports <= 16) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",
@@ -809,7 +929,19 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         InterlockedIncrement(&g_cs_leaves);
         crt_lock_trace("drop", CriticalSection);
         xbox_cs_clear_owner(cs);
-        LeaveCriticalSection(cs);
+        /* Round 6: a level taken through the re-entry fast path never
+         * locked the pthread mutex, so there is nothing to unlock for
+         * it. Consume one bypassed level instead; unlocking here would
+         * free the mutex while an outer mutex-backed level still holds
+         * it (or fail with EPERM on a mutex this thread never locked). */
+        {
+            XBOX_CS_SLOT *slot = xbox_cs_slot_of(cs);
+            if (slot && slot->bypassed > 0) {
+                slot->bypassed--;
+            } else {
+                LeaveCriticalSection(cs);
+            }
+        }
     }
 }
 
