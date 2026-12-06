@@ -29,6 +29,13 @@
 #include <limits.h>
 #include <ucontext.h>
 #include <dlfcn.h>
+#include <sys/ptrace.h>
+#include <sys/user.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <linux/elf.h>
+#include "heap_audit.h"
 
 extern "C" void (*recomp_lookup(uint32_t xbox_va))(void);
 #if defined(MOH_GENERATED_RECOMP_LINKED)
@@ -139,6 +146,11 @@ std::atomic<bool> g_heartbeat_stop{false};
  * dladdr in normal context. RECOMP_PC_SAMPLE=0 disables it. */
 pthread_t g_render_pthread{};
 bool g_render_pthread_valid = false;
+/* Round 8: Linux TID of the render thread, for the ptrace fallback of
+ * the PC sampler (pthread_kill/SIGUSR1 never delivered in the 16:57
+ * log -- see the install site below). Captured alongside pthread_self()
+ * before entry() runs. */
+pid_t g_render_tid = 0;
 volatile sig_atomic_t g_sample_valid = 0;
 volatile uintptr_t g_sample_pc = 0;
 volatile uintptr_t g_sample_sp = 0;
@@ -296,26 +308,11 @@ void appendMapsSummary(const char* title) {
     appendRuntimeLog(summary);
 }
 
-/* Round 7: read-only audit of the guest CRT heap's free lists.
- *
- * The 16:20 log's main thread holds the heap lock (depth 1, taken at the
- * malloc Enter) and spins in pure guest code with no kernel call since
- * -- the only unbounded constructs in the allocator past the Enter are
- * its free-list walks (sub_001F2CC5 at 0x001F2EE5 and 0x001F303D, and
- * sub_001F1E0F at 0x001F1EBD, plus a zero-size-sensitive loop at
- * 0x001F1E47), and each terminates only on well-formed heap metadata.
- * A walk spins forever only if the list is cyclic (or a block header's
- * size word is 0). This auditor tests exactly that, from the host, while
- * the guest spins: it walks the heap's 128 small-bin free lists (heads
- * at heap+0x180, 8 bytes each: flink, blink) following flinks with
- * Floyd's tortoise-and-hare, so a cycle is found without allocation,
- * and checks each node's range, alignment, blink consistency and header
- * size. heapBase is the blocked CS minus 0x580 (the heap lock lives at
- * heap+0x580). Read-only: the spinning thread only reads these lists,
- * so a concurrent host walk cannot observe a half-updated link from it
- * -- any inconsistency reported here is real, not transient. Returns
- * true and fills `out` with the first anomaly ("[HEAP] ..."), or false
- * with a summary when every list is well-formed. */
+/* Round 8: the round-7 bin auditor moved to heap_audit.c
+ * (moh_heap_audit_bins) so the host test suite can pin it; the
+ * region-descriptor list auditor lives there too
+ * (moh_heap_audit_slist). This adapter lets both read guest memory
+ * through the local heapMem32 below. */
 static bool heapMem32(uint32_t va, uint32_t* out)
 {
     if (va < 4 || (size_t)va + 4 > xbox_GetMappedSize())
@@ -326,136 +323,10 @@ static bool heapMem32(uint32_t va, uint32_t* out)
     return true;
 }
 
-static bool auditHeapLists(uint32_t heapBase, char* out, size_t outLen)
+static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
-    const uint32_t mapped = xbox_GetMappedSize();
-    uint32_t totalNodes = 0;
-    for (int bin = 0; bin < 128; ++bin) {
-        const uint32_t head = heapBase + 0x180u + (uint32_t)bin * 8u;
-        uint32_t flink = 0;
-        if (!heapMem32(head, &flink)) {
-            snprintf(out, outLen,
-                     "[HEAP] bin %d head 0x%08X unreadable (heap base 0x%08X?)",
-                     bin, head, heapBase);
-            return true;
-        }
-        if (flink == head) continue; /* empty bin */
-        if (flink < heapBase || flink >= heapBase + mapped ||
-            (flink & 7u)) {
-            snprintf(out, outLen,
-                     "[HEAP] bin %d first flink 0x%08X out of range (heap 0x%08X)",
-                     bin, flink, heapBase);
-            return true;
-        }
-        /* Floyd's tortoise-and-hare on the flink chain. The lists are
-         * circular by design (the chain returns to the head), so the
-         * walk stops as soon as EITHER pointer lands on the head -- a
-         * real cycle is one the pointers meet on WITHOUT touching the
-         * head. Bounded so a runaway chain is reported, not chased. */
-        uint32_t slow = flink, fast = flink;
-        uint32_t steps = 0;
-        bool cycle = false;
-        uint32_t badNode = 0;
-        const char* badWhy = nullptr;
-        bool done = false;
-        while (!done && steps < 8192) {
-            uint32_t nextSlow = 0;
-            if (!heapMem32(slow, &nextSlow)) {
-                badWhy = "unreadable node";
-                badNode = slow;
-                break;
-            }
-            if (nextSlow < heapBase || nextSlow >= heapBase + mapped ||
-                (nextSlow & 7u)) {
-                badWhy = "flink out of range";
-                badNode = nextSlow;
-                break;
-            }
-            slow = nextSlow;
-            if (slow == head) break; /* completed the circle: well-formed */
-            ++totalNodes;
-            /* Blink consistency on this real node: its blink's flink
-             * must point back at it. A zero header size word would make
-             * the sub_001F1E0F remainder loop subtract 0 forever. */
-            uint32_t blink = 0, blinkFlink = 0, header = 0;
-            if (!heapMem32(slow + 4, &blink)) {
-                badWhy = "unreadable blink";
-                badNode = slow;
-                break;
-            }
-            if (blink < heapBase || blink >= heapBase + mapped ||
-                (blink & 7u)) {
-                badWhy = "blink out of range";
-                badNode = blink;
-                break;
-            }
-            if (!heapMem32(blink, &blinkFlink) || blinkFlink != slow) {
-                badWhy = "blink inconsistent";
-                badNode = slow;
-                break;
-            }
-            if (!heapMem32(slow - 8, &header) ||
-                (header & 0xFFFFu) == 0) {
-                badWhy = "zero-size block header";
-                badNode = slow;
-                break;
-            }
-            /* Hare: two steps, each checked; landing on the head ends
-             * the walk well-formed. */
-            for (int h = 0; h < 2 && !done; ++h) {
-                uint32_t nextFast = 0;
-                if (!heapMem32(fast, &nextFast)) {
-                    badWhy = "unreadable node (hare)";
-                    badNode = fast;
-                    break;
-                }
-                if (nextFast < heapBase || nextFast >= heapBase + mapped ||
-                    (nextFast & 7u)) {
-                    badWhy = "flink out of range (hare)";
-                    badNode = nextFast;
-                    break;
-                }
-                fast = nextFast;
-                if (fast == head) {
-                    done = true;
-                    break;
-                }
-            }
-            if (badWhy) break;
-            if (done) break;
-            if (slow == fast) {
-                cycle = true;
-                break;
-            }
-            ++steps;
-        }
-        if (badWhy) {
-            snprintf(out, outLen,
-                     "[HEAP] bin %d %s at node 0x%08X (heap 0x%08X)",
-                     bin, badWhy, badNode, heapBase);
-            return true;
-        }
-        if (cycle) {
-            snprintf(out, outLen,
-                     "[HEAP] bin %d CYCLIC free list: walk from head 0x%08X"
-                     " never returns to it (heap 0x%08X) -- the allocator"
-                     " spins here forever",
-                     bin, head, heapBase);
-            return true;
-        }
-        if (steps >= 8192) {
-            snprintf(out, outLen,
-                     "[HEAP] bin %d runaway list: >8192 nodes without"
-                     " returning to head 0x%08X (heap 0x%08X)",
-                     bin, head, heapBase);
-            return true;
-        }
-    }
-    snprintf(out, outLen,
-             "[HEAP] free lists OK: 128 bins walked, %u nodes, no cycle,"
-             " no bad link, no zero-size header (heap 0x%08X)",
-             totalNodes, heapBase);
-    return false;
+    (void)ctx;
+    return heapMem32(va, out) ? 1 : 0;
 }
 
 /* Heartbeat while entry() runs: every 2 s one line with the stage, the
@@ -641,35 +512,33 @@ void heartbeatThreadMain() {
                      stackRet[0], stackRet[1], stackRet[2], stackRet[3]);
             appendRuntimeLog(dead);
         }
-        /* Round 7: while frozen, sample the render thread's actual host
-         * PC and audit the heap's free lists every 10 s of freeze
-         * (frozenSamples 3, 8, 13, ...). The heartbeat's ESP/registers
-         * are stale for a thread spinning in pure guest code (TLS is
-         * only updated at kernel calls), so these two lines are the
-         * ones that name the stuck function: [SAMPLE] gives the exact
-         * guest function the main thread spins in (resolve the host PC
-         * against libmoh_android.so with addr2line), and [HEAP] says
-         * whether the CRT heap's free list is cyclic -- the only way
-         * the allocator's post-Enter walks spin forever. Both print
-         * regardless of the heartbeat throttle above. */
+        /* Round 7/8: while frozen, sample the render thread's actual
+         * host PC every 10 s of freeze (frozenSamples 3, 8, 13, ...).
+         * The heartbeat's ESP/registers are stale for a thread spinning
+         * in pure guest code (TLS is only updated at kernel calls), so
+         * this line is the one that names the stuck function: [SAMPLE]
+         * gives the exact guest function the main thread spins in
+         * (resolve the host PC against libmoh_android.so with
+         * addr2line). Round 8: SIGUSR1 never delivered in the 16:57
+         * log, so a missed signal now falls back to a ptrace GETREGS
+         * sample of the render thread's Linux TID (same process, own
+         * thread -- no PC or ADB needed), and a failed pthread_kill
+         * logs its errno instead of failing silently. */
         if (frozenSamples >= 3 && (frozenSamples - 3) % 5 == 0) {
             if (pc_sample_enabled() && g_render_pthread_valid) {
-                g_sample_valid = 0;
-                (void)pthread_kill(g_render_pthread, SIGUSR1);
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (g_sample_valid) {
-                    const uintptr_t pc = g_sample_pc;
-                    const uintptr_t sp = g_sample_sp;
-                    g_sample_valid = 0;
+                /* Shared symbolication for both mechanisms. */
+                auto logSample = [](uintptr_t pc, uintptr_t sp,
+                                    const char* via) {
                     Dl_info info{};
-                    char sample[512];
+                    char sample[576];
                     if (dladdr((const void*)pc, &info) &&
                         info.dli_sname) {
                         snprintf(sample, sizeof(sample),
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX %s+0x%llX (so base"
-                                 " 0x%016llX, file offset 0x%llX) -- guest"
-                                 " function spinning in pure guest code",
+                                 " 0x%016llX, file offset 0x%llX) via %s"
+                                 " -- guest function spinning in pure"
+                                 " guest code",
                                  (unsigned long long)pc,
                                  (unsigned long long)sp,
                                  info.dli_sname,
@@ -677,42 +546,170 @@ void heartbeatThreadMain() {
                                                       (uintptr_t)info.dli_saddr),
                                  (unsigned long long)(uintptr_t)info.dli_fbase,
                                  (unsigned long long)((uintptr_t)pc -
-                                                      (uintptr_t)info.dli_fbase));
+                                                      (uintptr_t)info.dli_fbase),
+                                 via);
                     } else {
                         snprintf(sample, sizeof(sample),
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX (no symbol; resolve with"
-                                 " addr2line against libmoh_android.so)",
+                                 " addr2line against libmoh_android.so)"
+                                 " via %s",
                                  (unsigned long long)pc,
-                                 (unsigned long long)sp);
+                                 (unsigned long long)sp, via);
                     }
                     appendRuntimeLog(sample);
+                };
+                g_sample_valid = 0;
+                const int killRc =
+                    pthread_kill(g_render_pthread, SIGUSR1);
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(100));
+                if (g_sample_valid) {
+                    const uintptr_t pc = g_sample_pc;
+                    const uintptr_t sp = g_sample_sp;
+                    g_sample_valid = 0;
+                    logSample(pc, sp, "SIGUSR1");
+                } else if (killRc != 0) {
+                    char missed[256];
+                    snprintf(missed, sizeof(missed),
+                             "[SAMPLE] render thread PC sample missed:"
+                             " pthread_kill failed (errno=%d)",
+                             killRc);
+                    appendRuntimeLog(missed);
+                } else if (g_render_tid > 0) {
+                    /* Signal sent but the handler never ran within
+                     * 100 ms -- read the registers directly. ptrace
+                     * on an own-process thread needs no privileges
+                     * beyond same-UID; every failure mode logs its
+                     * errno so the next log says why it could not. */
+                    bool traced = false;
+                    uintptr_t pc = 0, sp = 0;
+                    if (ptrace(PTRACE_ATTACH, g_render_tid, nullptr,
+                               nullptr) == 0) {
+                        int status = 0;
+                        pid_t w = 0;
+                        do {
+                            w = waitpid(g_render_tid, &status, __WALL);
+                        } while (w < 0 && errno == EINTR);
+                        if (w == g_render_tid) {
+                            /* PTRACE_GETREGS is not defined for
+                             * aarch64 in Bionic's NDK headers; the
+                             * arm64 way is GETREGSET with NT_PRSTATUS
+                             * into a user_regs_struct (regs[31], sp,
+                             * pc, pstate). */
+                            struct user_regs_struct regs{};
+                            struct iovec regset{&regs, sizeof(regs)};
+                            if (ptrace(PTRACE_GETREGSET, g_render_tid,
+                                       reinterpret_cast<void*>(
+                                           NT_PRSTATUS),
+                                       &regset) == 0) {
+                                pc = (uintptr_t)regs.pc;
+                                sp = (uintptr_t)regs.sp;
+                                traced = true;
+                            } else {
+                                char fail[256];
+                                snprintf(fail, sizeof(fail),
+                                         "[SAMPLE] ptrace GETREGSET failed"
+                                         " (errno=%d)", errno);
+                                appendRuntimeLog(fail);
+                            }
+                        } else {
+                            char fail[256];
+                            snprintf(fail, sizeof(fail),
+                                     "[SAMPLE] ptrace waitpid failed"
+                                     " (errno=%d)", errno);
+                            appendRuntimeLog(fail);
+                        }
+                        (void)ptrace(PTRACE_DETACH, g_render_tid,
+                                     nullptr, nullptr);
+                    } else {
+                        char fail[256];
+                        snprintf(fail, sizeof(fail),
+                                 "[SAMPLE] ptrace attach failed"
+                                 " (errno=%d)", errno);
+                        appendRuntimeLog(fail);
+                    }
+                    if (traced) logSample(pc, sp, "ptrace");
                 } else {
                     appendRuntimeLog("[SAMPLE] render thread PC sample"
-                                     " missed (no signal delivery)");
+                                     " missed (no signal delivery, no"
+                                     " TID for ptrace fallback)");
                 }
             }
-            {
-                char audit[512];
-                const uint32_t heapBase = g_moh_blocked_cs_va
-                    ? g_moh_blocked_cs_va - 0x580u : 0;
-                if (heapBase) {
-                    const bool anomaly =
-                        auditHeapLists(heapBase, audit, sizeof(audit));
-                    /* A cycle reported identically on two consecutive
-                     * samples is confirmed real; a one-off is re-checked
-                     * at the next sample instead of being asserted. */
-                    static char prevAudit[512] = {0};
-                    if (anomaly && strcmp(prevAudit, audit) == 0) {
-                        char confirmed[640];
-                        snprintf(confirmed, sizeof(confirmed),
-                                 "%s CONFIRMED (2 samples)", audit);
-                        appendRuntimeLog(confirmed);
-                    } else {
-                        appendRuntimeLog(audit);
+        }
+        /* Round 8: audit the heap on EVERY heartbeat beat, not only
+         * while frozen -- the 16:57 log's bin-26 corruption was only
+         * found after the freeze, so nothing bracketed WHEN it
+         * appeared. Both audits run every 2 s (a few hundred host
+         * reads; the guest mutates the lists concurrently, so a result
+         * is only logged once the SAME string repeats on two beats --
+         * a transient mid-unlink read never logs). The logged line
+         * carries the first-seen time, bracketing the writer to the
+         * window between the last clean beat and that beat.
+         * [HEAP] covers the 128 small-bin free lists (round 7);
+         * [REGION] covers the heap's region-descriptor list headed at
+         * heap+0x38 -- the list sub_001F19DF walks in the heap-grow
+         * path, which the round-7 diagnosis missed and which is the
+         * prime spin suspect now (see BOOT-HANG-DIAGNOSIS.md round 8).
+         * heapBase is the blocked CS minus 0x580 (the heap lock lives
+         * at heap+0x580); audits only run once a block has named it. */
+        {
+            const uint32_t heapBase = g_moh_blocked_cs_va
+                ? g_moh_blocked_cs_va - 0x580u : 0;
+            if (heapBase) {
+                const uint32_t mapped =
+                    (uint32_t)xbox_GetMappedSize();
+                /* One confirmed-change logger shared by both audits. */
+                auto confirmAndLog = [](const char* cur,
+                                        char* lastLogged,
+                                        size_t lastLen,
+                                        char* pending,
+                                        size_t pendingLen,
+                                        long long* firstSeenMs,
+                                        long long nowMs) {
+                    if (strcmp(cur, lastLogged) == 0) {
+                        pending[0] = '\0';
+                        return;
                     }
-                    snprintf(prevAudit, sizeof(prevAudit), "%s", audit);
-                }
+                    if (strcmp(cur, pending) != 0) {
+                        snprintf(pending, pendingLen, "%s", cur);
+                        if (*firstSeenMs < 0) *firstSeenMs = nowMs;
+                        return;
+                    }
+                    /* Same string on two consecutive beats: real. */
+                    char logged[768];
+                    if (*firstSeenMs >= 0 && *firstSeenMs != nowMs)
+                        snprintf(logged, sizeof(logged),
+                                 "%s (first seen t=+%.3fs)", cur,
+                                 (double)*firstSeenMs / 1000.0);
+                    else
+                        snprintf(logged, sizeof(logged), "%s", cur);
+                    appendRuntimeLog(logged);
+                    snprintf(lastLogged, lastLen, "%s", cur);
+                    pending[0] = '\0';
+                    *firstSeenMs = -1;
+                };
+                static char lastHeap[640] = {0};
+                static char pendingHeap[640] = {0};
+                static long long firstHeapMs = -1;
+                static char lastRegion[640] = {0};
+                static char pendingRegion[640] = {0};
+                static long long firstRegionMs = -1;
+                char audit[512];
+                (void)moh_heap_audit_bins(heapRead32Adapter, nullptr,
+                                          heapBase, mapped,
+                                          audit, sizeof(audit));
+                confirmAndLog(audit, lastHeap, sizeof(lastHeap),
+                              pendingHeap, sizeof(pendingHeap),
+                              &firstHeapMs, ms);
+                char region[512];
+                (void)moh_heap_audit_slist(heapRead32Adapter, nullptr,
+                                           heapBase + 0x38u, mapped,
+                                           "[REGION]", region,
+                                           sizeof(region));
+                confirmAndLog(region, lastRegion, sizeof(lastRegion),
+                              pendingRegion, sizeof(pendingRegion),
+                              &firstRegionMs, ms);
             }
         }
 #else
@@ -1398,14 +1395,33 @@ void initializeXboxRuntimeLocked() {
     /* Round 7: install the PC sampler on this (render) thread before
      * entry() runs, so the heartbeat can ask the thread for its actual
      * host PC when it spins in pure guest code. SIGUSR1 is unused by
-     * anything else here; RECOMP_PC_SAMPLE=0 disables it. */
+     * anything else here; RECOMP_PC_SAMPLE=0 disables it.
+     * Round 8: the 16:57 log missed EVERY sample ("no signal
+     * delivery"). The most likely cause is the signal mask: this
+     * thread is created (via std::thread) from a JVM thread, and
+     * ART/JVM threads may inherit SIGUSR1 blocked, in which case
+     * pthread_kill only leaves the signal pending forever. Unblock it
+     * explicitly here and log if it was blocked, so the next log says
+     * which it was. The heartbeat also falls back to a ptrace GETREGS
+     * sample (same-process, own thread) when the signal still does
+     * not deliver, so the spin PC is named either way. */
     if (pc_sample_enabled()) {
+        sigset_t oldMask{};
+        if (pthread_sigmask(SIG_SETMASK, nullptr, &oldMask) == 0 &&
+            sigismember(&oldMask, SIGUSR1))
+            appendRuntimeLog("[SAMPLE] SIGUSR1 was BLOCKED on the render"
+                             " thread; unblocking it for the PC sampler");
+        sigset_t unblock{};
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGUSR1);
+        (void)pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
         struct sigaction sa{};
         sa.sa_sigaction = pcSampleHandler;
         sigemptyset(&sa.sa_mask);
         sa.sa_flags = SA_SIGINFO;
         (void)sigaction(SIGUSR1, &sa, nullptr);
         g_render_pthread = pthread_self();
+        g_render_tid = (pid_t)syscall(SYS_gettid);
         g_render_pthread_valid = true;
     }
     std::thread(heartbeatThreadMain).detach();

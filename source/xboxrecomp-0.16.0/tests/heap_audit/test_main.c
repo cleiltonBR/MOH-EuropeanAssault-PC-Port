@@ -1,0 +1,234 @@
+/* test_main.c -- host tests for the round-8 heap auditors
+ * (android/app/src/main/cpp/heap_audit.c).
+ *
+ * The 16:57 device log (round 7 APK, head fcb7d5f3) proved the CRT heap's
+ * free lists are corrupt: "[HEAP] bin 26 flink out of range at node
+ * 0x0003118D (heap 0x00F81090) CONFIRMED (2 samples)". 0x0003118D is a
+ * guest code address (inside sub_00031170) that the allocator can never
+ * write into a flink slot -- free() only ever stores heap pointers
+ * there -- so the value is corruption, not a misread. These tests pin
+ * the auditors on a fake heap with the real layout (bins at heap+0x180,
+ * 8 bytes each; flink node+0, blink node+4, size-word header node-8;
+ * region-descriptor list headed at heap+0x38):
+ *  - the bin-26 regression verbatim (bad flink 0x0003118D): the message
+ *    must name the NODE address holding the bad link, not only the bad
+ *    value -- the round-7 message printed only the value, which is
+ *    what sent round 8 down the wrong path (is the node a heap block
+ *    or foreign data?).
+ *  - all 128 bins are scanned (round 7 stopped at the first anomaly,
+ *    so bins 27..127 were never checked in the 16:57 log).
+ *  - the region-descriptor list (sub_001F19DF's heap-grow walk, the
+ *    prime spin suspect after round 8 ruled out the bin walks):
+ *    NULL-terminated OK, cyclic, and out-of-range flink.
+ *  - blink/header consistency, zero-size headers, unreadable nodes.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "heap_audit.h"
+
+#define MAPPED 0x10000u
+#define HEAP_BASE 0x1000u
+
+static uint8_t g_heap[MAPPED];
+static int g_failures = 0;
+static int g_checks = 0;
+
+static int fake_read(uint32_t va, uint32_t* out, void* ctx)
+{
+    (void)ctx;
+    if (va < 4 || (uint64_t)va + 4 > MAPPED)
+        return 0;
+    memcpy(out, g_heap + va, 4);
+    return 1;
+}
+
+static void w32(uint32_t va, uint32_t v)
+{
+    memcpy(g_heap + va, &v, 4);
+}
+
+static uint32_t bin_head(int bin)
+{
+    return HEAP_BASE + 0x180u + (uint32_t)bin * 8u;
+}
+
+/* Empty every bin (head points at itself) and clear the region head. */
+static void reset_heap(void)
+{
+    memset(g_heap, 0, sizeof(g_heap));
+    for (int b = 0; b < 128; ++b)
+        w32(bin_head(b), bin_head(b));
+    w32(HEAP_BASE + 0x38u, 0);
+}
+
+/* Link a well-formed 2-node circular list in `bin` at nodes n1, n2:
+ * head -> n1 -> n2 -> head; blinks n1 <- head, n2 <- n1; headers hold
+ * a nonzero size word (bin units, like the real allocator's node-8). */
+static void link_bin_2(int bin, uint32_t n1, uint32_t n2, uint32_t units)
+{
+    const uint32_t head = bin_head(bin);
+    w32(head, n1);
+    w32(n1, n2);
+    w32(n2, head);
+    w32(n1 + 4, head);
+    w32(n2 + 4, n1);
+    w32(n1 - 8, units);
+    w32(n2 - 8, units);
+}
+
+static void check(int cond, const char* name)
+{
+    ++g_checks;
+    if (cond) {
+        printf("  PASS %s\n", name);
+    } else {
+        ++g_failures;
+        printf("  FAIL %s\n", name);
+    }
+}
+
+static void check_contains(const char* hay, const char* needle,
+                           const char* name)
+{
+    ++g_checks;
+    if (strstr(hay, needle) != NULL) {
+        printf("  PASS %s\n", name);
+    } else {
+        ++g_failures;
+        printf("  FAIL %s (missing \"%s\" in \"%s\")\n", name, needle, hay);
+    }
+}
+
+int main(void)
+{
+    char out[640];
+
+    printf("case 1: clean heap (bin 26 well-formed, region list empty)\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 0, "bins clean");
+    check_contains(out, "free lists OK", "bins clean message");
+    check(moh_heap_audit_slist(fake_read, NULL, HEAP_BASE + 0x38u, MAPPED,
+                               "[REGION]", out, sizeof(out)) == 0,
+          "region list empty OK");
+    check_contains(out, "list empty", "region empty message");
+
+    printf("case 2: the 16:57 regression -- bin 26 flink 0x0003118D\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    /* Corrupt n2's flink with the literal value from the device log:
+     * a guest code address (inside sub_00031170), out of the heap
+     * window -- the allocator can never write this into a flink. */
+    w32(HEAP_BASE + 0x1200u, 0x0003118Du);
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "bin 26 anomaly detected");
+    check_contains(out, "bin 26", "message names bin 26");
+    check_contains(out, "flink out of range", "message names the defect");
+    check_contains(out, "0x0003118D", "message carries the bad value");
+    check_contains(out, "0x00002200",
+                   "message names the NODE address (0x1000+0x1200)");
+    check_contains(out, "blink 0x00002000",
+                   "message dumps the node's blink (n1)");
+    check_contains(out, "header 0x0000001A",
+                   "message dumps the node's size header (26 units)");
+
+    printf("case 3: all bins scanned -- corrupt bin 26 AND bin 100\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u, 0x0003118Du);
+    link_bin_2(100, HEAP_BASE + 0x1400u, HEAP_BASE + 0x1600u, 100);
+    w32(HEAP_BASE + 0x1600u, 0xDEADBEEFu);
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "first anomaly still reported");
+    check_contains(out, "bin 26", "first anomaly is bin 26");
+    check_contains(out, "+1 more corrupt bin",
+                   "extra corrupt bins counted");
+    check_contains(out, "100", "extra bin number listed");
+
+    printf("case 4: cyclic bin list (n1 <-> n2, never returns to head)\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u, HEAP_BASE + 0x1000u); /* n2 -> n1: cycle */
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1, "cycle detected");
+    check_contains(out, "CYCLIC", "message names the cycle");
+
+    printf("case 5: zero-size block header in bin 26\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1000u - 8, 0);
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "zero-size header detected");
+    check_contains(out, "zero-size block header", "message names it");
+
+    printf("case 6: blink inconsistent in bin 26\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u + 4, HEAP_BASE + 0x1400u); /* n2 blink -> odd */
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "blink inconsistency detected");
+    check_contains(out, "blink inconsistent", "message names it");
+
+    printf("case 7: region list well-formed (3 nodes, NULL-terminated)\n");
+    reset_heap();
+    const uint32_t r1 = HEAP_BASE + 0x2000u;
+    const uint32_t r2 = HEAP_BASE + 0x2100u;
+    const uint32_t r3 = HEAP_BASE + 0x2200u;
+    w32(HEAP_BASE + 0x38u, r1);
+    w32(r1, r2);
+    w32(r2, r3);
+    w32(r3, 0);
+    check(moh_heap_audit_slist(fake_read, NULL, HEAP_BASE + 0x38u, MAPPED,
+                               "[REGION]", out, sizeof(out)) == 0,
+          "region list OK");
+    check_contains(out, "3 nodes", "message counts the nodes");
+    check_contains(out, "NULL-terminated", "message names the terminator");
+
+    printf("case 8: region list CYCLIC (r3 -> r2, never reaches NULL)\n");
+    reset_heap();
+    w32(HEAP_BASE + 0x38u, r1);
+    w32(r1, r2);
+    w32(r2, r3);
+    w32(r3, r2); /* r3 -> r2: cycle, the sub_001F19DF spin */
+    check(moh_heap_audit_slist(fake_read, NULL, HEAP_BASE + 0x38u, MAPPED,
+                               "[REGION]", out, sizeof(out)) == 1,
+          "region cycle detected");
+    check_contains(out, "CYCLIC", "message names the cycle");
+    check_contains(out, "spins here forever", "message names the effect");
+
+    printf("case 9: region list flink out of range\n");
+    reset_heap();
+    w32(HEAP_BASE + 0x38u, r1);
+    w32(r1, 0x0003118Du); /* the same foreign code address */
+    check(moh_heap_audit_slist(fake_read, NULL, HEAP_BASE + 0x38u, MAPPED,
+                               "[REGION]", out, sizeof(out)) == 1,
+          "region bad flink detected");
+    check_contains(out, "flink 0x0003118D out of range",
+                   "message names the bad flink");
+    check_contains(out, "0x00003000",
+                   "message names the node holding it (r1)");
+
+    printf("case 10: region head slot unreadable\n");
+    reset_heap();
+    check(moh_heap_audit_slist(fake_read, NULL, MAPPED + 0x100u, MAPPED,
+                               "[REGION]", out, sizeof(out)) == 1,
+          "unreadable head slot detected");
+    check_contains(out, "head slot", "message names the head slot");
+
+    printf("case 11: bin 0 (large-block bin) well-formed -- the bin the\n"
+           "  allocator's own post-Enter walks actually traverse\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 0, "bin 0 clean");
+
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}

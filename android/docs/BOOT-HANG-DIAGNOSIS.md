@@ -1171,3 +1171,198 @@ from t=0 to the first freeze):
    they diagnose and harden; the cyclic list itself is guest heap
    corruption whose writer is still to be found — the `[SAMPLE]` +
    `[HEAP]` pair is what the next round works from).
+
+## Round 8 — bin 26 is corrupt, but the spin is not in a bin walk; the PC sampler never delivered (2026-12-06, 16:57 log)
+
+Device log: session 16:57, APK from PR #2 run #267, head `fcb7d5f3`
+(round 7). It arrived **complete** via the new ZIP share (20,071 bytes,
+154 lines, no truncation) — the ZIP feature is proven on device. The
+round-7 diagnostics fired, and the verdict is in: the heap IS corrupt,
+but not in the way round 7 predicted, and the sampler that was supposed
+to name the spin location never delivered a single sample.
+
+### What bin 26 / node 0x0003118D is
+
+- **Bin 26 holds 416-byte free blocks** (bin = size>>4; heads at
+  heap+0x180, 8 bytes each: flink at node+0, blink at node+4, size-word
+  header at node-8; heap lock at heap+0x580, heap base here
+  0x00F81090 = blocked_cs 0x00F81610 − 0x580). The auditor reads the
+  right structure — verified against the allocator disassembly
+  (`sub_001F2CC5` in `recompilation/disasm/asm/text.asm`): bin heads,
+  flink/blink offsets and the lock offset all match. The report is
+  NOT a misread.
+- **`0x0003118D` is a guest code address, not a heap pointer and not a
+  size field.** It lies inside `sub_00031170` (0x31170..0x31227), at
+  its `push edi` instruction — a mid-function address, not a function
+  start and not a return address (the preceding instruction at
+  0x3118B is `mov eax, [esi]`, 2 bytes). No instruction references
+  0x3118D as an immediate. `sub_00031170` has no direct callers
+  (called via vtable/function pointer; a C++ method calling virtual
+  functions `[eax+0x64]`, `[eax+0xc]`, `[edx+0x40]`, `[edx+4]`).
+- **The allocator can never write that value into a flink slot.**
+  Free-list insertion writes head/node addresses; malloc unlink
+  propagates neighbour pointers. Every value the allocator stores in
+  a flink is a heap pointer. A code address in a flink is therefore
+  **corruption written by a wild guest write** (or a misdirected
+  unlink write) — the same failure family as round 6's SIGBUS
+  (`MEM32(0x7665445C)`, a host address written through a guest
+  pointer). It is not plausibly a truncated host pointer either:
+  0x0003118D is far below any host mapping and sits exactly inside
+  the guest image.
+- **The round-7 message hid the key fact.** It printed the bad VALUE
+  only ("flink out of range at node 0x0003118D") — the printed
+  address IS the value, not the node. The node address itself (which
+  heap block holds the corrupted flink, and what its blink/header
+  say — a genuine free block with one overwritten word, or foreign
+  data) was never in the log. That is what sent this round down the
+  wrong path first.
+
+### Correction to round 7: the spin is NOT in a bin walk
+
+- All unbounded loops in `sub_001F2CC5` (malloc) walk **bin 0's
+  list** (large blocks): 0x001F2EE5 (find large block), 0x001F303D /
+  0x001F3115 / 0x001F324C (insert remainder, sorted), plus the free
+  function `sub_001F1E0F` walk at 0x001F1EBD (reached from malloc at
+  0x001F327B when the remainder > 0xFF00 units). The auditor
+  validates bins 0–25 as well-formed (it returns at the first
+  anomaly, bin 26, so bins 27–127 were never checked) — so the
+  bin-26 corruption does NOT directly explain the spin. The
+  `rep stosd` zero-fill at 0x001F32E5 happens AFTER the Leave
+  (0x001F32BF), so the thread is not there (lock still held,
+  leaves=620).
+- **Strongest spin candidate: `sub_001F19DF`'s region-descriptor
+  list walks.** Two NULL-terminated walks over the list headed at
+  heap+0x38 (find loop at 0x001F1A02–0x001F1A1A; max-scan loop at
+  0x001F1B4F–0x001F1B63), reached via malloc → heap-grow
+  (`sub_001F2470`, called at 0x001F2F14 when no free block fits) →
+  `sub_001F19DF` (called at 0x001F24B9, BEFORE any
+  `NtAllocateVirtualMemory` icall). A cyclic region list spins
+  forever with no icalls, holding the heap lock — matching every
+  observed symptom (icall_count frozen at 3649, lock held at depth
+  1, no kernel calls, pure guest code). The region list was NOT
+  audited at all by round 7. `sub_001F19DF` is also called by
+  `sub_001F1F25`.
+- The guest CPU lock is not the cause (round 7 already established
+  this, re-verified): `xbox_GuestCpuAcquire()` is a no-op if TLS
+  `t_held`; `xbox_GuestCpuPreempt` (back-edge hand-off) is never
+  called by this game's generated code (ZERO back-edge yields in
+  the 22 generated files); `cpu_owner=1003, cpu_waiting=4` is a
+  consequence of the spin, not the cause.
+
+### Why the PC sampler missed every sample
+
+- The handler IS installed on the render thread before `entry()`
+  (`native_entry.cpp`: `sigaction(SIGUSR1)` in
+  `initializeXboxRuntimeLocked()`, `g_render_pthread =
+  pthread_self()` just before `entry()`; render chain verified:
+  `nativeStart` (JNI) → `std::thread(renderLoop, window)` →
+  `renderLoop` → `initializeXboxRuntimeLocked()` → `entry()`).
+  Only SIGUSR1 uses in the codebase are the sampler install and the
+  heartbeat's `pthread_kill`. No other `sigaction` touches SIGUSR1
+  (crash handlers: SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE; MMIO
+  handler: SIGSEGV/SIGBUS).
+- **Most likely cause (unproven from the log): SIGUSR1 blocked in
+  the render thread's inherited signal mask.** The thread is created
+  (via `std::thread`) from a JVM thread, and ART/JVM threads may
+  inherit SIGUSR1 blocked — in which case `pthread_kill` only leaves
+  the signal pending forever and the handler never runs. The other
+  candidate (thread stuck in an uninterruptible host futex wait) is
+  inconsistent with the evidence: the thread spins in pure guest
+  code (no kernel calls, icall_count frozen), not in a host wait.
+- Either way the round-7 sampler had no fallback and no error
+  reporting: a failed `pthread_kill` logged nothing, and a pending
+  signal looked identical to a delivered one.
+
+### Fixes applied (branch `android-port-playable`)
+
+1. **PC sampler fixed** (`native_entry.cpp`):
+   - SIGUSR1 is now **explicitly unblocked on the render thread**
+     before installing the handler, and the install logs
+     `[SAMPLE] SIGUSR1 was BLOCKED on the render thread; unblocking
+     it` if it was blocked — so the next log says which it was.
+   - The render thread's **Linux TID is captured**
+     (`syscall(SYS_gettid)`, `g_render_tid`) alongside the
+     `pthread_t`.
+   - On a missed signal, the heartbeat now falls back to a
+     **ptrace GETREGS sample**: `PTRACE_ATTACH` the render TID,
+     `waitpid(__WALL)`, `PTRACE_GETREGSET` with `NT_PRSTATUS` into a
+     `struct user_regs_struct`, `PTRACE_DETACH` — same process, own
+     thread, no PC or ADB needed. (Note: `PTRACE_GETREGS` is not
+     defined for aarch64 in Bionic's NDK headers; `GETREGSET` is the
+     arm64 way.) Every failure mode logs its errno (`pthread_kill`
+     rc, attach/waitpid/GETREGSET), and the `[SAMPLE]` line is tagged
+     with the mechanism (`via SIGUSR1` / `via ptrace`), so the next
+     log names the spin PC either way.
+   - Gated by the existing `RECOMP_PC_SAMPLE` (default 1).
+2. **Heap auditors extracted and hardened**
+   (`android/app/src/main/cpp/heap_audit.{c,h}`, pure C, no platform
+   deps; `native_entry.cpp` keeps only the `heapMem32` reader and a
+   thin adapter; `CMakeLists.txt` links `heap_audit.c`):
+   - **Bin auditor v2** (`moh_heap_audit_bins`): scans **all 128
+     bins** instead of stopping at the first anomaly (the 16:57 log
+     never checked bins 27–127); the message now names the **node
+     address** holding the bad link AND the bad value AND the node's
+     blink/header when readable, plus a count of further corrupt
+     bins. Also fixed a real gap the host test exposed: round 7
+     checked a node's header only after advancing, so the **first
+     node's header in each bin was never validated** — the check now
+     runs before advancing.
+   - **Region-list auditor** (`moh_heap_audit_slist`): Floyd cycle
+     detection + range/alignment checks on the NULL-terminated list
+     headed at heap+0x38 — the list `sub_001F19DF` walks. A cycle
+     reports `[REGION] CYCLIC list ... -- the guest spins here
+     forever`.
+   - **Both audits now run on EVERY heartbeat beat** (not only while
+     frozen), with 2-sample change detection: a result is logged
+     only when the same string repeats on two consecutive beats (a
+     transient mid-unlink read never logs), and the logged line
+     carries `(first seen t=+X.XXXs)` — bracketing the writer to the
+     window between the last clean beat and that beat. This is what
+     will name the corruption writer in the next log: the first-seen
+     time plus the node address/blink/header say which allocation
+     the wild write landed on.
+3. **Host test**: new `source/xboxrecomp-0.16.0/tests/heap_audit/`
+   (standalone CMakeLists, links the real `heap_audit.c`): 11 cases,
+   **33/33 checks PASS** — clean heap, the bin-26 regression
+   verbatim (bad flink 0x0003118D, node address + blink + header in
+   the message), all-bins scanning (corrupt 26 AND 100), cyclic bin
+   list, zero-size header, blink inconsistency, region list
+   well-formed / cyclic / out-of-range, unreadable head slot, bin 0
+   well-formed.
+4. **No behaviour change to the allocator, the CS layer, or the
+   guest.** The round-6 re-entry fast-path is untouched (it did not
+   fire in the 16:57 log: no `[CS] RE-ENTRY` / `RE-ENTRY refused`
+   lines — consistent with a first-level Enter at depth 1), the wait
+   cap and CS guard are untouched, Windows untouched, no XBE/assets/
+   generated code committed.
+
+### What the next device run should show
+
+In order, after INICIAR JOGO (send the log via the ZIP button — it
+delivered the full 20 KB log last time):
+
+1. `[SAMPLE] render thread host PC=0x… <guest function>+0x… via
+   SIGUSR1` (or `via ptrace`) — the exact function the main thread
+   spins in. If it names `sub_001F19DF` (region-list walk), the
+   region-list diagnosis is confirmed at instruction level; if it
+   names a bin-0 walk in `sub_001F2CC5`/`sub_001F1E0F`, the spin is
+   in the bins after all. If the line says `SIGUSR1 was BLOCKED`,
+   the mask hypothesis is confirmed as the sampler failure cause.
+2. `[REGION] CYCLIC list … -- the guest spins here forever` (or
+   `[REGION] list OK: N nodes, NULL-terminated`) — the decisive
+   verdict on the prime suspect. A `[HEAP]` line with
+   `(first seen t=+X.XXXs)` and a node address brackets the bin-26
+   writer's time and target.
+3. `[HEAP] bin 26 flink 0x0003118D out of range at node 0x… (node
+   blink 0x… header 0x…)` — with the node address this time: if
+   blink/header look like a genuine free block, the corruption is
+   one overwritten word in a real block; if they look like foreign
+   data, the "node" itself is not a free block and the auditor's
+   walk entered foreign memory earlier.
+4. `icall_count` advancing past 3649, `D3D/NV2A synchronization
+   installed`, `game_frames > 0` — the boot proceeding past the
+   allocator stall. **Not expected from this round alone**: it
+   diagnoses the spin location and brackets the writer; the cyclic
+   region list (if confirmed) is guest heap corruption whose writer
+   still needs to be found — the `[SAMPLE]` + `[REGION]` + first-seen
+   time is what the next round works from.
