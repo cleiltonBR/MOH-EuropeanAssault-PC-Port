@@ -29,6 +29,12 @@ void game_sampler_note_thread(void) {}
 
 extern void moh_android_note_frame(void);
 
+/* Note: this file previously used the g_xbox_mem_offset global in
+ * moh_guest_read32() without declaring it, which broke the NDK build of
+ * moh_generated_recomp_arm64 and turned CI red at 725a9d6 (2026-11-25).
+ * Fixed in ac8923d by using the xbox_GetMemoryOffset() accessor instead;
+ * no extern declaration for the global is needed here. */
+
 void sub_000137C0(void)
 {
     game_patch_000137C0();
@@ -133,8 +139,14 @@ static int moh_guest_dword_readable(uint32_t va)
 
 static uint32_t moh_guest_read32(uint32_t va)
 {
+    /* Use the xbox_GetMemoryOffset() accessor (declared in
+     * kernel/xbox_memory_layout.h, already included above) instead of the
+     * g_xbox_mem_offset global: this file never declared that variable, so
+     * using it here was a compile error ("'g_xbox_mem_offset' undeclared")
+     * that broke the moh_generated_recomp_arm64 target in CI from 725a9d6
+     * on. The accessor returns the same offset (g_memory_offset). */
     const uintptr_t host = (uintptr_t)((ptrdiff_t)(uintptr_t)va
-                                       + g_xbox_mem_offset);
+                                       + xbox_GetMemoryOffset());
     return *(volatile uint32_t *)host;
 }
 

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.os.Build
 import android.content.Intent
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -11,9 +12,12 @@ import android.os.Looper
 import android.provider.DocumentsContract
 import android.database.Cursor
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -30,8 +34,48 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSetGameDirectory(path: String)
     private external fun nativeConfigureLogging(directory: String)
     private external fun nativeRequestGameStart()
+    private external fun nativeSetPadState(
+        buttons: Int, a: Int, b: Int, x: Int, y: Int, black: Int, white: Int,
+        lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int
+    )
 
     private lateinit var status: TextView
+    private lateinit var touchControls: TouchControls
+    private val touchState = PadState()
+    private val padState = PadState()
+    private val autoState = PadState()
+    private var physicalPadConnected = false
+    private var autopilot: Autopilot? = null
+
+    private fun forwardMergedPad() {
+        val merged = PadState()
+        merged.mergeFrom(touchState)
+        merged.mergeFrom(padState)
+        merged.mergeFrom(autoState)
+        nativeSetPadState(
+            merged.buttons,
+            merged.analog[PadAnalog.A], merged.analog[PadAnalog.B],
+            merged.analog[PadAnalog.X], merged.analog[PadAnalog.Y],
+            merged.analog[PadAnalog.BLACK], merged.analog[PadAnalog.WHITE],
+            merged.analog[PadAnalog.LT], merged.analog[PadAnalog.RT],
+            merged.lx, merged.ly, merged.rx, merged.ry)
+    }
+
+    private val deviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(id: Int) = updateTouchVisibility()
+        override fun onInputDeviceRemoved(id: Int) = updateTouchVisibility()
+        override fun onInputDeviceChanged(id: Int) = updateTouchVisibility()
+    }
+
+    private fun updateTouchVisibility() {
+        physicalPadConnected = GamepadInput.isGamepadConnected()
+        if (physicalPadConnected) {
+            touchControls.releaseAll()
+            touchState.clear()
+        }
+        touchControls.visibility = if (physicalPadConnected) View.GONE else View.VISIBLE
+        forwardMergedPad()
+    }
     private val handler = Handler(Looper.getMainLooper())
     private val importRequest = 401
     private val refreshStatus = object : Runnable {
@@ -81,6 +125,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.addView(rendererSurface, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
+        touchControls = TouchControls(this)
+        touchControls.listener = object : TouchControls.Listener {
+            override fun onPadState(state: PadState) {
+                if (physicalPadConnected) return // physical pad owns the input
+                touchState.buttons = state.buttons
+                touchState.analog = state.analog.copyOf()
+                touchState.lx = state.lx; touchState.ly = state.ly
+                touchState.rx = state.rx; touchState.ry = state.ry
+                forwardMergedPad()
+            }
+        }
+        root.addView(touchControls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        updateTouchVisibility()
+        (getSystemService(INPUT_SERVICE) as InputManager)
+            .registerInputDeviceListener(deviceListener, handler)
+
         status = TextView(this).apply {
             text = "Medal of Honor: European Assault\n\nImporte a pasta do jogo para preparar os arquivos."
             textSize = 14f
@@ -116,9 +177,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             text = "COMPARTILHAR LOGS"
             setOnClickListener { shareDiagnostics() }
         }
+        val autopilotButton = Button(this).apply {
+            text = "AUTOPILOT: TÍTULO → MENU"
+            setOnClickListener {
+                val script = try {
+                    assets.open("title_to_menu.padscript").bufferedReader().readText()
+                } catch (e: Exception) { appendLocalLog("Autopilot: script missing: $e"); return@setOnClickListener }
+                val errors = mutableListOf<String>()
+                val ap = Autopilot { state ->
+                    autoState.buttons = state.buttons
+                    autoState.analog = state.analog.copyOf()
+                    autoState.lx = state.lx; autoState.ly = state.ly
+                    autoState.rx = state.rx; autoState.ry = state.ry
+                    forwardMergedPad()
+                }
+                if (ap.load(script, errors) <= 0) {
+                    appendLocalLog("Autopilot: no steps ($errors)"); return@setOnClickListener
+                }
+                if (errors.isNotEmpty()) appendLocalLog("Autopilot: warnings: $errors")
+                autopilot?.stop()
+                autopilot = ap
+                ap.start()
+                Toast.makeText(this@MainActivity, "Autopilot a correr.", Toast.LENGTH_SHORT).show()
+            }
+        }
         actions.addView(startButton)
         actions.addView(importButton)
         actions.addView(shareLogsButton)
+        actions.addView(autopilotButton)
         root.addView(actions, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         setContentView(root)
@@ -403,6 +489,27 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (GamepadInput.handleKey(padState, event)) { forwardMergedPad(); return true }
+        return super.onKeyDown(keyCode, event)
+    }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (GamepadInput.handleKey(padState, event)) { forwardMergedPad(); return true }
+        return super.onKeyUp(keyCode, event)
+    }
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (GamepadInput.handleMotion(padState, event)) { forwardMergedPad(); return true }
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun onPause() {
+        autopilot?.stop(); autopilot = null
+        touchControls.releaseAll()
+        touchState.clear(); padState.clear(); autoState.clear()
+        forwardMergedPad()
+        super.onPause()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) { nativeStart(holder.surface) }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         nativeStop()
@@ -411,6 +518,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) { nativeStop() }
 
     override fun onDestroy() {
+        try {
+            (getSystemService(INPUT_SERVICE) as InputManager)
+                .unregisterInputDeviceListener(deviceListener)
+        } catch (_: Exception) { }
         handler.removeCallbacks(refreshStatus)
         nativeStop()
         nativeShutdown()
