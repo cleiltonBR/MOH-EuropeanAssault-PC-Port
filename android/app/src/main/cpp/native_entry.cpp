@@ -199,6 +199,12 @@ char g_crash_report_path[PATH_MAX] = {0};
 volatile sig_atomic_t g_crash_report_fd = -1;
 volatile sig_atomic_t g_crash_logged = 0;
 
+/* Round 9: backtrace() is only in libc from API 33 (minSdk is 26), so
+ * the fatal-signal handler cannot call it directly -- it is resolved
+ * once here at install time and skipped when libc lacks it. */
+typedef int (*moh_backtrace_fn)(void**, int);
+static moh_backtrace_fn g_moh_backtrace_fn = nullptr;
+
 void writeCrashData(int fd, const void* data, size_t size) {
     if (fd >= 0) (void)write(fd, data, size);
     const int reportFd = g_crash_report_fd;
@@ -772,6 +778,37 @@ void fatalSignalHandler(int signalNumber, siginfo_t* info, void* rawContext) {
             (void)writeCrashData(outputFd, codePrefix, sizeof(codePrefix) - 1);
             writeHexValue(fd, info ? (uintptr_t)info->si_code : 0);
 
+            /* Round 9: name the aborting thread. The 17:40 SIGABRT
+             * (signal 6, status 6) arrived with all-zero guest TLS,
+             * so the aborting thread never ran guest code -- but the
+             * report carried no thread id and no host backtrace, so
+             * WHICH host thread aborted stayed unknown. gettid() is
+             * async-signal-safe; the backtrace is best-effort (the
+             * handler already does file I/O) and its addresses resolve
+             * offline against libmoh_android.so / libc using the
+             * dispatcher line's module base -- subtract 1 from each
+             * return address before addr2line, as usual. backtrace()
+             * is only declared from API 33 (minSdk is 26), so it is
+             * resolved once via dlsym at install time and skipped
+             * (empty host_bt) on devices where libc lacks it. */
+            static const char tidPrefix[] = " abort_tid=0x";
+            (void)writeCrashData(outputFd, tidPrefix, sizeof(tidPrefix) - 1);
+            writeHexValue(fd, (uintptr_t)syscall(SYS_gettid));
+            {
+                void* bt[12];
+                int nbt = 0;
+                if (g_moh_backtrace_fn) nbt = g_moh_backtrace_fn(bt, 12);
+                static const char btPrefix[] = " host_bt=";
+                (void)writeCrashData(outputFd, btPrefix, sizeof(btPrefix) - 1);
+                for (int i = 0; i < nbt; ++i) {
+                    if (i) {
+                        static const char comma[] = ",";
+                        (void)writeCrashData(outputFd, comma, sizeof(comma) - 1);
+                    }
+                    writeHexValue(fd, (uintptr_t)bt[i]);
+                }
+            }
+
 #if defined(__aarch64__)
             const ucontext_t* context = static_cast<const ucontext_t*>(rawContext);
             if (context) {
@@ -936,6 +973,11 @@ void fatalSignalHandler(int signalNumber, siginfo_t* info, void* rawContext) {
     return;
 }
 void installCrashDiagnostics() {
+    /* Round 9: resolve backtrace() once, here, so the fatal handler
+     * never calls dlsym (and never references a symbol older devices
+     * lack -- minSdk 26, backtrace() is API 33+). */
+    g_moh_backtrace_fn =
+        (moh_backtrace_fn)dlsym(RTLD_DEFAULT, "backtrace");
     struct sigaction action{};
     action.sa_sigaction = fatalSignalHandler;
     sigfillset(&action.sa_mask);
