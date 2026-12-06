@@ -351,6 +351,21 @@ static void xbox_guest_backtrace(int depth)
 static LONG g_cs_contention_reports;
 static LONG g_cs_enters, g_cs_leaves;
 
+/* Holder of the lock a thread is currently blocked on (Android heartbeat).
+ * Set in the contention path of xbox_RtlEnterCriticalSection; read by the
+ * heartbeat alongside g_moh_blocked_cs_va. Never cleared: when the boot
+ * freezes, these still name the holder. See kernel_bridge.c for the
+ * matching blocked-call state. */
+volatile uint32_t g_moh_blocked_holder_tid = 0;   /* host thread id holding the lock */
+volatile uint32_t g_moh_blocked_owner_site = 0;   /* guest VA where the holder took it */
+volatile uint32_t g_moh_blocked_depth = 0;        /* holder's recursion depth */
+
+#ifdef __ANDROID__
+/* moh-runtime.log sink (native_entry.cpp). The [CS] contention report
+ * previously went to stderr/logcat only, which the user never sees. */
+extern void moh_android_log(const char *message);
+#endif
+
 /* Which CRT lock is this?
  *
  * MSVC keeps its internal locks in a table of {CRITICAL_SECTION*, refcount}
@@ -481,6 +496,10 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         xbox_cs_note_owner(cs);
         return;
     }
+    /* The holder is recorded for the heartbeat even when the stderr report
+     * below is capped: a frozen boot's contention is usually the first one,
+     * but the globals must name the holder whenever it happens. */
+    g_moh_blocked_holder_tid = (uint32_t)(uintptr_t)cs->OwningThread;
     if (InterlockedIncrement(&g_cs_contention_reports) <= 16) {
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
@@ -500,15 +519,39 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
              * says who is blocked; this is the half that says who to look
              * at. */
             XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
-            if (slot && slot->owner_tid)
+            if (slot && slot->owner_tid) {
                 fprintf(stderr, "  [CS]   holder thread %lu took it at guest"
                                 " 0x%08X (depth %ld)\n",
                         slot->owner_tid, slot->owner_site, slot->depth);
+                g_moh_blocked_owner_site = slot->owner_site;
+                g_moh_blocked_depth = (uint32_t)slot->depth;
+            }
         }
         fprintf(stderr, "  [CS] enters=%ld leaves=%ld (outstanding %ld)\n",
                 g_cs_enters, g_cs_leaves, g_cs_enters - g_cs_leaves);
         xbox_guest_backtrace(10);
         fflush(stderr);
+#ifdef __ANDROID__
+        {
+            /* Same facts, in moh-runtime.log: the user shares that file,
+             * not logcat. The backtrace stays stderr-only; the caller VA
+             * is already in the heartbeat's blocked_caller field. */
+            char buf[512];
+            int idx = xbox_crt_lock_index(
+                (uint32_t)((uintptr_t)CriticalSection
+                           - (uintptr_t)g_xbox_mem_offset));
+            snprintf(buf, sizeof(buf),
+                     "[CS] thread %lu waiting on guest lock 0x%08X (held by thread %lu)%s holder took it at guest 0x%08X (depth %u) enters=%ld leaves=%ld",
+                     GetCurrentThreadId(),
+                     (uint32_t)((uintptr_t)CriticalSection
+                                - (uintptr_t)g_xbox_mem_offset),
+                     (unsigned long)(uintptr_t)cs->OwningThread,
+                     idx >= 0 ? " [CRT lock]" : "",
+                     g_moh_blocked_owner_site, g_moh_blocked_depth,
+                     g_cs_enters, g_cs_leaves);
+            moh_android_log(buf);
+        }
+#endif
     }
     /* Contended: the holder is a guest thread that needs the CPU to leave
      * it (RECOMP_GUEST_LOCK), so tell the waiters the CPU is free now. */

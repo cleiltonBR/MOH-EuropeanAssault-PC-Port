@@ -57,7 +57,13 @@ guest dies or spins there later), but they are not what is stuck now.
 `game_frames=0` bounds the block to before the first frame hook
 (`sub_000137C0`, first reached inside `sub_0007FCA0`/`sub_000806B0`).
 
-## Ranked block hypotheses (inside `D3D_BlockOnTime`)
+## Ranked block hypotheses
+
+**Update (Round 3, device log 14:00): H1 and H2 are ruled out** — the
+freeze is in the CRT timer-queue startup (`sub_00011C00`), which runs
+before D3D init (`sub_00013840`) in `sub_00011F90`. H3 below, as
+promoted, is the leading mechanism. H1/H2 are kept here for the record;
+they were never reached in the 14:00 run.
 
 - **H1 (leading) — fence stall.** Three unbounded plain-RAM spins in
   the BlockOnTime neighbourhood: (A) semaphore tail,
@@ -83,10 +89,18 @@ guest dies or spins there later), but they are not what is stuck now.
   entirely on the host ack thread's scan setting GET=PUT. Reached via
   `sub_002D9CE0`, the 2nd D3D call in `sub_001C2480`, before
   `sub_002D8750`'s BlockOnTime.
-- **H3 (demoted) — CRT timer-worker wait** (`sub_001EFF99`): infinite
-  `KeWaitForSingleObject` after spawning a worker, but gated by
-  `MEM32(0x5282E0) != 0` and xrefs show zero writes to `0x5282E0`
-  (BSS → 0 at boot).
+- **H3 (promoted by Round 3 — leading) — CRT timer-worker deadlock**
+  (`sub_001EFF99` → worker `0x1EFDB1`): the creator holds CS `0x382804`
+  across an infinite `KeWaitForSingleObject` on the worker startup
+  KEVENT, while the worker enters that same CS in its loop
+  (`sub_001EFE34`) — and its trampoline re-runs the initializer-list
+  walker `sub_001EF139` under CS `0x3827E0` before the routine. The
+  earlier "gated by `MEM32(0x5282E0) != 0`, zero xrefs" reading was
+  wrong: `sub_001EFF99` is called by `sub_001BFD11` ← `sub_001BFDC3` ←
+  `sub_00011C00` ← `sub_00011F90`, i.e. during game-main init, after
+  `_initterm` finished — the timer queue is created unconditionally
+  there. See Round 3 for the full mechanism and the bogus-handle
+  defect found in the same path.
 - **Ruled out:** `NtWriteFile` + infinite wait (`sub_001EF5A6`) is only
   reachable at the very end of game main, after all frame-hook calls;
   vblank (no vblank wait site in the traced prefix; `AvSetDisplayMode`
@@ -155,23 +169,26 @@ untouched.
      place before the entry call.
    - `Runtime: flat dispatch table built` — dispatch init worked.
    - **`D3D/NV2A synchronization installed: device=0x… semaphore=0x…`**
-     — decisive for H1. **Absence + hang = the `_enter` hook bailed on
-     the first BlockOnTime** (the log now also prints the exact bail
-     reason: device unreadable / device 0 / semaphore unreadable /
-     semaphore 0 / unaligned). Presence proves the semaphore target was
-     registered, and the stall is downstream (executor/ack thread not
-     running the release).
+     — decisive for H1. **Absence + hang = either the `_enter` hook
+     bailed on the first BlockOnTime** (the log now also prints the exact
+     bail reason: device unreadable / device 0 / semaphore unreadable /
+     semaphore 0 / unaligned) **or BlockOnTime was never reached at all**
+     — see Round 3 below: the 14:00 log proved the second case.
+     Presence proves the semaphore target was registered, and the stall
+     is downstream (executor/ack thread not running the release).
    - The last `[+…] BEGIN …` line with no matching `END` — **that is the
      blocking step** (memory init / APU / OHCI / kernel / bridge /
      dispatcher lookup / entry).
-   - `Heartbeat:` lines every 2 s with `esp`/`last_icall`: guest ESP
-     ranges pinpoint the spin — `0x002DE000–0x002DE208` ⇒ inside
-     BlockOnTime (H1); `0x002E0B30–0x002E0D00` ⇒ DMA_GET poll (H2);
-     `0x002D8750` range ⇒ reg-flag poll; `0x001EFxxx` ⇒ timer wait (H3);
-     `0x001C2xxx` ⇒ D3D init before BlockOnTime; `0x001F0xxx` ⇒ CRT
-     init. If `esp` and `last_icall` change between samples the guest is
-     making progress (slow init); if they are frozen for minutes it is
-     spinning on one spot — send those two values, they name the loop.
+   - `Heartbeat:` lines every 2 s. **Correction (Round 3): the heartbeat
+     `esp` is the guest STACK pointer (0x00F7F554 in the 14:00 log, stack
+     0x00780000..0x00F80000), not the code PC — the ESP-range mapping in
+     the previous version of this section is wrong and must not be used
+     to locate the spin. The locator is `last_icall` (the frozen
+     indirect-call target) plus, from Round 3, `blocked_caller`,
+     `blocked_cs`, `stack_ret` and `icall_ring`. If `last_icall` changes
+     between samples the guest is making progress (slow init); if it is
+     frozen for minutes the guest is blocked in one kernel call — send
+     those values, they name the call.
    - A `FATAL NATIVE SIGNAL` line means a fault the MMIO handler declined:
      send the `fault_addr`/`pc`/`guest_x86` block, it names the exact
      access.
@@ -181,9 +198,6 @@ untouched.
 
 ## Still open (needs the device log to settle)
 
-- The exact first blocking step inside the guest entry function
-  (0x001EF095): entry-path disassembly analysis is in progress
-  separately; the heartbeat + step logs above are what will confirm it.
 - Whether the DSP handshake completes once the APU model is up (the
   previous session fixed the DSP-alive gate; the APU was never started,
   so that fix was never exercised on device).
@@ -191,3 +205,122 @@ untouched.
   thread holds while `entry()` runs — destroying the activity mid-boot
   will block the UI thread. Not changed in this fix; needs a shutdown
   redesign, not a boot fix.
+
+## Round 3 — device log 2026-12-06 14:00 (APK from PR #2 run #262, head `9e147e6`)
+
+### What the log proved
+
+- All init steps succeed in ~2.2 s (MemoryLayoutInit, APU bootstrap,
+  OHCI+InputInit, kernel_init, thunk bridge, dispatcher lookup,
+  `recomp_dispatch_init`, MMIO handler installed). `entry()` called at
+  +2.205 s. Status line works: `stage=6 render_frames=113 game_frames=0
+  runtime_stage=5 entry_running=1 elapsed=97s`.
+- Heartbeat FROZEN from t=+4.205 s to t=+108.217 s, identical every 2 s:
+  `esp=0x00F7F554 eax=0x00000000 ecx=0x00F81180 edx=0xFFFFFFFD
+  icall_count=3656 last_icall=0xFE000004`. No crash marker, no tombstone.
+- **No `D3D/NV2A synchronization installed` line anywhere.**
+
+### What `0xFE000004` is
+
+A synthetic kernel thunk: slot 1 → `0xFE000000 + 1*4`. From
+`recompilation/xbe-analysis.json` `kernel_imports` (120 entries): slot 1
+= ordinal 277, **`RtlEnterCriticalSection`** (thunk `0x002FE5C4`).
+The guest is blocked inside the host `EnterCriticalSection` on a guest
+CS, held by another host thread (the POSIX CS is a recursive pthread
+mutex, so same-thread re-entry cannot block). `ecx=0x00F81180` is a guest
+heap pointer (heap base `0x00F80000`, so 0x1180 in — timer-worker/thread
+heap objects; worker stacks are heap-allocated 512 KB slices).
+`edx=0xFFFFFFFD` (-3) is a leftover high dword from 64-bit timer
+arithmetic in the CRT timer code (`KeQueryInterruptTime` − due time
+with borrow), not a wait status.
+
+### H1 and H2 are ruled out
+
+`sub_00011F90` calls `sub_00011C00` (CRT timer-queue creation) **before**
+`sub_00013840` (D3D init). The freeze is in the timer-queue startup,
+before any D3D code runs — which is also why the sync-install line is
+absent: `sub_002DE0C0` was never reached, so its hook never fired. The
+hook's log sink is not broken; there was nothing to log yet.
+
+### Leading mechanism — CRT timer-queue startup deadlock
+
+- Main thread: `sub_001EFF99` holds CS `0x382804` across an infinite
+  `KeWaitForSingleObject` on the worker startup KEVENT (stack-built
+  NotificationEvent, guest `0x00F7FC44`).
+- Worker thread (`0x1EFDB1` via trampoline `0x1EF388`, which re-runs the
+  initializer-list walker `sub_001EF139` under CS `0x3827E0`): signals
+  startup, then loops in `sub_001EFE34` and enters CS `0x382804`.
+- The two threads contend on `0x382804`/`0x3827E0` and neither
+  progresses. The 14:00 log cannot say which CS or which thread — the
+  heartbeat read only the render thread's TLS, `g_icall_trace` is
+  global, and the `[CS]` contention report (holder thread, `owner_site`,
+  backtrace) went to stderr/logcat only. The Round 3 logging below
+  closes exactly that gap.
+
+### Code defect found in the same path — bogus-handle fallback
+
+`bridge_KeSetEvent`, `bridge_KeWaitForSingleObject`,
+`bridge_KeWaitForMultipleObjects` and `xbox_KeSetEventGuest` fell back
+to `XBOX_TO_NATIVE(guest_va)` — the guest address itself as a HANDLE —
+when no shadow or handle-table entry resolved. On POSIX, `SetEvent` on
+such a handle fails silently (kind check), but a wait on it does not:
+`wait_single()` reads the "object" kind from guest memory and its
+default case reports an unrecognized kind as signalled, so the wait
+"succeeds" at once. A worker whose wait spuriously succeeds then walks
+into a critical section its creator still holds, while the creator's
+own wait never returns because the worker's signal went to a handle
+nobody waits on. That is exactly the frozen shape above.
+
+Fix (this round, `source/xboxrecomp-0.16.0/src/kernel/kernel_bridge.c`):
+no unresolvable event address is passed as a HANDLE any more.
+`KeSetEvent` on an unresolvable address is a no-op (as its silent
+failure was); an unresolvable single wait returns
+`STATUS_UNSUCCESSFUL` (the pre-shadow behaviour — every guest wait site
+that matters retries on it); a multiple wait drops unresolvable
+objects and waits on the resolved subset, returning
+`STATUS_UNSUCCESSFUL` if none resolve (WaitAny result indices are
+mapped back to the caller's array). Restorable switch:
+`RECOMP_BOGUS_HANDLE=1` restores the old fallback. Windows build
+untouched.
+
+### Round 3 logging (makes the next run decisive)
+
+- `kernel_bridge.c`: shared blocked-call state (`g_moh_blocked_caller`,
+  `g_moh_blocked_ordinal`, `g_moh_blocked_slot`, `g_moh_blocked_cs_va`)
+  set at every kernel-thunk dispatch entry and before every blocking
+  `RtlEnterCriticalSection`; `PsCreateSystemThreadEx` spawn lines,
+  worker-started lines, startup-event signal lines and KEVENT-shadow
+  lines now also go to `moh-runtime.log` (Android only).
+- `kernel_rtl.c`: the `[CS]` contention report (lock VA, holder thread,
+  `owner_site`, depth, enters/leaves) now also goes to
+  `moh-runtime.log`; holder globals (`g_moh_blocked_holder_tid`,
+  `g_moh_blocked_owner_site`, `g_moh_blocked_depth`) for the heartbeat.
+- `native_entry.cpp` heartbeat v2: `blocked_caller`, `blocked_cs`,
+  `blocked_ord`, `blocked_slot`, `holder_tid`, `owner_site`, `depth`,
+  `stack_ret` (top 4 return addresses on the main thread's guest
+  stack), `icall_ring` (last 4 indirect-call targets), and a
+  `[DEADLOCK?]` line after 6 s with no guest progress (repeated every
+  20 s while frozen).
+
+### What the next device run should show
+
+In order, after INICIAR JOGO:
+
+1. `PsCreateSystemThreadEx #2: routine=0x001EF388 ctx1=0x001EFDB1
+   ctx2=0x00F7FC44` — the timer worker is being created (routine =
+   trampoline, ctx1 = worker routine, ctx2 = startup KEVENT).
+2. `PsCreateSystemThreadEx: spawned worker 0x001EF388 ...` (not "running
+   worker inline" and not "out of thread stacks").
+3. `Worker thread started: ctx1=0x001EFDB1 ctx2=0x00F7FC44 ...` — the
+   worker actually runs on its own host thread.
+4. `KEVENT shadow created: guest 0x00F7FC44 (notification) ...` and a
+   second shadow line for the queue event — both KEVENTs resolved to
+   host events.
+5. `KeSetEvent: startup event 0x00F7FC44 signalled caller=0x001EFE1E` —
+   the worker signalled startup.
+6. Either the boot proceeds past the timer creation into D3D init
+   (`D3D/NV2A synchronization installed: device=… semaphore=…` appears
+   and `game_frames` eventually becomes non-zero), **or** a `[CS]`
+   line and a `[DEADLOCK?]` line name the blocked caller, the CS VA,
+   the holder thread and where it took the lock, and `stack_ret` names
+   the stuck call chain. Send the whole log either way.

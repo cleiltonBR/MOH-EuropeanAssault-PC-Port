@@ -49,6 +49,18 @@ extern uint32_t g_ebx, g_esi, g_edi;
 extern volatile uint32_t g_icall_trace[16];
 extern volatile uint32_t g_icall_trace_idx;
 extern volatile uint64_t g_icall_count;
+/* Blocked-call state (kernel_bridge.c / kernel_rtl.c): the most recent
+ * kernel thunk entered by any guest thread, the CS it waits on, and the
+ * holder of that CS. Shared, not TLS — the heartbeat samples the render
+ * thread's registers, which say nothing about a worker blocked in a
+ * kernel call. */
+extern volatile uint32_t g_moh_blocked_caller;
+extern volatile uint32_t g_moh_blocked_ordinal;
+extern volatile uint32_t g_moh_blocked_slot;
+extern volatile uint32_t g_moh_blocked_cs_va;
+extern volatile uint32_t g_moh_blocked_holder_tid;
+extern volatile uint32_t g_moh_blocked_owner_site;
+extern volatile uint32_t g_moh_blocked_depth;
 #endif
 extern "C" int moh_android_is_foreground(void);
 
@@ -228,10 +240,16 @@ void appendMapsSummary(const char* title) {
  * guest PC/ESP is moving between samples. Started just before entry(),
  * stopped just after it returns. */
 void heartbeatThreadMain() {
+    /* Consecutive samples with no guest progress (same last icall, same
+     * blocked call, same CS). Three samples = 6 s frozen. */
+    uint32_t frozenSamples = 0;
+    uint32_t lastSeenIcall = 0;
+    uint32_t lastSeenCaller = 0;
+    uint32_t lastSeenCs = 0;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
-        char line[512];
+        char line[1024];
         const long long ms = bootElapsedMs();
         const uint32_t esp = g_hb_esp ? *g_hb_esp : 0;
         const uint32_t eax = g_hb_eax ? *g_hb_eax : 0;
@@ -240,21 +258,79 @@ void heartbeatThreadMain() {
 #if defined(MOH_GENERATED_RECOMP_LINKED)
         const uint32_t lastIcall =
             g_icall_trace[(g_icall_trace_idx - 1u) & 15u];
+        /* Top 4 dwords on the render (main) thread's guest stack: the
+         * return addresses of the call chain it is sitting in. Best
+         * effort — the guest may push/pop concurrently, and this is the
+         * main thread's stack only; the blocked call below is global and
+         * names the stuck thread whichever it is. */
+        uint32_t stackRet[4] = {0, 0, 0, 0};
+        {
+            const size_t mapped = xbox_GetMappedSize();
+            const ptrdiff_t offset = xbox_GetMemoryOffset();
+            if (esp != 0 && (size_t)esp + sizeof(stackRet) <= mapped) {
+                const uint32_t* hostStack = reinterpret_cast<const uint32_t*>(
+                    static_cast<uintptr_t>(esp) + offset);
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t v = 0;
+                    memcpy(&v, hostStack + i, sizeof(v));
+                    stackRet[i] = v;
+                }
+            }
+        }
+        if (g_icall_count > 0 && lastIcall == lastSeenIcall &&
+            g_moh_blocked_caller == lastSeenCaller &&
+            g_moh_blocked_cs_va == lastSeenCs) {
+            ++frozenSamples;
+        } else {
+            frozenSamples = 0;
+            lastSeenIcall = lastIcall;
+            lastSeenCaller = g_moh_blocked_caller;
+            lastSeenCs = g_moh_blocked_cs_va;
+        }
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
                  " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X"
-                 " icall_count=%llu last_icall=0x%08X",
+                 " icall_count=%llu last_icall=0x%08X"
+                 " blocked_caller=0x%08X blocked_cs=0x%08X blocked_ord=%u blocked_slot=%u"
+                 " holder_tid=%u owner_site=0x%08X depth=%u"
+                 " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
+                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
                  g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx,
-                 (unsigned long long)g_icall_count, lastIcall);
+                 (unsigned long long)g_icall_count, lastIcall,
+                 g_moh_blocked_caller, g_moh_blocked_cs_va,
+                 g_moh_blocked_ordinal, g_moh_blocked_slot,
+                 g_moh_blocked_holder_tid, g_moh_blocked_owner_site,
+                 g_moh_blocked_depth,
+                 stackRet[0], stackRet[1], stackRet[2], stackRet[3],
+                 g_icall_trace[(g_icall_trace_idx - 1u) & 15u],
+                 g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
+                 g_icall_trace[(g_icall_trace_idx - 3u) & 15u],
+                 g_icall_trace[(g_icall_trace_idx - 4u) & 15u]);
+        appendRuntimeLog(line);
+        if (frozenSamples == 3 ||
+            (frozenSamples > 3 && frozenSamples % 10 == 0)) {
+            char dead[1024];
+            snprintf(dead, sizeof(dead),
+                     "[DEADLOCK?] no guest progress for %us: last_icall=0x%08X"
+                     " blocked_caller=0x%08X blocked_cs=0x%08X (ordinal %u slot %u)"
+                     " held by host thread %u (took it at guest 0x%08X, depth %u)"
+                     " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X",
+                     frozenSamples * 2, lastIcall, g_moh_blocked_caller,
+                     g_moh_blocked_cs_va, g_moh_blocked_ordinal,
+                     g_moh_blocked_slot, g_moh_blocked_holder_tid,
+                     g_moh_blocked_owner_site, g_moh_blocked_depth,
+                     stackRet[0], stackRet[1], stackRet[2], stackRet[3]);
+            appendRuntimeLog(dead);
+        }
 #else
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
                  " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
                  g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx);
-#endif
         appendRuntimeLog(line);
+#endif
     }
 }
 void fatalSignalHandler(int signalNumber, siginfo_t* info, void* rawContext) {

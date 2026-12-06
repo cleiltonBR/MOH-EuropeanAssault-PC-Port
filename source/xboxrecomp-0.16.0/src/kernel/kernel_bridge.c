@@ -32,6 +32,7 @@
 #include "platform/host_time.h"
 #include "recomp_icall_feedback.h"
 #include <stdio.h>
+#include <stdarg.h>  /* moh_bridge_logf (Android runtime-log sink) */
 /* stdlib.h is load-bearing, not tidiness. Without it C89 implicit declaration
  * makes malloc return `int`, so bridge_spawn_thread truncated its heap pointer
  * to 32 bits and sign-extended it into a `struct bridge_thread_start *`. Every
@@ -410,6 +411,40 @@ static long kernel_log_budget(void)
 /* Guest return address of the call currently in a bridge. */
 RECOMP_TLS uint32_t g_xbox_kernel_caller;
 
+/* Blocked-call state for the Android heartbeat (moh-runtime.log).
+ *
+ * The most recent kernel thunk entered by ANY guest thread, and the critical
+ * section a thread is waiting on in RtlEnterCriticalSection. Written at
+ * dispatch entry / before the blocking Enter, deliberately never cleared on
+ * return: when the boot freezes, no thread has entered anything since, so
+ * these still name the blocked call; when the game runs they just name the
+ * latest call, which the heartbeat only reports alongside a frozen icall
+ * count. Shared (not TLS) on purpose — the heartbeat reads the render
+ * thread's TLS registers, which say nothing about a worker thread blocked
+ * in a kernel call, while these say which call, from where, on what lock.
+ * Volatile: written by guest threads, read by the heartbeat thread with no
+ * lock; a torn read still lands on a plausible VA. */
+volatile uint32_t g_moh_blocked_caller = 0;   /* guest return address at dispatch entry */
+volatile uint32_t g_moh_blocked_ordinal = 0;  /* kernel ordinal of that call */
+volatile uint32_t g_moh_blocked_slot = 0;     /* thunk slot of that call */
+volatile uint32_t g_moh_blocked_cs_va = 0;    /* RtlEnterCriticalSection arg, 0 = not waiting */
+
+#ifdef __ANDROID__
+/* moh-runtime.log sink (native_entry.cpp). stderr/logcat alone is not
+ * shared by the user, so the lines the next device log must contain go
+ * through here. Single-argument sink: format into a stack buffer first. */
+extern void moh_android_log(const char *message);
+static void moh_bridge_logf(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    moh_android_log(buf);
+}
+#endif
+
 /* ── Per-ordinal bridge functions ─────────────────────────
  *
  * Each bridge reads args from the Xbox stack, translates pointer
@@ -751,6 +786,14 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     xbox_DpcMarkGuestThread();
     xbox_GuestThreadPin("guest-worker");
     guest_cpu_join();
+#ifdef __ANDROID__
+    /* Proves the worker actually started on its own host thread. For the
+     * CRT timer worker this is ctx1=0x001EFDB1 (the worker routine) and
+     * ctx2=the startup KEVENT on the creator's stack. If this line is
+     * absent while the creator waits, the spawn itself failed. */
+    moh_bridge_logf("Worker thread started: ctx1=0x%08X ctx2=0x%08X host_tid=%lu stack_top=0x%08X",
+                    ctx1, ctx2, (unsigned long)GetCurrentThreadId(), g_thread_stack_top);
+#endif
     if (ctx1 == 0x001BFE7Eu) {
         fprintf(stderr, "  [KERNEL] callback worker ctx=0x%08X data=%08X %08X %08X %08X\n",
                 ctx2, BRIDGE_MEM32(ctx2), BRIDGE_MEM32(ctx2 + 4),
@@ -857,6 +900,10 @@ static void bridge_PsCreateSystemThreadEx(void)
 
     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X\n",
             g_thread_call_count, start_routine, start_context1, start_context2);
+#ifdef __ANDROID__
+    moh_bridge_logf("PsCreateSystemThreadEx #%d: routine=0x%08X ctx1=0x%08X ctx2=0x%08X",
+                    g_thread_call_count, start_routine, start_context1, start_context2);
+#endif
     fflush(stderr);
 
     /* Write a fake handle to the output pointer */
@@ -939,6 +986,10 @@ static void bridge_PsCreateSystemThreadEx(void)
                 if (inline_workers && !strcmp(inline_workers, "inline")) {
                     fprintf(stderr, "  [KERNEL] RECOMP_WORKERS=inline: running "
                             "worker 0x%08X on this thread\n", start_routine);
+#ifdef __ANDROID__
+                    moh_bridge_logf("PsCreateSystemThreadEx: RECOMP_WORKERS=inline, running worker 0x%08X on this thread",
+                                    start_routine);
+#endif
                     fflush(stderr);
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                     return;
@@ -950,6 +1001,14 @@ static void bridge_PsCreateSystemThreadEx(void)
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: out of "
                             "thread stacks, running worker 0x%08X inline\n",
                             start_routine);
+#ifdef __ANDROID__
+                    /* A worker that blocks waiting for requests (the CRT
+                     * timer worker does) never returns when run inline, so
+                     * its creator never reaches its wait: a deadlock, not
+                     * a slowdown. Logged here so the device log says so. */
+                    moh_bridge_logf("PsCreateSystemThreadEx: out of thread stacks, running worker 0x%08X inline (deadlock risk)",
+                                    start_routine);
+#endif
                     fflush(stderr);
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
@@ -959,6 +1018,10 @@ static void bridge_PsCreateSystemThreadEx(void)
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
+#ifdef __ANDROID__
+                    moh_bridge_logf("PsCreateSystemThreadEx: spawned worker 0x%08X ctx1=0x%08X ctx2=0x%08X stack_top=0x%08X",
+                                    start_routine, start_context1, start_context2, stack_top);
+#endif
                     fflush(stderr);
                 }
             }
@@ -1923,6 +1986,13 @@ static void bridge_RtlInitializeCriticalSection(void)
 static void bridge_RtlEnterCriticalSection(void)
 {
     uint32_t cs_va = STACK_ARG(0);
+    /* Recorded before the call, not after: if this Enter blocks, the
+     * heartbeat's blocked_cs_va names the lock the thread is waiting on.
+     * Deliberately never cleared by Leave: when the boot freezes, no
+     * thread has entered anything since, so this still names the blocked
+     * lock; a Leave clearing it could zero it while another thread was
+     * still blocked on a different CS. */
+    g_moh_blocked_cs_va = cs_va;
     xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs_va));
     g_eax = 0;
 }
@@ -2018,6 +2088,36 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
  * frame. The first few say what they always said. */
 static unsigned s_startup_logs;
 
+/* RECOMP_BOGUS_HANDLE=1 restores the old fallback of passing the guest VA
+ * itself as a HANDLE when no shadow or handle-table entry resolves for a
+ * guest event address. Off by default.
+ *
+ * Why off: on POSIX, SetEvent on such a handle fails silently (kind check),
+ * but a wait on it does not — wait_single() reads the "object" kind from
+ * guest memory at that address and its default case reports an
+ * unrecognized kind as signalled, so the wait "succeeds" at once. A worker
+ * whose wait spuriously succeeds then walks into a critical section its
+ * creator still holds (the CRT timer-queue startup: the creator holds CS
+ * 0x382804 across the startup wait, the worker enters that CS in its loop),
+ * while the creator's own wait never returns because the worker's signal
+ * went to a handle nobody waits on. The freeze in the 2026-12-06 device
+ * log — last_icall 0xFE000004 (RtlEnterCriticalSection), icall_count
+ * frozen at 3656 — is exactly that shape. Returning STATUS_UNSUCCESSFUL
+ * for an unresolvable wait is what these waits returned before title
+ * KEVENT shadows existed, and every guest wait site that matters retries
+ * on it (BlockOnTime's `while (KeWaitForSingleObject(...))`, the CRT
+ * timer worker's `cmp edi,0x40; jge` loop), so an unresolvable object
+ * spins visibly instead of proceeding into a lock it does not hold. */
+static int bogus_handle_fallback(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("RECOMP_BOGUS_HANDLE");
+        cached = (e && *e == '1') ? 1 : 0;
+    }
+    return cached;
+}
+
 /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
 static void bridge_KeSetEvent(void)
 {
@@ -2026,9 +2126,15 @@ static void bridge_KeSetEvent(void)
     uint32_t wait = STACK_ARG(2);
     HANDLE h;
 
-    if (guest_va == 0x00F7FC44u && s_startup_logs++ < 16)
+    if (guest_va == 0x00F7FC44u && s_startup_logs++ < 16) {
         fprintf(stderr, "  [KERNEL] signal startup event via KeSetEvent caller=0x%08X\n",
                 g_xbox_kernel_caller);
+#ifdef __ANDROID__
+        moh_bridge_logf("KeSetEvent: startup event 0x%08X signalled caller=0x%08X",
+                        guest_va, g_xbox_kernel_caller);
+#endif
+        fflush(stderr);
+    }
     (void)increment;
     (void)wait;
 
@@ -2045,7 +2151,7 @@ static void bridge_KeSetEvent(void)
     h = ke_shadow_lookup(guest_va);
     if (!h)
         h = bridge_resolve_handle(guest_va);
-    if (!h)
+    if (!h && bogus_handle_fallback())
         h = XBOX_TO_NATIVE(guest_va);
     if (h)
         g_eax = (uint32_t)SetEvent(h);
@@ -2071,6 +2177,8 @@ void xbox_KeSetEventGuest(uint32_t guest_va)
     h = ke_shadow_lookup(guest_va);
     if (!h)
         h = bridge_resolve_handle(guest_va);
+    if (!h && bogus_handle_fallback())
+        h = XBOX_TO_NATIVE(guest_va);
     if (h)
         SetEvent(h);
 }
@@ -2103,8 +2211,20 @@ static void bridge_KeWaitForSingleObject(void)
     h = ke_shadow_lookup(object);
     if (!h)
         h = bridge_resolve_handle(object);
-    if (!h)
-        h = XBOX_TO_NATIVE(object);
+    if (!h) {
+        if (bogus_handle_fallback()) {
+            h = XBOX_TO_NATIVE(object);
+        } else {
+            /* No host object for this guest address. The old code passed
+             * the guest VA itself as a HANDLE; on POSIX that wait reports
+             * success at once (see bogus_handle_fallback), so the caller
+             * proceeded as if the object were signalled. Return
+             * STATUS_UNSUCCESSFUL instead — the pre-shadow behaviour, and
+             * every guest wait site that matters retries on it. */
+            g_eax = (uint32_t)STATUS_UNSUCCESSFUL;
+            return;
+        }
+    }
 
     g_eax = (uint32_t)xbox_KeWaitForSingleObject(
         h, wait_reason, wait_mode,
@@ -5944,7 +6064,6 @@ static void bridge_KeWaitForMultipleObjects(void)
     uint32_t wait_type  = STACK_ARG(2);
     uint32_t alertable  = STACK_ARG(5);   /* 3=WaitReason, 4=WaitMode */
     uint32_t timeout_va = STACK_ARG(6);
-    HANDLE handles[BRIDGE_MAXIMUM_WAIT_OBJECTS];
     uint32_t guest_events[BRIDGE_MAXIMUM_WAIT_OBJECTS] = {0};
     int event_types[BRIDGE_MAXIMUM_WAIT_OBJECTS];
     uint32_t i;
@@ -5955,31 +6074,62 @@ static void bridge_KeWaitForMultipleObjects(void)
     }
     if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
         count = BRIDGE_MAXIMUM_WAIT_OBJECTS;
-    for (i = 0; i < count; i++) {
-        uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
-        handles[i] = ke_guest_event_prepare(object, &event_types[i]);
-        if (handles[i]) {
-            guest_events[i] = object;
-        } else {
-            handles[i] = ke_shadow_lookup(object);
-            if (!handles[i])
-                handles[i] = bridge_resolve_handle(object);
+    /* Resolve each object to a host handle, keeping only the ones that
+     * resolve. An object with no host counterpart is dropped, not passed
+     * as the guest VA itself: a bogus handle makes the polling wait report
+     * "signalled" at once (see bogus_handle_fallback), which is how the
+     * CRT timer worker walked into CS 0x382804 while its creator still
+     * held it. The result index is mapped back to the caller's array
+     * below, so the guest still sees its own indices. */
+    {
+        HANDLE rhandles[BRIDGE_MAXIMUM_WAIT_OBJECTS];
+        uint32_t rguest[BRIDGE_MAXIMUM_WAIT_OBJECTS] = {0};
+        int rtype[BRIDGE_MAXIMUM_WAIT_OBJECTS];
+        uint32_t rorig[BRIDGE_MAXIMUM_WAIT_OBJECTS];
+        uint32_t rcount = 0;
+        for (i = 0; i < count; i++) {
+            uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
+            HANDLE h = ke_guest_event_prepare(object, &event_types[i]);
+            if (h) {
+                guest_events[i] = object;
+            } else {
+                h = ke_shadow_lookup(object);
+                if (!h)
+                    h = bridge_resolve_handle(object);
+                if (!h && bogus_handle_fallback())
+                    h = XBOX_TO_NATIVE(object);
+            }
+            if (h) {
+                rhandles[rcount] = h;
+                rguest[rcount] = guest_events[i];
+                rtype[rcount] = event_types[i];
+                rorig[rcount] = i;
+                rcount++;
+            }
         }
-    }
+        if (rcount == 0) {
+            g_eax = (uint32_t)STATUS_UNSUCCESSFUL;
+            return;
+        }
 
-    g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
-        count, (PVOID *)handles, wait_type,
-        STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
-        (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
-        XBOX_TO_NATIVE(STACK_ARG(7)));
+        g_eax = (uint32_t)xbox_KeWaitForMultipleObjects(
+            rcount, (PVOID *)rhandles, wait_type,
+            STACK_ARG(3), (KPROCESSOR_MODE)STACK_ARG(4),
+            (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_va),
+            XBOX_TO_NATIVE(STACK_ARG(7)));
 
-    /* Only a successful wait consumes synchronization events. WaitAny's
-     * result selects one member; WaitAll consumes every signalled member. */
-    for (i = 0; i < count; i++) {
-        if (guest_events[i] && event_types[i] == 1 &&
-            ((wait_type == 0 && g_eax == 0) ||
-             (wait_type != 0 && g_eax < count && g_eax == i)))
-            BRIDGE_MEM32(guest_events[i] + 4) = 0;
+        /* Only a successful wait consumes synchronization events. WaitAny's
+         * result selects one member; WaitAll consumes every signalled member.
+         * Indices here are into the compacted array; remap to the caller's
+         * array afterwards. */
+        for (i = 0; i < rcount; i++) {
+            if (rguest[i] && rtype[i] == 1 &&
+                ((wait_type == 0 && g_eax == 0) ||
+                 (wait_type != 0 && g_eax < rcount && g_eax == i)))
+                BRIDGE_MEM32(rguest[i] + 4) = 0;
+        }
+        if (wait_type != 0 && g_eax < rcount)
+            g_eax = rorig[g_eax];
     }
 }
 
@@ -7766,9 +7916,14 @@ static HANDLE ke_guest_event(uint32_t guest_va, int *type)
     LeaveCriticalSection(&g_ke_shadow_cs);
     if (h) {
         static int shown;
-        if (shown++ < 16)
+        if (shown++ < 16) {
             fprintf(stderr, "  [KERNEL] event 0x%08X built by the title: host event created "
                             "(%s)\n", guest_va, *type ? "synchronization" : "notification");
+#ifdef __ANDROID__
+            moh_bridge_logf("KEVENT shadow created: guest 0x%08X (%s) host event ready",
+                            guest_va, *type ? "synchronization" : "notification");
+#endif
+        }
     }
     return h;
 }
@@ -10975,8 +11130,15 @@ static void kernel_thunk_dispatch_body(void)
      * so we must manually consume the dummy return address. */
     /* Keep the caller before popping it. A bridge that blocks -- a critical
      * section above all -- can then say which guest call site is holding the
-     * lock, which is the one fact a deadlock report otherwise lacks. */
+     * lock, which is the one fact a deadlock report otherwise lacks. The
+     * shared g_moh_blocked_* copy is what the Android heartbeat reads: the
+     * TLS caller belongs to the thread that made the call, and the heartbeat
+     * only samples the render thread's TLS, so a worker blocked in a kernel
+     * call would otherwise be invisible. */
     g_xbox_kernel_caller = g_esp ? BRIDGE_MEM32(g_esp) : 0;
+    g_moh_blocked_caller = g_xbox_kernel_caller;
+    g_moh_blocked_ordinal = ordinal;
+    g_moh_blocked_slot = (uint32_t)slot;
     g_esp += 4;
 
     /* Name the bridge that corrupts a watched dword.
