@@ -47,6 +47,8 @@ add_subdirectory(
     "${CMAKE_CURRENT_BINARY_DIR}/xboxrecomp-video")
 
 add_library(moh_android SHARED native_entry.cpp)
+# Android pad-state injection (touch / gamepad / autopilot -> xbox_InputGetState).
+target_sources(moh_android PRIVATE moh_android_input.c)
 target_compile_features(moh_android PRIVATE cxx_std_17)
 target_compile_options(moh_android PRIVATE -Wall -Wextra -Wpedantic)
 # Keep the APU before the kernel archive: its implementation consumes kernel
