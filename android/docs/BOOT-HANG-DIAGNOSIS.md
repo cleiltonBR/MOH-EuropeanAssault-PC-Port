@@ -1626,3 +1626,246 @@ Install the APK from the round-9 CI run, INICIAR JOGO, share via ZIP:
    again with the backport off): the file-open flip is independent
    of the backport and needs its own round — the bridge must log
    which file `sub_001ED349` opened successfully on this path.
+
+## Round 10 — the crash is gone; the sampler works; the heap is 22+ bins of zeroed headers (2026-12-06, 18:19 log)
+
+### What happened
+
+Cleilton tested the round-9 APK (run #275, head `8094ae08`) after
+re-importing the game directory (the first import in the session
+reported `default.xbe not found`, XBE bytes=0; he re-imported, the
+app copied the game directory to `files/game`, then INICIAR JOGO at
+18:20:23). **No crash this run**: no crash marker, no exit records,
+no `FATAL` line. `entry()` at +71.929 s, all 5 workers spawn, wait
+caps fire, `KeSetEvent: startup event 0x00F7FBFC signalled`, and the
+game reaches the **same freeze**: `icall_count=3649`,
+`last_icall=0xFE000004`, `blocked_caller=0x001F2D1A`,
+`blocked_cs=0x00F81610`, `holder_tid=1003 depth=1`,
+`cs_enters=621/cs_leaves=620`, `esp=0x00F7F554`, `game_frames=0`,
+`render_frames=3061`, heartbeat frozen from t=+73.929 s to +144.636 s.
+
+Two consequences, stated plainly:
+
+1. **The round-9 `_exit` fix is NOT proven.** The game did not take
+   the `HalReturnToFirmware` path at 125 icalls this time, so the exit
+   path was never exercised. The fix is plausible (the latent
+   `~std::thread` abort was reproduced locally) but unexercised on
+   device. It stays in place; proof waits for a run where the game
+   reboots again.
+2. **The reboot-path nondeterminism is still unexplained.** 17:40:
+   reboot at 125 icalls. 18:19: full progress to 3649 icalls. The
+   one deliberate difference is the game-directory state (fresh copy
+   in 18:19 vs the previously-imported directory in 17:40). What
+   flipped the early file-open outcome is still unknown — this round
+   adds the logging that will name the file (below).
+
+**Correction to round 9:** `sub_001ED349` is NOT the open wrapper.
+Its two icalls are thunk slots 9/10 = `MmPersistContiguousMemory`
+(ord 178) and `MmAllocateContiguousMemory` (ord 165), followed by
+string work (`sub_001F0879` calls); it opens no file. The file open
+on the reboot path is an `NtOpenFile` (thunk slot 5, `0x002FE5D4`)
+somewhere in the CRT init code — and `NtOpenFile` successes print
+nothing anywhere by default (not even stderr), which is exactly why
+round 9 could not name the file. The mirror below covers all three
+open entry points (`NtCreateFile` / `NtOpenFile` / `IoCreateFile`).
+
+### The PC sampler WORKS now (SIGUSR1 delivered)
+
+The round-8 fix is proven: samples arrive `via SIGUSR1` at every
+frozen beat. But the PC alone does **not** name the spinning
+function:
+
+```
+[SAMPLE] render thread host PC=0x798B4C6864 ... pthread_getspecific+0x30 (libc)
+[SAMPLE] render thread host PC=0x764305C034 ... (no symbol; resolve with addr2line)
+[SAMPLE] render thread host PC=0x764302AEBC ... __emutls_get_address+0x134
+[SAMPLE] render thread host PC=0x764302AED0 ... __emutls_get_address+0x148
+[SAMPLE] render thread host PC=0x764302AECC ... __emutls_get_address+0x144
+[SAMPLE] render thread host PC=0x764302ADA4 ... __emutls_get_address+0x1C
+```
+
+Four of six samples land inside `__emutls_get_address` at four
+different offsets (+0x1C, +0x134, +0x144, +0x148) — the thread is
+actively executing through the TLS accessor on every iteration, not
+stuck at one instruction. That is expected once understood: in the
+recompiled code the x86 registers themselves are TLS variables, so
+every guest instruction that touches a register calls
+`__emutls_get_address` (340 call sites in `sub_001F2CC5` alone, and
+the function has 10 backward-branch loops, all containing TLS
+calls). The PC says "some guest code touching TLS" and nothing more.
+The `0x764305C034` sample resolves locally to
+`__cxxabiv1::scan_eh_tab` — treat with caution: it is ~0x100–0x300
+bytes past the `__emutls_get_address` samples in the same
+compiler-rt/libcxxabi region, and the local `.so` is not
+byte-identical to the CI `.so`; it may be a mis-resolution of a
+neighbouring helper, or genuine unwinding. The LR capture below
+settles it.
+
+### The spin mechanism is PROVEN from the generated code
+
+`sub_001F2CC5`'s bin walk, from `recomp_0014.c` (`loc_001F2EE5`):
+
+```c
+loc_001F2EE5: ecx = MEM32(edx);              /* flink of node edx */
+loc_001F2EE7: if (edx == ecx) goto loc_001F2F14;  /* back to head: done */
+loc_001F2EEE: eax = ecx - 8;
+              esi = ZX16(MEM16(eax));        /* header size of node ecx */
+              if (esi < MEM32(ebp-40)) goto loc_001F2F10; /* too small */
+loc_001F2EFC: /* unlink path: progress */
+              goto loc_001F2F3A;
+loc_001F2F10: ecx = MEM32(ecx);              /* flink of ecx */
+              goto loc_001F2EE7;             /* WITHOUT advancing edx */
+```
+
+`MEM32(ebp-40)` is the requested size in 16-byte units (set at
+function entry: `edi = (size+0x1F) & ~0xF`, `MEM32(ebp-40) =
+edi >> 4`), so any real allocation has threshold >= 1. A **zero
+header always takes the small-block path**, and the small-block path
+advances only `ecx` (the flink), never `edx` (the start node). So a
+flink cycle whose nodes all have zero headers spins forever at
+`2EE5 -> 2EE7 -> 2EEE -> 2F10 -> 2EE7`: no icall, no progress, pure
+guest code, `__emutls_get_address` on every iteration (register
+accesses) — exactly the frozen heartbeat and exactly the sampler
+evidence. The entry path is confirmed too: `PUSH32(esp,
+MEM32(esi + 0x580))` at `loc_001F2D0E` is the heap-lock Enter whose
+return address is `0x001F2D1A` (the frozen `blocked_caller`), and
+`eax = esi + edi*8 + 0x180` confirms the bin heads are at
+`heap+0x180` and the lock at `heap+0x580` — the auditor's layout was
+verified against the disassembly, not assumed.
+
+### [REGION] EXONERATES round 8's prime suspect
+
+```
+[REGION] list empty: OK (head slot 0x00F810C8) (first seen t=+73.929s)
+```
+
+The region-descriptor list headed at `heap+0x38` is **empty**, not
+cyclic. `sub_001F19DF` did not spin; the round-8 "prime suspect" is
+wrong and is corrected here. The spin is back in the allocator
+itself, in the `loc_001F2EE5` loop above.
+
+### The heap is far more corrupt than one bad flink
+
+```
+[HEAP] bin 26 zero-size block header at node 0x00F811C0 value 0x00000000
+(node blink 0x00F811A0 header 0x00000000) (heap 0x00F81090)
+(+21 more corrupt bins: 38,48,69,110) (first seen t=+73.929s)
+```
+
+22+ bins corrupt, all with **zero-size headers at their first
+node** — not one wild write. Two facts sharpen it:
+
+- The bin-26 node (`0x00F811C0` = `heap+0x130`, blink `heap+0x110`)
+  sits **inside the heap header**, before the bin heads at
+  `heap+0x180`. A genuine free block cannot overlap the header, so
+  the bin-26 list is definitively corrupt — but the log is missing
+  the one word that decides the spin shape: the node's **flink**
+  (self-linked? a 2-cycle? pointing at another header address?).
+  The round-8 auditor printed blink and header but not flink.
+- The corruption was already present at the first heartbeat beat
+  (first seen t=+73.929 s, 2 s after `entry()`), so it happened
+  during init or the heap was never initialized — the audits only
+  run once the block names the heap, so nothing brackets WHEN it
+  appeared more tightly than "during entry".
+
+**The zeroing writer is NOT proven from this log.** Three live
+hypotheses, and what discriminates them:
+
+1. **Heap never initialized**: `RtlCreateHeap` (guest CRT code)
+   reserves the segment through `NtAllocateVirtualMemory` (bridged;
+   the bump allocator hands out zeroed memory) and then initializes
+   the heap struct. If init never ran or failed, the FreeLists would
+   be zero — but the heads contain pointers, not zeros, so a
+   never-initialized heap does not fit the observed values unless
+   something else wrote the heads afterwards.
+2. **Zeroed after init**: a later `MEM_DECOMMIT` zeroes committed
+   pages (`free_locked` in `guest_vmem.c` memsets decomitted pages),
+   or a later bump allocation overlaps the heap segment and zeroes
+   it (the reuse path in `heap_alloc_locked` memsets reused freed
+   blocks; the clamp path in the `NtAllocateVirtualMemory` bridge can
+   hand back a smaller range than the title believes it owns, and
+   the title then sub-allocates past the real end — the Half-Life 2
+   comment in `kernel_bridge.c` documents exactly this failure).
+   Either would leave valid heap fields with zeroed list nodes — but
+   a memset would zero the pointers too, and the heads still point
+   somewhere.
+3. **Wrong heap base**: the auditor reads `blocked_cs - 0x580`. The
+   disassembly proves the lock is at `heap+0x580` for the heap
+   `malloc` uses, and the blocked CS is that lock — but if the heap
+   struct itself were never written at `0x00F81090`, the "22 corrupt
+   bins" would be an artifact of reading the wrong bytes.
+
+This round ships the evidence that discriminates them (below)
+instead of claiming a writer it cannot prove.
+
+### What changed this round
+
+1. **Caller-capturing sampler** (`native_entry.cpp`):
+   `pcSampleHandler` now also stores x30 (LR) and x29 (FP) from the
+   signal context (`uc_mcontext.regs[30]` / `regs[29]`); the ptrace
+   fallback records `regs.regs[30]` / `regs.regs[29]` the same way.
+   The `[SAMPLE]` line now carries `caller LR=0x... <symbol>+0x...
+   (file offset 0x...)` plus the raw FP. A `BL` through the PLT does
+   not touch LR, so it is the return address into the direct caller
+   (`sub_001F2CC5` + offset), which maps through `llvm-addr2line`
+   against `libmoh_android.so` to a `recomp_*.c` line and an x86
+   `loc_` label — i.e. to the exact loop among the ten in
+   `sub_001F2CC5`. If the LR ever resolves inside
+   `__emutls_get_address` itself (nested call in the TLS slow path),
+   the FP is there to walk the frame chain next round. Gated by the
+   existing `RECOMP_PC_SAMPLE`.
+2. **File-open mirror** (`kernel_bridge.c`):
+   `bridge_create_file_impl` now mirrors its `[FILE]` lines into
+   `moh-runtime.log` via `moh_bridge_logf` (new `moh_log_file_open`,
+   capped at 64 lines per boot, `RECOMP_LOG_FILE_OPENS=0` disables).
+   The stderr text is byte-identical; the mirror covers both the
+   failure line and the success line for `NtCreateFile` /
+   `NtOpenFile` / `IoCreateFile`. The reboot path fires at ~125
+   icalls, well inside the cap. Next time the game reboots, the log
+   names the file that opened successfully and the guest caller
+   (`from 0x...`).
+3. **Heap auditor v3** (`heap_audit.{c,h}` + heartbeat wiring):
+   - `moh_heap_audit_flink_cycles`: walks every bin's flink chain
+     **ignoring headers** (Floyd), reports the first genuine cycle
+     (`[HEAP-CYCLE] bin N flink cycle at node 0x... (len M, head
+     0x... not in cycle) -- the allocator spins here forever`).
+     A chain returning to its head is well-formed; a chain leaving
+     the window is left to the bin auditor.
+   - The bin auditor's node dump now prints the node's **flink**
+     alongside blink and header.
+   - One-time dump on the first beat the heap is known:
+     `[HEAP-HEAD]` (the 96 header words at `heap+0x0..0x180`) and
+     `[HEAP-BINS]` (all 128 bin-head flinks). That pattern is what
+     discriminates "never initialized" (zero words) from "zeroed
+     after init" (valid signature, zeroed lists) from "wrong base"
+     (garbage throughout).
+   - Host tests: 46/46 checks pass (33 existing + 13 new: self-link
+     cycle, 2-node cycle with zero headers — the 18:19 shape — clean
+     heap, well-formed circular list, flink in the node dump).
+4. No CS code touched; no renderer change; no XBE/assets/generated
+   code; no force-push; no merge; workflow file untouched. The
+   backport stays off by default (heap back at `0x00F81090` in this
+   log, confirming the round-9 default took effect); the experiment
+   is re-run cleanly later with `RECOMP_VMEM_ANYWHERE=1`.
+
+### What the next log must show
+
+Install the APK from the round-10 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[SAMPLE] ... caller LR=0x... sub_001F2CC5+0x...`** — the exact
+   spinning loop call site (resolve the file offset offline to the
+   `recomp_*.c` line / x86 `loc_`). If the LR resolves to
+   `__emutls_get_address` itself instead, the FP on the same line is
+   the next step.
+2. **`[HEAP-CYCLE] bin N flink cycle at node 0x... (len M, ...)`** —
+   the cycle the allocator spins on, or `no flink cycle` (which
+   would mean the spin is elsewhere despite the zero headers).
+3. **`[HEAP-HEAD]` / `[HEAP-BINS]`** (once, first frozen beat) — the
+   raw words that say whether the heap was ever initialized.
+4. **If the game reboots again** (the 125-icall path): a `[FILE]`
+   line naming the file that opened successfully, with its guest
+   caller — that settles the round-9 nondeterminism question.
+5. `icall_count` past 3649 / `game_frames > 0` — **not expected
+   from this round alone**: it diagnoses and delimits (caller,
+   cycle, header words); the zeroing writer still has to be named
+   from that evidence.
