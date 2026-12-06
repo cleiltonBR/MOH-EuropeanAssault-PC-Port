@@ -1004,6 +1004,15 @@ extern "C" void moh_android_note_frame(void) {
     g_game_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
+/* Runtime-log sink for other translation units (e.g. the D3D/NV2A hook in
+ * recomp_android_game_hooks.c). The hook's diagnostics must land in
+ * moh-runtime.log — the file Cleilton shares — logcat alone is not
+ * shared. Defined here, outside the anonymous namespace (whose members
+ * are still visible here), so it has external C linkage. */
+extern "C" void moh_android_log(const char* message) {
+    appendRuntimeLog(message);
+}
+
 extern "C" int moh_android_is_foreground(void) {
     return g_running.load(std::memory_order_relaxed) ? 1 : 0;
 }
