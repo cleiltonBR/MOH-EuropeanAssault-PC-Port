@@ -324,3 +324,171 @@ In order, after INICIAR JOGO:
    line and a `[DEADLOCK?]` line name the blocked caller, the CS VA,
    the holder thread and where it took the lock, and `stack_ret` names
    the stuck call chain. Send the whole log either way.
+
+## Round 4 — device log 2026-12-06 14:32 (APK from PR #2 run #263, head `861254d`)
+
+### Correction to Round 3's model
+
+Round 3 said the deadlock was on CS `0x382804` (timer-queue startup,
+creator vs worker). The 14:32 log proves otherwise: the blocked CS is
+a **heap object `0x00F81610`**, the blocked caller is **`0x001F2D1A`**
+(inside the CRT heap allocator `sub_001F2CC5`, i.e. the main thread is
+blocked in **malloc**), and the holder took it via the wrapper at
+**`0x001C01D1`**. The timer worker spawned fine (host tid 1009) and
+the startup event was created — the timer-queue startup is no longer
+the blocker; the boot now stalls one step later, in the heap.
+
+### What the 14:32 log proved
+
+- Init passes in ~0.1 s; `entry()` at +17.462 s. Workers spawn on real
+  host threads (timer worker `ctx1=0x001EFDB1 ctx2=0x00F7FBFC`, host
+  tid 1009; KEVENT shadow created for guest `0x00F7FBFC`
+  notification, plus a second shadow for `0x01182D60`
+  synchronization). No "running worker inline" lines — the Round 3
+  spawn fix worked.
+- Heartbeat v2 frozen from t=+19.462 s to +85.467 s, identical every
+  2 s: `stage=5 render_frames=137 game_frames=0 esp=0x00F7F554 eax=0
+  ecx=0x00F81180 edx=0xFFFFFFFD icall_count=3649 last_icall=0xFE000004
+  blocked_caller=0x001F2D1A blocked_cs=0x00F81610 blocked_ord=277
+  blocked_slot=1 holder_tid=0 owner_site=0x001C01D1 depth=1
+  stack_ret=0xAE39F78F,0x00000000,0x0000001B,0x00000000
+  icall_ring=0xFE000004,0xFE000008,0xFE000004,0xFE000008`.
+  `[DEADLOCK?]` lines at 6 s, 20 s, 40 s, 60 s with the same values.
+- `0x001C01D1` is the return address inside tiny wrapper
+  `sub_001C01C3` (`mov eax,[esp+4]; add eax,4; push eax; call
+  [0x2fe5c4]` = EnterCriticalSection(arg+4); `ret` at `0x001C01D1`),
+  called from 94 tiny locked-accessor functions (e.g.
+  `sub_001298F0`: Enter(obj+`0x16d4`); read byte at obj+`0x19`;
+  Leave(obj+`0x16d4`)). Its sibling `sub_001C01D2` is the matching
+  Leave wrapper.
+- `0x001F2D1A` is the return address after the Enter icall at
+  `0x001F2D14` inside `sub_001F2CC5` (CRT heap allocator, 1887 bytes,
+  `0x001F2CC5`–`0x001F3424`; pushes `[esi+0x580]` as the CS, where esi
+  = heap struct from `[ebp+8]`), i.e. the main thread is blocked in
+  malloc. `sub_001F2CC5` is called via `sub_001F0167` (29-byte malloc
+  wrapper pushing heap handle `[0x5361c4]`) from `sub_001F093C`.
+- Blocked CS `0x00F81610` is a heap object (heap base `0x00F80000`).
+  `ecx=0x00F81180` is a heap pointer; `edx=0xFFFFFFFD` (-3) is leftover
+  high dword from 64-bit timer arithmetic, not a wait status.
+- `0xFE000004` is `RtlEnterCriticalSection`, thunk slot 1, ordinal
+  277; `0xFE000008` is `RtlLeaveCriticalSection`, ordinal 294.
+  The icall ring alternates Enter/Leave, but `icall_count` is frozen,
+  so the ring is history, not live progress.
+
+### The deadlock, precisely
+
+- **Waiter:** the main (render) thread, blocked in
+  `RtlEnterCriticalSection` (ordinal 277) on the heap CS `0x00F81610`,
+  called from malloc (`sub_001F2CC5`, return `0x001F2D1A`).
+- **Holder:** some worker thread (not the main thread — see below)
+  that took the same heap CS via the Enter wrapper `sub_001C01C3`
+  (return `0x001C01D1`, depth 1). The holder's identity was NOT in
+  the 14:32 log: the `[CS]` line said "held by thread 0" and
+  `holder_tid=0`.
+- **What the holder waits on:** unknown from the 14:32 log — that is
+  exactly what Round 4 fixes the diagnostics to answer. Candidates:
+  the holder is itself blocked in a kernel wait (KEVENT/IO) that only
+  another thread can satisfy, or it is mid-malloc on a slow path
+  (heap grow / `_heap_alloc` walking free lists) while the guest CPU
+  lock starves it. The next log's `Threads:` line names every
+  thread's last kernel call, so the holder's wait becomes visible.
+
+### Why it is NOT a self-deadlock
+
+The host CS is a **recursive pthread mutex, one per guest CS, shared
+by every guest thread** — verified in `win32_compat.c`
+(`InitializeCriticalSection` creates it with
+`PTHREAD_MUTEX_RECURSIVE`; the same mutex is locked for every guest
+thread). Same-thread re-entry therefore succeeds, and only a
+different thread can block. The main thread cannot be waiting on a
+lock it already holds. The holder is a worker.
+
+### Diagnostic bugs the 14:32 log exposed (all fixed in Round 4)
+
+1. **`holder_tid=0` / "held by thread 0":** `cs->OwningThread` is
+   NEVER written anywhere in the codebase (only read in
+   `kernel_rtl.c`; `InitializeCriticalSection` in `win32_compat.c`
+   memsets the struct to 0). Fixed: `EnterCriticalSection` /
+   `TryEnterCriticalSection` now set `OwningThread` from
+   `GetCurrentThreadId()`, and `LeaveCriticalSection` clears it at
+   depth 0. The `[CS]` line also now prints the slot's `owner_tid`
+   (set by `xbox_cs_note_owner`), which was the only truthful source.
+2. **`enters=506806141293 leaves=-5476376635781414549`:** `LONG` is
+   `int32_t` in this codebase (`xbox_winnt.h:126`), but
+   `g_cs_enters`/`g_cs_leaves` (32-bit) were printed with `%ld`
+   (64-bit). The true counts are the low 32 bits: enters 365
+   (`0x16d`), leaves 363 (`0x16b`) — 2 outstanding. Fixed to `%d`.
+3. **`stack_ret=0xAE39F78F`:** the heartbeat read raw dwords at
+   `[ESP]` (locals), not return addresses. Fixed: walk the EBP chain
+   (`[EBP]` = saved frame pointer, `[EBP+4]` = return address),
+   accepting only return addresses inside the guest code range
+   (`0x00011000..0x0053D700`), with a code-range stack scan as
+   fallback — the same rule the kernel watchdog's backtrace uses.
+4. **Missing KeSetEvent startup line:** the log gate hardcoded guest
+   address `0x00F7FC44` (`kernel_bridge.c`, the 14:00 run's stack
+   address). The 14:32 run's startup KEVENT lives at `0x00F7FBFC`,
+   so the line could never fire — its absence proved nothing about
+   whether the worker signalled. Fixed: the startup event VA is
+   recorded when the timer worker spawns (`ctx1 == 0x001EFDB1`,
+   event = `ctx2`) and the gate compares against the recorded VA.
+   The spawn log line now also carries `caller=`.
+5. **Shared blocked-call state hides the holder:** `g_moh_blocked_*`
+   names only the most recent caller across ALL threads, so the
+   holder thread's own call was invisible. Fixed: a per-thread
+   last-kernel-call table (`moh_thread_calls_snapshot`), printed by
+   the heartbeat as a `Threads:` line (`tid=… caller=… ord=… cs=…`
+   per guest thread). The `[CS]` contention report now also updates
+   the holder globals unconditionally (not only inside the 16-report
+   cap) and records the waiter's runtime thread id
+   (`g_moh_blocked_waiter_tid`, printed as `waiter_tid=`).
+   Note: runtime thread ids (`GetCurrentThreadId()`, starting at
+   1001) are NOT Linux tids — the `[CS]` "thread 1010" and a worker
+   `host_tid=1010` are different numbering schemes that happen to
+   overlap.
+
+### Round 4 changes (branch `android-port-playable`)
+
+- `source/xboxrecomp-0.16.0/src/platform/win32_compat.c`:
+  `OwningThread` maintained on Enter/TryEnter/Leave (POSIX only).
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_rtl.c`: `%d` counts;
+  holder globals updated unconditionally from the slot;
+  `g_moh_blocked_waiter_tid`; `[CS]` log line in `moh-runtime.log`
+  now carries `holder_tid=` and the `[CRT lock]` tag;
+  `RECOMP_CS_MODE=per-thread` bisect mode (one recursive mutex per
+  (guest CS, thread); never ship — two threads could run the heap's
+  linked-list surgery at once). The default stays one shared
+  recursive mutex per guest CS; the pre-existing
+  `RECOMP_CS_MODE=single` (one global lock for every guest CS) is
+  deliberately NOT the default and is not set by the app.
+- `source/xboxrecomp-0.16.0/src/kernel/kernel_bridge.c`: per-thread
+  last-kernel-call table + `moh_thread_calls_snapshot`; dynamic
+  startup-event VA recorded at timer-worker spawn; KeSetEvent gate
+  compares against it; spawn log carries `caller=`.
+- `android/app/src/main/cpp/native_entry.cpp`: heartbeat v3 —
+  EBP-chain `stack_ret`, `waiter_tid=`, and the `Threads:` line;
+  `g_hb_ebp` captured before `entry()`. `RECOMP_CS_MODE` is left
+  unset on purpose (see the comment in the switches table).
+
+### What the next device run should show
+
+In order, after INICIAR JOGO:
+
+1. `PsCreateSystemThreadEx: spawned worker 0x001EF388 ctx1=0x001EFDB1
+   ctx2=0x00F7FBFC stack_top=… caller=0x…` (ctx2 varies per run —
+   it is a stack address; the `caller=` is new).
+2. `Worker thread started: ctx1=0x001EFDB1 ctx2=0x00F7FBFC …`.
+3. `KEVENT shadow created: guest 0x00F7FBFC (notification) …` and the
+   second shadow for `0x01182D60`.
+4. `KeSetEvent: startup event 0x00F7FBFC signalled
+   caller=0x001EFE1E` — the line Round 3 expected, now with the
+   run's real event address. (If it still does not appear, the worker
+   never reached `sub_001EFE1A` — that would be new evidence, not a
+   logging bug.)
+5. Either the boot proceeds — `D3D/NV2A synchronization installed`
+   appears and `game_frames` becomes non-zero (menu) — **or** the
+   heartbeat freezes again, and then the `Threads:` line names the
+   holder thread (its `tid`, its last kernel call and its `cs=`),
+   `holder_tid=` is a real runtime thread id (not 0), `owner_site=`
+   names where it took the heap lock, and `stack_ret=` holds real
+   guest return addresses inside `0x00011000..0x0053D700`. Send the
+   whole log either way.

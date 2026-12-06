@@ -41,9 +41,11 @@ extern "C" MCPXAPUState* g_apu_state;
 #if defined(__GNUC__) || defined(__clang__)
 extern __thread uint32_t g_esp, g_eax, g_ecx, g_edx;
 extern __thread uint32_t g_ebx, g_esi, g_edi;
+extern __thread uint32_t g_ebp;
 #else
 extern uint32_t g_esp, g_eax, g_ecx, g_edx;
 extern uint32_t g_ebx, g_esi, g_edi;
+extern uint32_t g_ebp;
 #endif
 #if defined(MOH_GENERATED_RECOMP_LINKED)
 extern volatile uint32_t g_icall_trace[16];
@@ -61,6 +63,11 @@ extern volatile uint32_t g_moh_blocked_cs_va;
 extern volatile uint32_t g_moh_blocked_holder_tid;
 extern volatile uint32_t g_moh_blocked_owner_site;
 extern volatile uint32_t g_moh_blocked_depth;
+extern volatile uint32_t g_moh_blocked_waiter_tid;
+/* Per-thread last kernel call (kernel_bridge.c): one line per guest
+ * thread that has dispatched a kernel call, so a worker holding a lock
+ * is visible even though the heartbeat samples the render thread. */
+extern "C" void moh_thread_calls_snapshot(char* buf, size_t len);
 #endif
 extern "C" int moh_android_is_foreground(void);
 
@@ -117,6 +124,7 @@ uint32_t* g_hb_esp = nullptr;
 uint32_t* g_hb_eax = nullptr;
 uint32_t* g_hb_ecx = nullptr;
 uint32_t* g_hb_edx = nullptr;
+uint32_t* g_hb_ebp = nullptr;
 
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
@@ -258,25 +266,62 @@ void heartbeatThreadMain() {
 #if defined(MOH_GENERATED_RECOMP_LINKED)
         const uint32_t lastIcall =
             g_icall_trace[(g_icall_trace_idx - 1u) & 15u];
-        /* Top 4 dwords on the render (main) thread's guest stack: the
-         * return addresses of the call chain it is sitting in. Best
-         * effort — the guest may push/pop concurrently, and this is the
-         * main thread's stack only; the blocked call below is global and
-         * names the stuck thread whichever it is. */
+        /* Top 4 return addresses on the render (main) thread's guest
+         * stack, from the EBP chain: [EBP] is the saved frame pointer,
+         * [EBP+4] the return address. Round 3 read the raw dwords at
+         * [ESP], which are locals — the 14:32 log's stack_ret
+         * 0xAE39F78F is not a guest code address at all. A chain link
+         * is used only if EBP is inside the guest stack and the return
+         * address is inside the guest code range; if the chain yields
+         * nothing (frame-pointer omission), fall back to scanning the
+         * top of the stack for dwords in the code range, as the kernel
+         * watchdog's backtrace does. */
         uint32_t stackRet[4] = {0, 0, 0, 0};
         {
-            const size_t mapped = xbox_GetMappedSize();
             const ptrdiff_t offset = xbox_GetMemoryOffset();
-            if (esp != 0 && (size_t)esp + sizeof(stackRet) <= mapped) {
-                const uint32_t* hostStack = reinterpret_cast<const uint32_t*>(
-                    static_cast<uintptr_t>(esp) + offset);
-                for (int i = 0; i < 4; ++i) {
+            const uint32_t stackLo = g_xbox_stack_base;
+            const uint32_t stackHi = g_xbox_stack_base + g_xbox_stack_size;
+            auto mem32 = [&](uint32_t va, uint32_t* out) -> bool {
+                if (va < 4 || (size_t)va + 4 > xbox_GetMappedSize())
+                    return false;
+                memcpy(out, reinterpret_cast<const void*>(
+                                static_cast<uintptr_t>(va) + offset),
+                       sizeof(*out));
+                return true;
+            };
+            const uint32_t ebp = g_hb_ebp ? *g_hb_ebp : 0;
+            uint32_t cur = ebp;
+            int found = 0;
+            for (int step = 0; step < 8 && found < 4; ++step) {
+                uint32_t nextEbp = 0, ret = 0;
+                if (cur < stackLo + 8 || cur + 8 > stackHi)
+                    break;
+                if (!mem32(cur, &nextEbp) || !mem32(cur + 4, &ret))
+                    break;
+                if (ret >= g_xbox_code_lo && ret < g_xbox_code_hi)
+                    stackRet[found++] = ret;
+                if (nextEbp <= cur || nextEbp >= stackHi)
+                    break;
+                cur = nextEbp;
+            }
+            if (found == 0 && esp != 0) {
+                /* Fallback: scan the top 256 stack dwords for code
+                 * addresses. Stale values are possible; a value outside
+                 * the code range is never reported. */
+                for (int i = 0; i < 256 && found < 4; ++i) {
                     uint32_t v = 0;
-                    memcpy(&v, hostStack + i, sizeof(v));
-                    stackRet[i] = v;
+                    if (!mem32(esp + (uint32_t)i * 4, &v))
+                        break;
+                    if (v >= g_xbox_code_lo && v < g_xbox_code_hi)
+                        stackRet[found++] = v;
                 }
             }
         }
+        /* Every guest thread's last kernel call (kernel_bridge.c), so a
+         * worker holding a lock is visible even though the registers
+         * above are the render thread's. */
+        char threadCalls[1024] = {0};
+        moh_thread_calls_snapshot(threadCalls, sizeof(threadCalls));
         if (g_icall_count > 0 && lastIcall == lastSeenIcall &&
             g_moh_blocked_caller == lastSeenCaller &&
             g_moh_blocked_cs_va == lastSeenCs) {
@@ -292,7 +337,7 @@ void heartbeatThreadMain() {
                  " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X"
                  " icall_count=%llu last_icall=0x%08X"
                  " blocked_caller=0x%08X blocked_cs=0x%08X blocked_ord=%u blocked_slot=%u"
-                 " holder_tid=%u owner_site=0x%08X depth=%u"
+                 " holder_tid=%u waiter_tid=%u owner_site=0x%08X depth=%u"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
                  " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
@@ -300,7 +345,8 @@ void heartbeatThreadMain() {
                  (unsigned long long)g_icall_count, lastIcall,
                  g_moh_blocked_caller, g_moh_blocked_cs_va,
                  g_moh_blocked_ordinal, g_moh_blocked_slot,
-                 g_moh_blocked_holder_tid, g_moh_blocked_owner_site,
+                 g_moh_blocked_holder_tid, g_moh_blocked_waiter_tid,
+                 g_moh_blocked_owner_site,
                  g_moh_blocked_depth,
                  stackRet[0], stackRet[1], stackRet[2], stackRet[3],
                  g_icall_trace[(g_icall_trace_idx - 1u) & 15u],
@@ -308,6 +354,11 @@ void heartbeatThreadMain() {
                  g_icall_trace[(g_icall_trace_idx - 3u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 4u) & 15u]);
         appendRuntimeLog(line);
+        if (threadCalls[0]) {
+            char threads[1100];
+            snprintf(threads, sizeof(threads), "Threads: %s", threadCalls);
+            appendRuntimeLog(threads);
+        }
         if (frozenSamples == 3 ||
             (frozenSamples > 3 && frozenSamples % 10 == 0)) {
             char dead[1024];
@@ -753,6 +804,20 @@ void initializeXboxRuntimeLocked() {
      * - RECOMP_APU_LAG=960 / RECOMP_APU_LAG_BA / RECOMP_APU_LAG_LOOP=2400:
      *   the music/speech stream is read 20 ms behind the position the title
      *   refills, so late refills do not whistle and crackle.
+     * - RECOMP_CS_MODE: left UNSET here on purpose. The default (no
+     *   env) is one shared recursive pthread mutex per guest CS —
+     *   correct Win32 semantics, verified in win32_compat.c
+     *   (PTHREAD_MUTEX_RECURSIVE, same mutex for every guest thread).
+     *   The existing RECOMP_CS_MODE=single collapses EVERY guest lock
+     *   into one global recursive mutex; it is deliberately not the
+     *   default (kernel_rtl.c) and would hide lock cycles rather than
+     *   answer them. RECOMP_CS_MODE=per-thread is the new bisect mode
+     *   (one recursive mutex per (guest CS, thread); unsafe to ship —
+     *   two threads could run the heap's linked-list surgery at once).
+     *   The 2026-12-06 boot hang is not a lock-mode bug: the main
+     *   thread's malloc at 0x001F2D1A waits on the heap lock because a
+     *   worker holds it, and the per-thread kernel-call table now
+     *   exposes which worker that is.
      * RECOMP_FB_WINDOW and RECOMP_GPU are desktop-only (the desktop
      * framebuffer window); Android renders into the EGL surface, so they
      * stay unset here.
@@ -952,6 +1017,7 @@ void initializeXboxRuntimeLocked() {
     g_hb_eax = &g_eax;
     g_hb_ecx = &g_ecx;
     g_hb_edx = &g_edx;
+    g_hb_ebp = &g_ebp;
     std::thread(heartbeatThreadMain).detach();
     logStep("BEGIN", "entry()");
     entry();

@@ -110,12 +110,21 @@ VOID EnterCriticalSection(LPCRITICAL_SECTION cs)
     if (!cs->LockSemaphore) InitializeCriticalSection(cs);
     pthread_mutex_lock((pthread_mutex_t *)cs->LockSemaphore);
     cs->RecursionCount++;
+    /* Win32 semantics: OwningThread names the owning thread. Nothing in
+     * this file ever wrote it, so on POSIX it stayed NULL forever and
+     * every contention report said "held by thread 0" — the 2026-12-06
+     * Android boot hang's holder could not be named from the log. */
+    cs->OwningThread = (void *)(uintptr_t)GetCurrentThreadId();
 }
 
 VOID LeaveCriticalSection(LPCRITICAL_SECTION cs)
 {
     if (!cs->LockSemaphore) return;
     cs->RecursionCount--;
+    if (cs->RecursionCount <= 0) {
+        cs->RecursionCount = 0;
+        cs->OwningThread = NULL;
+    }
     pthread_mutex_unlock((pthread_mutex_t *)cs->LockSemaphore);
 }
 
@@ -124,6 +133,7 @@ BOOL TryEnterCriticalSection(LPCRITICAL_SECTION cs)
     if (!cs->LockSemaphore) InitializeCriticalSection(cs);
     if (pthread_mutex_trylock((pthread_mutex_t *)cs->LockSemaphore) == 0) {
         cs->RecursionCount++;
+        cs->OwningThread = (void *)(uintptr_t)GetCurrentThreadId();
         return TRUE;
     }
     return FALSE;

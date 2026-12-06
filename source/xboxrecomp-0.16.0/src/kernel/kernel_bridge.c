@@ -429,6 +429,85 @@ volatile uint32_t g_moh_blocked_ordinal = 0;  /* kernel ordinal of that call */
 volatile uint32_t g_moh_blocked_slot = 0;     /* thunk slot of that call */
 volatile uint32_t g_moh_blocked_cs_va = 0;    /* RtlEnterCriticalSection arg, 0 = not waiting */
 
+/* Per-thread last kernel call (Round 4). The shared g_moh_blocked_*
+ * globals above name only the most recent caller across ALL threads, so
+ * when the boot freezes the thread that actually holds the lock is
+ * invisible: the 2026-12-06 log's blocked_caller named the main
+ * thread's malloc while the holder — some worker — never appeared.
+ * One slot per runtime thread id; last writer wins per slot. Read by
+ * the Android heartbeat (moh_thread_calls_snapshot). */
+#define MOH_THREAD_CALL_SLOTS 16
+typedef struct {
+    volatile uint32_t tid;      /* GetCurrentThreadId() */
+    volatile uint32_t caller;   /* guest return address */
+    volatile uint32_t ordinal;
+    volatile uint32_t slot;
+    volatile uint32_t cs_va;    /* RtlEnterCriticalSection arg, or 0 */
+    volatile uint32_t seq;      /* g_kernel_call_count at this entry */
+} moh_thread_call_t;
+static moh_thread_call_t g_moh_thread_calls[MOH_THREAD_CALL_SLOTS];
+
+static void moh_thread_call_note(uint32_t caller, uint32_t ordinal,
+                                 uint32_t slot, uint32_t cs_va)
+{
+    uint32_t tid = (uint32_t)GetCurrentThreadId();
+    int i, free_slot = -1;
+    for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
+        if (g_moh_thread_calls[i].tid == tid) {
+            g_moh_thread_calls[i].caller = caller;
+            g_moh_thread_calls[i].ordinal = ordinal;
+            g_moh_thread_calls[i].slot = slot;
+            if (cs_va)
+                g_moh_thread_calls[i].cs_va = cs_va;
+            g_moh_thread_calls[i].seq = (uint32_t)g_kernel_call_count;
+            return;
+        }
+        if (free_slot < 0 && g_moh_thread_calls[i].tid == 0)
+            free_slot = i;
+    }
+    if (free_slot >= 0) {
+        g_moh_thread_calls[free_slot].tid = tid;
+        g_moh_thread_calls[free_slot].caller = caller;
+        g_moh_thread_calls[free_slot].ordinal = ordinal;
+        g_moh_thread_calls[free_slot].slot = slot;
+        g_moh_thread_calls[free_slot].cs_va = cs_va;
+        g_moh_thread_calls[free_slot].seq = (uint32_t)g_kernel_call_count;
+    }
+}
+
+/* One line per guest thread that has dispatched a kernel call, for the
+ * Android heartbeat. Format per slot: "tid=1009 caller=0x001EFE1E
+ * ord=145 cs=0x00000000". Called from the heartbeat thread; no lock —
+ * torn reads land on plausible values. */
+void moh_thread_calls_snapshot(char *buf, size_t len)
+{
+    size_t used = 0;
+    int i;
+    buf[0] = '\0';
+    for (i = 0; i < MOH_THREAD_CALL_SLOTS; i++) {
+        uint32_t tid = g_moh_thread_calls[i].tid;
+        int n;
+        if (!tid)
+            continue;
+        n = snprintf(buf + used, len - used,
+                     "%stid=%u caller=0x%08X ord=%u cs=0x%08X",
+                     used ? " | " : "",
+                     tid, g_moh_thread_calls[i].caller,
+                     g_moh_thread_calls[i].ordinal,
+                     g_moh_thread_calls[i].cs_va);
+        if (n < 0 || (size_t)n >= len - used)
+            break;
+        used += (size_t)n;
+    }
+}
+
+/* Guest VA of the CRT timer worker's startup KEVENT, recorded when that
+ * worker spawns (ctx1 == 0x001EFDB1). Round 3 hardcoded 0x00F7FC44 — the
+ * 14:00 run's stack address — so the KeSetEvent signal line never fired
+ * in the 14:32 run, whose event lives at 0x00F7FBFC. Recorded here,
+ * compared in bridge_KeSetEvent. */
+static uint32_t s_startup_event_va = 0;
+
 #ifdef __ANDROID__
 /* moh-runtime.log sink (native_entry.cpp). stderr/logcat alone is not
  * shared by the user, so the lines the next device log must contain go
@@ -1012,6 +1091,15 @@ static void bridge_PsCreateSystemThreadEx(void)
                     fflush(stderr);
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
+                    /* The CRT timer worker's startup KEVENT lives in
+                     * ctx2 (on the creator's stack, so its address
+                     * varies per run: 0x00F7FC44 in the 14:00 run,
+                     * 0x00F7FBFC in the 14:32 run). Record it so
+                     * bridge_KeSetEvent can log the startup signal
+                     * instead of comparing against a hardcoded
+                     * address from an old run. */
+                    if (start_context1 == 0x001EFDB1u)
+                        s_startup_event_va = start_context2;
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
                                               tls_size);
@@ -1019,8 +1107,9 @@ static void bridge_PsCreateSystemThreadEx(void)
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
 #ifdef __ANDROID__
-                    moh_bridge_logf("PsCreateSystemThreadEx: spawned worker 0x%08X ctx1=0x%08X ctx2=0x%08X stack_top=0x%08X",
-                                    start_routine, start_context1, start_context2, stack_top);
+                    moh_bridge_logf("PsCreateSystemThreadEx: spawned worker 0x%08X ctx1=0x%08X ctx2=0x%08X stack_top=0x%08X caller=0x%08X",
+                                    start_routine, start_context1, start_context2, stack_top,
+                                    g_xbox_kernel_caller);
 #endif
                     fflush(stderr);
                 }
@@ -1993,6 +2082,7 @@ static void bridge_RtlEnterCriticalSection(void)
      * lock; a Leave clearing it could zero it while another thread was
      * still blocked on a different CS. */
     g_moh_blocked_cs_va = cs_va;
+    moh_thread_call_note(g_xbox_kernel_caller, 277, 1, cs_va);
     xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs_va));
     g_eax = 0;
 }
@@ -2126,7 +2216,13 @@ static void bridge_KeSetEvent(void)
     uint32_t wait = STACK_ARG(2);
     HANDLE h;
 
-    if (guest_va == 0x00F7FC44u && s_startup_logs++ < 16) {
+    /* The startup event's guest VA varies per run (it lives on the
+     * creator's stack: 0x00F7FC44 in the 14:00 run, 0x00F7FBFC in the
+     * 14:32 run). Round 3 hardcoded the 14:00 address, so this line
+     * never fired afterwards. Compare against the VA recorded when
+     * the timer worker spawned instead. */
+    if (s_startup_event_va && guest_va == s_startup_event_va &&
+        s_startup_logs++ < 16) {
         fprintf(stderr, "  [KERNEL] signal startup event via KeSetEvent caller=0x%08X\n",
                 g_xbox_kernel_caller);
 #ifdef __ANDROID__
@@ -11139,6 +11235,7 @@ static void kernel_thunk_dispatch_body(void)
     g_moh_blocked_caller = g_xbox_kernel_caller;
     g_moh_blocked_ordinal = ordinal;
     g_moh_blocked_slot = (uint32_t)slot;
+    moh_thread_call_note(g_xbox_kernel_caller, ordinal, (uint32_t)slot, 0);
     g_esp += 4;
 
     /* Name the bridge that corrupts a watched dword.

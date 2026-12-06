@@ -16,6 +16,9 @@
 #include <stdarg.h>
 #include <string.h>
 #include <ctype.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 /* ============================================================================
  * String Initialization
@@ -359,6 +362,10 @@ static LONG g_cs_enters, g_cs_leaves;
 volatile uint32_t g_moh_blocked_holder_tid = 0;   /* host thread id holding the lock */
 volatile uint32_t g_moh_blocked_owner_site = 0;   /* guest VA where the holder took it */
 volatile uint32_t g_moh_blocked_depth = 0;        /* holder's recursion depth */
+volatile uint32_t g_moh_blocked_waiter_tid = 0;   /* runtime thread id currently blocked on it */
+/* Defined in kernel_bridge.c; cleared when a thread acquires the CS it
+ * was waiting on. */
+extern volatile uint32_t g_moh_blocked_cs_va;
 
 #ifdef __ANDROID__
 /* moh-runtime.log sink (native_entry.cpp). The [CS] contention report
@@ -485,8 +492,106 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     }
 }
 
+/* RECOMP_CS_MODE=per-thread (Round 4, bisect only — never ship).
+ *
+ * Default mode (no env): one shared recursive pthread mutex per guest
+ * CS, via xbox_cs_shadow — the same lock every guest thread contends
+ * on, correct Win32 semantics. Verified in win32_compat.c:
+ * InitializeCriticalSection creates the mutex with
+ * PTHREAD_MUTEX_RECURSIVE, and the same mutex is locked for every
+ * guest thread, so same-thread re-entry succeeds and only a different
+ * thread blocks. That is why the 2026-12-06 boot hang cannot be a
+ * self-deadlock: the main thread's malloc at 0x001F2D1A waits on the
+ * heap lock because a WORKER thread holds it, not because it took the
+ * lock itself earlier.
+ *
+ * per-thread mode gives each guest thread its own recursive mutex per
+ * guest CS, so no thread ever blocks on another's heap lock. Unsafe to
+ * ship: the guest's heap lock is shared precisely so two threads cannot
+ * run the heap's linked-list surgery at once, and per-thread locks let
+ * them. If the boot passes the malloc with per-thread mode and hangs
+ * (or corrupts) later, the stall was the heap lock's holder, not the
+ * lock itself; if it still stalls at the same malloc, the holder is
+ * itself stuck on something else (check the Threads: line).
+ *
+ * RECOMP_CS_MODE=single (the pre-existing mode) is different again: it
+ * collapses every guest lock into one global recursive mutex.
+ * TryEnter (ordinal 306) still uses its own shared shadow in the
+ * bridge (kernel_bridge.c); the heap path uses plain Enter (277), so
+ * the bisect is unaffected for the boot hang.
+ * Windows is untouched by any of this: the POSIX branches only. */
+#ifndef _WIN32
+static int g_cs_pt_mode = -1; /* -1 = undecided, 0 = off, 1 = per-thread */
+static int xbox_cs_pt_mode(void)
+{
+    if (g_cs_pt_mode < 0) {
+        const char *m = getenv("RECOMP_CS_MODE");
+        g_cs_pt_mode = (m && !strcmp(m, "per-thread")) ? 1 : 0;
+        if (g_cs_pt_mode)
+            fprintf(stderr, "  [CS] RECOMP_CS_MODE=per-thread: BISECT ONLY, "
+                            "each guest thread has its own heap lock\n");
+    }
+    return g_cs_pt_mode;
+}
+
+#define MOH_PT_LOCKS 64
+typedef struct {
+    uintptr_t key; /* guest VA of the critical section */
+    pthread_t tid;
+    pthread_mutex_t m;
+    int used;
+} moh_pt_lock_t;
+static moh_pt_lock_t g_pt_locks[MOH_PT_LOCKS];
+
+static pthread_mutex_t *xbox_pt_lock(PRTL_CRITICAL_SECTION guest, int create)
+{
+    pthread_t self = pthread_self();
+    uintptr_t key = (uintptr_t)guest;
+    int i, free_slot = -1;
+    for (i = 0; i < MOH_PT_LOCKS; i++) {
+        if (g_pt_locks[i].used && g_pt_locks[i].key == key &&
+            pthread_equal(g_pt_locks[i].tid, self))
+            return &g_pt_locks[i].m;
+        if (free_slot < 0 && !g_pt_locks[i].used)
+            free_slot = i;
+    }
+    if (!create || free_slot < 0)
+        return NULL;
+    {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&g_pt_locks[free_slot].m, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    g_pt_locks[free_slot].key = key;
+    g_pt_locks[free_slot].tid = self;
+    g_pt_locks[free_slot].used = 1;
+    return &g_pt_locks[free_slot].m;
+}
+#endif /* _WIN32 */
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
+#ifndef _WIN32
+    if (xbox_cs_pt_mode()) {
+        pthread_mutex_t *m = xbox_pt_lock(CriticalSection, 1);
+        if (m) {
+            CRITICAL_SECTION* cs;
+            InterlockedIncrement(&g_cs_enters);
+            crt_lock_trace("take", CriticalSection);
+            pthread_mutex_lock(m);
+            /* Diagnostics only: the shadow slot can only name one
+             * owner, and in this mode several threads "own" the lock
+             * at once. */
+            cs = xbox_cs_shadow(CriticalSection);
+            if (cs) xbox_cs_note_owner(cs);
+            g_moh_blocked_cs_va = 0;
+            return;
+        }
+        /* Table full: fall through to the shared lock. */
+    }
+#endif
     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
     if (!cs)
         return;
@@ -498,8 +603,23 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     }
     /* The holder is recorded for the heartbeat even when the stderr report
      * below is capped: a frozen boot's contention is usually the first one,
-     * but the globals must name the holder whenever it happens. */
-    g_moh_blocked_holder_tid = (uint32_t)(uintptr_t)cs->OwningThread;
+     * but the globals must name the holder whenever it happens. Updated
+     * unconditionally (not inside the <=16 cap): the heartbeat's [DEADLOCK?]
+     * line reads these long after the 16th report. Prefer the slot's owner
+     * thread id: the host CRITICAL_SECTION's OwningThread was never written
+     * on POSIX before round 4, so it read 0 for every holder and the
+     * 2026-12-06 log said "held by thread 0". */
+    {
+        XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
+        if (slot && slot->owner_tid) {
+            g_moh_blocked_holder_tid = (uint32_t)slot->owner_tid;
+            g_moh_blocked_owner_site = slot->owner_site;
+            g_moh_blocked_depth = (uint32_t)slot->depth;
+        } else {
+            g_moh_blocked_holder_tid = (uint32_t)(uintptr_t)cs->OwningThread;
+        }
+        g_moh_blocked_waiter_tid = (uint32_t)GetCurrentThreadId();
+    }
     if (InterlockedIncrement(&g_cs_contention_reports) <= 16) {
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
@@ -523,32 +643,41 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                 fprintf(stderr, "  [CS]   holder thread %lu took it at guest"
                                 " 0x%08X (depth %ld)\n",
                         slot->owner_tid, slot->owner_site, slot->depth);
-                g_moh_blocked_owner_site = slot->owner_site;
-                g_moh_blocked_depth = (uint32_t)slot->depth;
             }
         }
-        fprintf(stderr, "  [CS] enters=%ld leaves=%ld (outstanding %ld)\n",
-                g_cs_enters, g_cs_leaves, g_cs_enters - g_cs_leaves);
+        /* NOTE: LONG is int32_t in this codebase (xbox_winnt.h), so %ld
+         * on g_cs_enters/g_cs_leaves read 8 bytes and printed garbage
+         * high halves (the 2026-12-06 log showed enters=506806141293).
+         * %d with the real 32-bit counts. */
+        fprintf(stderr, "  [CS] enters=%d leaves=%d (outstanding %d)\n",
+                (int)g_cs_enters, (int)g_cs_leaves,
+                (int)(g_cs_enters - g_cs_leaves));
         xbox_guest_backtrace(10);
         fflush(stderr);
 #ifdef __ANDROID__
         {
             /* Same facts, in moh-runtime.log: the user shares that file,
              * not logcat. The backtrace stays stderr-only; the caller VA
-             * is already in the heartbeat's blocked_caller field. */
+             * is already in the heartbeat's blocked_caller field. The
+             * holder runtime thread id comes from the slot (the only
+             * truthful source before round 4 fixed OwningThread); the
+             * waiter's id is GetCurrentThreadId() — a runtime-assigned
+             * id, NOT the Linux tid printed on worker-started lines. */
             char buf[512];
             int idx = xbox_crt_lock_index(
                 (uint32_t)((uintptr_t)CriticalSection
                            - (uintptr_t)g_xbox_mem_offset));
+            XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
             snprintf(buf, sizeof(buf),
-                     "[CS] thread %lu waiting on guest lock 0x%08X (held by thread %lu)%s holder took it at guest 0x%08X (depth %u) enters=%ld leaves=%ld",
+                     "[CS] thread %lu waiting on guest lock 0x%08X (held by thread %lu)%s holder_tid=%lu holder took it at guest 0x%08X (depth %u) enters=%d leaves=%d",
                      GetCurrentThreadId(),
                      (uint32_t)((uintptr_t)CriticalSection
                                 - (uintptr_t)g_xbox_mem_offset),
                      (unsigned long)(uintptr_t)cs->OwningThread,
                      idx >= 0 ? " [CRT lock]" : "",
+                     slot ? (unsigned long)slot->owner_tid : 0ul,
                      g_moh_blocked_owner_site, g_moh_blocked_depth,
-                     g_cs_enters, g_cs_leaves);
+                     (int)g_cs_enters, (int)g_cs_leaves);
             moh_android_log(buf);
         }
 #endif
@@ -569,6 +698,21 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
 
 VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
+#ifndef _WIN32
+    if (xbox_cs_pt_mode()) {
+        pthread_mutex_t *m = xbox_pt_lock(CriticalSection, 0);
+        if (m) {
+            CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+            InterlockedIncrement(&g_cs_leaves);
+            crt_lock_trace("drop", CriticalSection);
+            if (cs) xbox_cs_clear_owner(cs);
+            pthread_mutex_unlock(m);
+            return;
+        }
+        /* No per-thread lock for this CS: it was taken on the shared
+         * lock (table full at Enter time) — fall through. */
+    }
+#endif
     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
     if (cs) {
         InterlockedIncrement(&g_cs_leaves);
