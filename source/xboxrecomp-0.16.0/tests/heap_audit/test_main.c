@@ -276,6 +276,37 @@ int main(void)
                                       out, sizeof(out)) == 0,
           "circular-to-head list is well-formed");
 
+    printf("case 16: bin 26 chain leaves the heap into a readable\n"
+           "  region that cycles -- the 22:23 device shape (round 11)\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u, 0x800u); /* n2 flink -> below the heap */
+    w32(0x800u, 0x900u);
+    w32(0x900u, 0x800u); /* 2-node cycle outside the heap */
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 1,
+          "out-of-heap cycle detected");
+    check_contains(out, "OUTSIDE the heap", "message names the location");
+    check_contains(out, "0x00000800", "message names the cycle node");
+    check_contains(out, "len 2", "cycle length is 2");
+    check_contains(out, "0x00002200",
+                   "message names the node holding the bad flink (n2)");
+
+    printf("case 17: bin 26 chain leaves the heap and ends unreadable\n");
+    reset_heap();
+    link_bin_2(26, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1200u, 26);
+    w32(HEAP_BASE + 0x1200u, 0x800u); /* n2 flink -> below the heap */
+    w32(0x800u, 0x900u);
+    w32(0x900u, 0xF0000u); /* then unreadable */
+    check(moh_heap_audit_flink_cycles(fake_read, NULL, HEAP_BASE, MAPPED,
+                                      out, sizeof(out)) == 1,
+          "out-of-heap trace reported");
+    check_contains(out, "HEAP-TRACE", "message is a trace, not a cycle");
+    check_contains(out, "leaves the heap", "message names the hop");
+    check_contains(out, "0x00000800", "trace names the first hop");
+    check_contains(out, "unreadable at 0x000F0000",
+                   "trace names where the walk ends");
+
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

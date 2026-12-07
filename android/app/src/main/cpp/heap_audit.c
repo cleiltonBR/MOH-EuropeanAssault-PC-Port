@@ -331,6 +331,96 @@ static int cycle_step(moh_heap_read32_fn read, void* ctx, uint32_t node,
     return 1;
 }
 
+/* Round 11: follow a flink that left the heap window, the way the
+ * GUEST walk does. The guest reads MEM32(eax) unconditionally, so a
+ * corrupt flink into .text (bin 26's 0x0003118D in the 16:57 log)
+ * keeps the walk going through code bytes as if they were pointers,
+ * while the in-heap Floyd above stops at that hop and reports "no
+ * cycle" -- which is how round 10's "[HEAP-CYCLE] no flink cycle"
+ * coexisted with a thread provably spinning in a flink walk.
+ * Returns 1 and formats `out` when the out-of-heap walk either
+ * cycles or can be traced to an end; 0 when the walk cannot be
+ * followed at all (the bin auditor already reports that flink). */
+static int trace_out_of_heap(moh_heap_read32_fn read, void* ctx,
+                             uint32_t start, char* out, size_t out_len,
+                             int bin, uint32_t from_node)
+{
+    uint32_t slow = start, fast = start;
+
+    /* Floyd over readable guest memory only: no range check, only
+     * read success and 8-alignment (as cycle_step), bounded so a
+     * runaway walk ends. */
+    for (int i = 0; i < 8192; ++i) {
+        uint32_t ns, nf, nff;
+        if (!read(slow, &ns, ctx) || (ns & 7u) != 0)
+            break;
+        if (!read(fast, &nf, ctx) || (nf & 7u) != 0)
+            break;
+        if (!read(nf, &nff, ctx) || (nff & 7u) != 0)
+            break;
+        slow = ns;
+        fast = nff;
+        if (slow == fast) {
+            uint32_t entry = start;
+            uint32_t len = 1, cur;
+            while (entry != slow) {
+                uint32_t ne, ns2;
+                if (!read(entry, &ne, ctx) || !read(slow, &ns2, ctx))
+                    break;
+                entry = ne;
+                slow = ns2;
+            }
+            cur = entry;
+            while (1) {
+                uint32_t nx;
+                if (!read(cur, &nx, ctx))
+                    break;
+                cur = nx;
+                if (cur == entry)
+                    break;
+                if (++len > 8192)
+                    break;
+            }
+            snprintf(out, out_len,
+                     "[HEAP-CYCLE] bin %d flink cycle OUTSIDE the heap at "
+                     "node 0x%08X (len %u) via out-of-range flink "
+                     "0x%08X from node 0x%08X -- the guest walk follows "
+                     "this flink out of the heap and spins there",
+                     bin, entry, len, start, from_node);
+            return 1;
+        }
+    }
+    /* No cycle: trace the path the guest walk actually takes, from the
+     * out-of-heap hop until the walk ends. */
+    {
+        uint32_t cur = start;
+        uint32_t hops = 0;
+        char end[40];
+        for (;;) {
+            uint32_t nx;
+            if (!read(cur, &nx, ctx)) {
+                snprintf(end, sizeof(end), "unreadable at 0x%08X", cur);
+                break;
+            }
+            if ((nx & 7u) != 0) {
+                snprintf(end, sizeof(end), "misaligned flink 0x%08X", nx);
+                break;
+            }
+            cur = nx;
+            if (++hops >= 8192) {
+                snprintf(end, sizeof(end), "runaway (>8192 hops)");
+                break;
+            }
+        }
+        snprintf(out, out_len,
+                 "[HEAP-TRACE] bin %d flink leaves the heap at node "
+                 "0x%08X -> 0x%08X (%u hops, ends %s) -- the guest walk "
+                 "follows this path",
+                 bin, from_node, start, hops, end);
+        return 1;
+    }
+}
+
 int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
                                uint32_t heap_base, uint32_t mapped_size,
                                char* out, size_t out_len)
@@ -343,8 +433,16 @@ int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
         if (first == head)
             continue; /* empty bin */
         if (!in_heap_range(first, heap_base, mapped_size) ||
-            (first & 7u))
-            continue; /* bad first flink: the bin auditor reports it */
+            (first & 7u)) {
+            /* Bad first flink: the bin auditor reports it -- but trace
+             * where the guest walk goes from it when it is readable. */
+            uint32_t probe = 0;
+            if (read(first, &probe, ctx) &&
+                trace_out_of_heap(read, ctx, first, out, out_len, bin,
+                                  head))
+                return 1;
+            continue;
+        }
         /* Floyd on the flink chain, ignoring headers entirely. A step
          * landing on the head ends the chain well-formed (circular by
          * design); a step that fails ends it as not-a-cycle. */
@@ -373,8 +471,30 @@ int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
             if (slow == fast)
                 found = 1;
         }
-        if (!found)
+        if (!found) {
+            /* Round 11: the in-heap Floyd stops at the first
+             * out-of-range flink, but the GUEST walk follows it.
+             * Walk the chain again to find that hop and trace where
+             * the guest actually goes. */
+            uint32_t cur = first;
+            for (int i = 0; i < 8192; ++i) {
+                uint32_t flink = 0;
+                if (!read(cur, &flink, ctx) || (flink & 7u) != 0)
+                    break; /* unreadable/misaligned: bin auditor's job */
+                if (flink == head)
+                    break; /* well-formed: back to head */
+                if (!in_heap_range(flink, heap_base, mapped_size)) {
+                    uint32_t probe = 0;
+                    if (read(flink, &probe, ctx) &&
+                        trace_out_of_heap(read, ctx, flink, out, out_len,
+                                          bin, cur))
+                        return 1;
+                    break;
+                }
+                cur = flink;
+            }
             continue;
+        }
         /* Cycle entry (Floyd phase 2) and length. */
         uint32_t entry = first, probe = slow;
         while (entry != probe) {
