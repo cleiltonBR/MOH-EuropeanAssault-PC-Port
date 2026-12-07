@@ -499,11 +499,18 @@ extern "C" void moh_57d0_entry_hook(void)
      * at all, and a failed read means the hook's Q is wrong. */
     if (g_57d0_hook_calls_logged < 8) {
         ++g_57d0_hook_calls_logged;
+        /* Round 18: the guest return address identifies WHICH caller
+         * made this call -- the 13:59 log's call #1 (Q=0x83978900,
+         * next=0) cannot be the spinning sub_001C58E0 call unless its
+         * ret is 0x001C5D4D. At wrapper entry g_esp points at the
+         * guest return address. */
+        uint32_t ret = 0;
+        (void)heapMem32(g_esp, &ret);
         char line[192];
         snprintf(line, sizeof(line),
                  "[57D0] entry hook call #%u Q=0x%08X next=0x%08X"
-                 " bound=0x%08X (%s)",
-                 g_57d0_hook_calls_logged, q, next, bound,
+                 " bound=0x%08X ret=0x%08X (%s)",
+                 g_57d0_hook_calls_logged, q, next, bound, ret,
                  !readOk ? "read-failed"
                          : (cap != 0 && bound > cap ? "over-cap"
                                                     : "ok"));
@@ -692,6 +699,278 @@ static bool moh_57d0_hook_install(void)
     char line[256];
     snprintf(line, sizeof(line),
              "[57D0] entry hook installed: GOT slot 0x%08lX"
+             " (was 0x%016lX) -> wrapper 0x%016lX",
+             (unsigned long)(gotSlot - base),
+             (unsigned long)oldVal, (unsigned long)hookAddr);
+    appendRuntimeLog(line);
+    return true;
+}
+
+extern "C" void sub_001D0EA0(void);
+
+/* Round 18: entry hook for sub_001D0EA0 (game_render) through the
+ * PLT/GOT, same mechanism as the round-16 sub_001C57D0 hook (see
+ * above) -- the generated code has no sub_001D0EA0_enter call site
+ * (no regeneration without the XBE), but every call reaches it
+ * through its R_AARCH64_JUMP_SLOT (verified in the local .so:
+ * .rela.plt has a JUMP_SLOT for sub_001D0EA0 at GOT 0x3940220), so
+ * rewriting that GOT slot redirects all ~50 call sites to the
+ * wrapper below. No sub_001D0EA0_enter is added to recomp_manual.c:
+ * an _enter hook cannot skip the call, and the GOT hook is
+ * generation-independent, so it stays the mechanism.
+ *
+ * WHY: the 13:59 log's crash is a SIGSEGV at guest VA 0x100000000
+ * in this function (recomp_0013.c:33787, ecx = MEM32(edx), the
+ * source read of a 16-byte vertex copy). The disassembly pins edx:
+ * edx = MEM32(esp+0xC) -- the third stack argument, a pointer to a
+ * caller-local float struct -- and the crash report's guest edx is
+ * 0xFFFFFFFF (-1). The caller (sub_000BF900, recomp_0005.c:64529-
+ * 64539) pushes a VALID stack pointer for that argument (esp+0x10
+ * evaluated at push time, ~0x00F7F5E0), and the callee's esp
+ * accounting is verified balanced (frameless prologue pushes esi/
+ * edi only, sub_001D0A30 is ret 0, the sub_002DDEB0 tail chain is
+ * ret 4, the function itself is ret 12), so the slot is clobbered
+ * to -1 between the push and the read -- the same garbage-data
+ * family as the round-13 garbage container count and the heap
+ * corruption, writer not provable statically. The fault address
+ * 0x762C5F0000 is the page boundary of a 4-byte load at guest VA
+ * 0xFFFFFFFF (base+0xFFFFFFFF = 0x762C5EFFFF, crossing into the
+ * unmapped page at 0x762C5F0000), so fault_guest_va=0x100000000 is
+ * a page-boundary artifact; the real poison is -1.
+ *
+ * WHAT THE WRAPPER DOES: at entry (guest esp = E, pointing at the
+ * guest return address) it reads the three stack arguments --
+ * arg3=[E+4] (16-byte source), arg2=[E+8] (4-byte source),
+ * arg1=[E+0xC] (8-byte source) -- and validates each pointer
+ * against the mapped guest range (heapMem32 reads; a -1 or any
+ * unmapped pointer fails). If all three are readable it calls the
+ * real function. If any is bad it LOGS the call (args + guest
+ * return address, so the next log names the caller passing the bad
+ * pointer) and SKIPS the vertex emit -- returning WITHOUT calling
+ * the real function, after emulating the callee's `ret 12`
+ * epilogue (g_esp += 16: pop the return address + 3 arguments, so
+ * the caller's esp is exactly as if the call had run; without this
+ * the caller's esp drifts 16 bytes per skipped call and its
+ * [esp+...] locals misalign). Skipping leaves the vertex buffer
+ * consistent (cursor and count untouched) and drops one vertex --
+ * a missing triangle, not a corrupt stream -- which is the
+ * least-bad behaviour for a garbage pointer: on a real Xbox the
+ * pointer is valid and the vertex IS emitted, but there is no
+ * correct data to emit from -1, and crashing is worse.
+ * RECOMP_1D0EA0_GUARD=0 skips the install (crash as before, for
+ * A/B). */
+static void (*g_1d0ea0_real_fn)(void) = nullptr;
+static unsigned g_1d0ea0_calls_logged = 0;
+static unsigned g_1d0ea0_skips_logged = 0;
+static unsigned g_1d0ea0_skips_total = 0;
+
+extern "C" void moh_1d0ea0_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t a3 = 0, a2 = 0, a1 = 0, ret = 0;
+    const bool argsOk = heapMem32(esp + 4u, &a3) &&
+                        heapMem32(esp + 8u, &a2) &&
+                        heapMem32(esp + 0xCu, &a1);
+    (void)heapMem32(esp, &ret);
+    bool ptrsOk = false;
+    if (argsOk) {
+        uint32_t w = 0;
+        /* && short-circuits: the base read fails first for a wild
+         * pointer, so the +12/+4 offsets never wrap around. */
+        ptrsOk = heapMem32(a3, &w) && heapMem32(a3 + 12u, &w) &&
+                 heapMem32(a2, &w) &&
+                 heapMem32(a1, &w) && heapMem32(a1 + 4u, &w);
+    }
+    if (g_1d0ea0_calls_logged < 8) {
+        ++g_1d0ea0_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[1D0EA0] entry hook call #%u a3=0x%08X a2=0x%08X"
+                 " a1=0x%08X ret=0x%08X (%s)",
+                 g_1d0ea0_calls_logged, a3, a2, a1, ret,
+                 !argsOk ? "args-unreadable"
+                         : (!ptrsOk ? "bad-ptr" : "ok"));
+        appendRuntimeLog(line);
+    }
+    if (!argsOk || !ptrsOk) {
+        ++g_1d0ea0_skips_total;
+        if (g_1d0ea0_skips_logged < 8) {
+            ++g_1d0ea0_skips_logged;
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "[1D0EA0] SKIP bad arg #%u a3=0x%08X a2=0x%08X"
+                     " a1=0x%08X ret=0x%08X (total skips %u)",
+                     g_1d0ea0_skips_logged, a3, a2, a1, ret,
+                     g_1d0ea0_skips_total);
+            appendRuntimeLog(line);
+        }
+        /* Emulate `ret 12` (recomp_0013.c:33833: esp += 16). */
+        g_esp = esp + 16u;
+        return;
+    }
+    if (g_1d0ea0_real_fn) g_1d0ea0_real_fn();
+}
+
+static bool moh_1d0ea0_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_1D0EA0_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[1D0EA0] entry hook skipped"
+                         " (RECOMP_1D0EA0_GUARD=0)");
+        return false;
+    }
+    dlerror();
+    void* real = dlsym(RTLD_DEFAULT, "sub_001D0EA0");
+    if (!real) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " dlsym(sub_001D0EA0) failed");
+        return false;
+    }
+    g_1d0ea0_real_fn = reinterpret_cast<void (*)(void)>(real);
+    Dl_info info{};
+    if (!dladdr(real, &info) || !info.dli_fbase) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " dladdr failed");
+        return false;
+    }
+    const uintptr_t base = (uintptr_t)info.dli_fbase;
+    const Elf64_Ehdr* ehdr =
+        reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " not a 64-bit LE ELF");
+        return false;
+    }
+    const Elf64_Phdr* phdrs =
+        reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+    const Elf64_Phdr* dynPh = nullptr;
+    const Elf64_Phdr* firstLoad = nullptr;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && !firstLoad)
+            firstLoad = &phdrs[i];
+        if (phdrs[i].p_type == PT_DYNAMIC) dynPh = &phdrs[i];
+    }
+    if (!dynPh || !firstLoad || firstLoad->p_vaddr != 0) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " no PT_DYNAMIC or first LOAD vaddr != 0");
+        return false;
+    }
+    const Elf64_Dyn* dyn =
+        reinterpret_cast<const Elf64_Dyn*>(base + dynPh->p_vaddr);
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, pltrelsz = 0,
+              pltrel = 0;
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_STRTAB: strtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_JMPREL: jmprel = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_PLTRELSZ:
+                pltrelsz = (uintptr_t)d->d_un.d_val; break;
+            case DT_PLTREL: pltrel = (uintptr_t)d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || !pltrelsz ||
+        pltrel != DT_RELA) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed: missing"
+                         " DT_JMPREL/DT_SYMTAB/DT_STRTAB or"
+                         " PLTREL != RELA");
+        return false;
+    }
+    const Elf64_Sym* syms =
+        reinterpret_cast<const Elf64_Sym*>(base + symtab);
+    const char* strs = reinterpret_cast<const char*>(base + strtab);
+    const Elf64_Rela* rels =
+        reinterpret_cast<const Elf64_Rela*>(base + jmprel);
+    const size_t nrel = pltrelsz / sizeof(Elf64_Rela);
+    uintptr_t gotSlot = 0;
+    for (size_t i = 0; i < nrel; ++i) {
+        if (ELF64_R_TYPE(rels[i].r_info) != R_AARCH64_JUMP_SLOT)
+            continue;
+        const uint32_t si = ELF64_R_SYM(rels[i].r_info);
+        if (strcmp(strs + syms[si].st_name, "sub_001D0EA0") == 0) {
+            gotSlot = base + rels[i].r_offset;
+            break;
+        }
+    }
+    if (!gotSlot) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " no JUMP_SLOT for sub_001D0EA0");
+        return false;
+    }
+    const uintptr_t oldVal =
+        *reinterpret_cast<volatile uintptr_t*>(gotSlot);
+    const uintptr_t hookAddr = (uintptr_t)&moh_1d0ea0_entry_hook;
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " bad page size");
+        return false;
+    }
+    const uintptr_t ps = (uintptr_t)pageSize;
+    const uintptr_t firstPage = gotSlot & ~(ps - 1);
+    const uintptr_t lastPage =
+        (gotSlot + sizeof(uintptr_t) - 1) & ~(ps - 1);
+    /* Same write protocol as moh_57d0_hook_install: write directly
+     * if the page is already writable, else mprotect RW and restore
+     * the exact original protection from /proc/self/maps. */
+    bool needMprotect = true;
+    int origProt = PROT_READ;
+    {
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps) {
+            char mline[512];
+            while (fgets(mline, sizeof(mline), maps)) {
+                unsigned long lo = 0, hi = 0;
+                char perms[8] = {0};
+                if (sscanf(mline, "%lx-%lx %7s", &lo, &hi,
+                           perms) == 3 &&
+                    gotSlot >= (uintptr_t)lo &&
+                    gotSlot < (uintptr_t)hi) {
+                    needMprotect = (strchr(perms, 'w') == nullptr);
+                    origProt = 0;
+                    if (strchr(perms, 'r')) origProt |= PROT_READ;
+                    if (strchr(perms, 'w')) origProt |= PROT_WRITE;
+                    if (strchr(perms, 'x')) origProt |= PROT_EXEC;
+                    break;
+                }
+            }
+            fclose(maps);
+        }
+    }
+    uintptr_t changedUpTo = firstPage;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= lastPage; p += ps) {
+            if (mprotect(reinterpret_cast<void*>(p), ps,
+                         PROT_READ | PROT_WRITE) != 0) {
+                for (uintptr_t q = firstPage; q < p; q += ps)
+                    (void)mprotect(reinterpret_cast<void*>(q), ps,
+                                   origProt);
+                appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                                 " mprotect RW failed");
+                return false;
+            }
+            changedUpTo = p;
+        }
+    }
+    *reinterpret_cast<volatile uintptr_t*>(gotSlot) = hookAddr;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= changedUpTo; p += ps)
+            (void)mprotect(reinterpret_cast<void*>(p), ps, origProt);
+    }
+    if (*reinterpret_cast<volatile uintptr_t*>(gotSlot) != hookAddr) {
+        appendRuntimeLog("[1D0EA0] entry hook NOT installed:"
+                         " GOT write did not stick");
+        return false;
+    }
+    char line[256];
+    snprintf(line, sizeof(line),
+             "[1D0EA0] entry hook installed: GOT slot 0x%08lX"
              " (was 0x%016lX) -> wrapper 0x%016lX",
              (unsigned long)(gotSlot - base),
              (unsigned long)oldVal, (unsigned long)hookAddr);
@@ -2558,6 +2837,11 @@ void initializeXboxRuntimeLocked() {
      * moh_57d0_hook_install above. A failed install only logs; the
      * list walk + stack scan remain as fallbacks. */
     moh_57d0_hook_install();
+    /* Round 18: install the sub_001D0EA0 entry hook (PLT/GOT
+     * redirect) -- see moh_1d0ea0_hook_install below. A failed
+     * install only logs; the game then crashes as before on the bad
+     * pointer. */
+    moh_1d0ea0_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

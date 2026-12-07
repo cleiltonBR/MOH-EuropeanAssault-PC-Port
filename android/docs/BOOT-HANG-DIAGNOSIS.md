@@ -2920,3 +2920,139 @@ on resolving it.
 4. If the freeze persists after the exit-write, the loop is NOT
    exiting on the check's slots — the next log's `[SAMPLE]` and the
    hook call lines say where it actually is.
+
+## Round 18 (2026-12-07) — the exit-write UNBLOCKS the game; a new SIGSEGV at guest VA 0x100000000 in sub_001D0EA0
+
+### What the 13:59 log proves (APK from PR #2 run #288, head `4ca5cbe7`)
+
+The unblock is real. `[57D0] in-flight exit written slot=0x00F7F9AC
+bound=0x00000000 -> 0 counter=0x868C4D53 -> 0xFFFFFFFF (ok)` fired
+at t≈+29-31s. Immediately after: worker #5 spawned for the FIRST
+time in any log (host_tid=1012), then `[FILE] D:\data\game.xml`,
+`version.xml`, `game.cfg` (twice) and `D:\DATA\LOADING\START.XSH`
+(twice) all opened `0x00000000` — the round-11 D: case-insensitive
+fix is now PROVEN for the data files too, not just `eaglrm.o`.
+`icall_count` went from 2826 to `0x3627` (13863) at the crash —
+~11,000 more icalls past the freeze. `game_frames` stayed 0; no
+`D3D/NV2A synchronization installed` line yet.
+
+### The crash
+
+`FATAL NATIVE SIGNAL: B fault_addr=0x762C5F0000
+fault_guest_va=0x100000000 si_code=2`, Android exit reason 2
+status 11 (SIGSEGV), `pc=0x7647679294`, guest `edx=0xFFFFFFFF`,
+`ecx=0x743BCC`, `eax=0x743BD0`, `esi=0x1D0E70`, `esp=0xF7F5B8`,
+`icall_count=0x3627`.
+
+**Method warning (do not repeat):** the first resolution of the
+crash PC was WRONG. Resolving offset `0x23C9294` against the local
+`.so` gave `sub_001D0DB0`, `recomp_0013.c:33701` — but that
+instruction is `stur w8, [x29, #-0xc]` (a host stack store), which
+cannot fault at `0x762C5F0000`. The local `.so` is the background
+build, NOT the round-17 CI build: recomp code shifted **+0x7E4**
+between them (measured via `sub_001C57D0`: round-17 CI offset
+`0x230ADA0` from the hook-install log line vs local `0x230B584`),
+because the background commit grew `native_entry.cpp` and the link
+order (`moh_android` from `native_entry.cpp` first, then the static
+recomp archive) shifts all recomp offsets. **Always measure the
+shift via a known symbol before trusting a PC resolution against a
+local `.so` from a different build.**
+
+Corrected PC: `0x23C9294 + 0x7E4 = 0x23C9A78` → **`sub_001D0EA0`,
+`recomp_0013.c:33787`**, instruction **`ldr w8, [x8, x9]`** — a
+guest load with a full 64-bit index register (no `uxtw`). The
+corrected backtrace (same +0x7E4, return addresses −1) is
+`sub_000BF900` (`recomp_0005.c:64539`) → `sub_00134350`
+(`recomp_0008.c:82960`) → `sub_000112B0` (`recomp_0000.c:602`) →
+`sub_00011070` (`recomp_0000.c:133`) → `sub_00013840`
+(`recomp_0000.c:7021`) → `sub_001EF4B9` (`recomp_0014.c:7508`).
+
+### What sub_001D0EA0 was doing, and how the pointer was computed
+
+`sub_001D0EA0` (game_render, cdecl, 3 stack args, `ret 12`) appends
+a vertex to a buffer: it copies 16 bytes from a source pointer,
+then 4 bytes from a second pointer and 8 bytes from a third,
+advancing the write cursor at `[esi+0xA0]` by 28 and the count at
+`[esi+0xA8]` by 1. The three source pointers are its stack
+arguments, read as `[esp+0xC]` (arg3, 16 bytes), `[esp+0x10]`
+(arg2, 4 bytes), `[esp+0x14]` (arg1, 8 bytes) — the function is
+frameless (prologue pushes esi/edi only), so at the copy
+`[esp+0xC]` is the third pushed argument.
+
+The faulting line is `33787: ecx = MEM32(edx)` where `33786: edx =
+MEM32(esp + 0xC)`. The disassembly confirms the chain: `edx` is
+loaded from `[esp+0xC]` (guest esp + 0xC), stored to the edx TLS
+slot (`__emutls_v.g_edx`, GOT #0x920), reloaded, and used as the
+64-bit index in `ldr w8, [x8, x9]` with `x9` = guest-memory base
+(`g_xbox_mem_offset`, GOT #0xad8). Guest `edx` at the crash is
+**`0xFFFFFFFF` (-1)**. The effective host address is
+base+0xFFFFFFFF = `0x762C5EFFFF`; the 4-byte load spans
+`0x762C5EFFFF..0x762C5F0002`, crossing into the unmapped page at
+`0x762C5F0000`, which the kernel reports as the fault address —
+so `fault_guest_va=0x100000000` is a **page-boundary artifact**;
+the real poison is **-1**, not an exact 2^32 overflow.
+
+The caller `sub_000BF900` (`recomp_0005.c:64529-64539`) pushes a
+VALID stack pointer for arg3 (`esp+0x10` evaluated at push time,
+~0x00F7F5E0 — a pointer to a caller-local float struct), and the
+callee's esp accounting is verified balanced (sub_001D0A30 is
+`ret 0`, the sub_002DDEB0 tail chain is `ret 4`, the function
+itself is `ret 12`), so the slot is clobbered to -1 between the
+push and the read. The writer is **not provable statically** — same
+garbage-data family as the round-13 garbage container count and
+the heap corruption. No host thunk supplied the value (the args
+are caller-computed stack addresses, not thunk returns).
+
+### Fix: entry hook validates the three pointers, skips the emit on a bad one
+
+`moh_1d0ea0_entry_hook` (PLT/GOT redirect, same installer pattern
+as round 16; JUMP_SLOT for `sub_001D0EA0` verified in the local
+`.so`, GOT 0x3940220, so all ~50 call sites are covered). At entry
+(guest esp = E) it reads arg3=`[E+4]`, arg2=`[E+8]`, arg1=`[E+0xC]`
+and validates each against the mapped guest range (`heapMem32`
+reads: arg3 16 bytes, arg2 4 bytes, arg1 8 bytes; a -1 or any
+unmapped pointer fails). If all are readable it calls the real
+function. If any is bad it logs `[1D0EA0] SKIP bad arg ... ret=...`
+and returns WITHOUT calling the real function, after emulating
+the callee's `ret 12` epilogue (`g_esp += 16` — pop the return
+address + 3 arguments; without this the caller's esp drifts 16
+bytes per skipped call and its `[esp+...]` locals misalign).
+Skipping leaves the vertex buffer consistent (cursor and count
+untouched) and drops one vertex — a missing triangle, not a
+corrupt stream. `RECOMP_1D0EA0_GUARD=0` skips the install (crash
+as before, for A/B). No `sub_001D0EA0_enter` is added to
+`recomp_manual.c`: an `_enter` hook cannot skip the call, and the
+GOT hook is generation-independent. The first 8 calls log their
+args (`[1D0EA0] entry hook call #N a3=... a2=... a1=... ret=...`),
+so the next log names the caller passing a bad pointer.
+
+### Hook-Q mystery (timeboxed)
+
+The 13:59 log's `[57D0] entry hook call #1 Q=0x83978900 next=0
+bound=0 (read-failed)` contradicts the spin (next=0 should return
+immediately at line 5232). The hook now also logs the guest return
+address (`ret=0x...`) on every call: if call #1's ret is not
+`0x001C5D4D` (from `sub_001C58E0`), it is a different caller making
+a legitimate early call, and the mystery is closed; if it IS
+`0x001C5D4D`, the hook's Q read itself is wrong and the next round
+digs there. The exit-write fixed the symptom regardless.
+
+### What the next log should show
+
+1. `[1D0EA0] entry hook installed: GOT slot 0x... (was ...) ->
+   wrapper ...` — the hook is in.
+2. `[1D0EA0] entry hook call #1 a3=0x... a2=0x... a1=0x...
+   ret=0x000BFACB (ok)` — the first calls have valid stack
+   pointers from `sub_000BF900`; a `bad-ptr` line names the bad
+   arg and its caller.
+3. `[1D0EA0] SKIP bad arg #1 a3=0xFFFFFFFF ... ret=0x000BFACB
+   (total skips N)` — the guard firing on the crash's pointer, if
+   it recurs. If it fires once and the game proceeds, it was a
+   one-off stale slot; if it fires on every call, the writer is
+   systematic and the next round hunts it with the logged ret
+   addresses.
+4. `icall_count` past 13863, `D3D/NV2A synchronization installed`,
+   `game_frames > 0` if the boot advances; or the next crash's
+   faulting function if it crashes again.
+5. `[57D0] entry hook call #N ... ret=0x...` — the ret address
+   resolves the hook-Q mystery (see above).
