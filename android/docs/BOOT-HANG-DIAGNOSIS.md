@@ -2331,3 +2331,148 @@ Install the APK from the round-13 CI run, INICIAR JOGO, share via ZIP:
    freezes in `sub_001C57D0` with the cap logged, the next round must
    bound the in-flight loops too (e.g. cap the stack copy via the
    sampled frame, or bound the loop at the `sub_001C5360` call site).
+
+## Round 14 (2026-12-07) — list cap refuted for the in-flight call; in-flight loop-2 bound capped via the guest stack
+
+### The 11:15 log (round-13 APK, run #284) — freeze unchanged, cap never fired
+
+Freeze at the same post-Leave point: `icall_count=2807` (vs 2815/2785 —
+run-to-run jitter in the same region), `cs_enters=453/cs_leaves=453`
+(balanced), `blocked_caller=0x001F32CB`, `blocked_ord=294`
+(RtlLeaveCriticalSection), `game_frames=0`, `render_frames=338`, no
+crash. `D:\eaglrm.o` opens again; still no `D:\data\game.cfg`/
+`version.xml`/`game.xml`. Heap picture identical again (bins 110-114,
+bin 113 -> `0x000FD000`, `[REGION]` empty OK). Log is shorter (ends
+t=+51s, 3 `[SAMPLE]`s) — shared early; fine.
+
+**`[57D0] containers: (n=0)` — and NO `[57D0] bound capped` line.**
+The round 13 walk ran once and found ZERO containers, so there was
+nothing to cap.
+
+### (a) Why n=0, and where the in-flight Q/record lives
+
+**Round 13's bound model was wrong by one dereference (corrected
+here and in `native_entry.cpp`).** Re-reading `sub_001C57D0`
+(`recomp_0013.c:5192-5227`):
+
+```
+esi = ecx;                    ; esi = Q (the argument)
+eax = MEM32(esi);             ; eax = Q->next ([0])
+if (eax == 0) bound = 0;
+else eax = MEM32(eax + 0x10); ; bound = Q->next->+0x10
+ebp = bound;                  ; loop bound (line 5227)
+```
+
+The bound is **`MEM32(MEM32(Q)+0x10)` — the count of the NEXT
+container after Q — NOT `MEM32(Q+0x10)`** as round 13 said. The
+round 13 list cap is still useful (it caps every listed node's
+`+0x10`, so whichever node is "next" its count is capped), but its
+explanation was off by one dereference.
+
+**n=0 is genuine, not a walk bug.** The walk's model matches both
+the insertion code (`loc_001C509D`, lines 3677-3692: `MEM32(ebp)=old
+head`, `MEM32(ebp+4)=0`, `MEM32(0x5286A8)=ebp`) and the game's own
+walk in `sub_001C58E0` (`loc_001C59C8`, line 5518: `edi =
+MEM32(0x5286A8)`, then `edi = MEM32(edi)`). The list is empty
+because `sub_001C4C40` links a container only at its END
+(`loc_001C509D`), and at freeze time **no container has completed
+`sub_001C4C40` yet**. The in-flight Q does not come from the list:
+`sub_001C58E0` (`game_camera`, line 5394) takes it from the camera
+object — `ebx = MEM32(this)` (line 5411), then `Q =
+MEM32(ebx+0x18)+0x14` (lines 5441-5442, via `[esp+0x24]`, passed in
+`ecx` at line 6085). The Q being ground through `sub_001C57D0` is
+therefore a first, unlisted container — the list cap cannot reach
+it, and neither can any future-container fix.
+
+**The freeze is in loop 2, not loop 1.** All frameLR samples name
+`recomp_0013.c:5306` (return after the loop-2 call to `sub_001C5360`
+at line 5303), never `loc_001C580D` (the loop-1 return); and the
+11:15 log adds a **direct PC hit inside `sub_001C5360`** (`PC=...
+sub_001C5360+0x314`, file offset `0x2302EF4` → addr2line vs the
+round-13 `.so`: **recomp_0013.c:4302**, `POP32(esp, esi)` in the
+epilogue of `sub_001C5360`'s `esi==0` early-return path,
+`loc_001C536F`). Loop 1 already finished (it must, to reach loop
+2); loop 2 is the grind.
+
+**Loop 2's bound is a guest stack slot, re-read every iteration**
+(line 5354: `ecx = MEM32(esp+0x10)`; counter `[esp+0x14]`,
+line 5353/5360). Loop 1's bound, by contrast, is the C local `ebp`
+— a host register, not patchable from guest memory (loop 1
+terminates on its own). The stack slot is located from the guest
+stack: `sub_001C57D0`'s frame pushes the `sub_001C5360` return
+address (`0x001C5864` loop 2, `0x001C580D` loop 1) at `E_frame-12`,
+so bound slot = retaddr+`0x1C`, counter slot = retaddr+`0x20`,
+saved-esi slot (Q while inside `sub_001C5360`) = retaddr-`0x18` —
+derived from the prologue (`esp-=0x18`, PUSH ebx/ebp/esi/edi) and
+the 3-push call sequence, verified against `sub_001C5360`'s
+`esp += 12; return` cleanup (line 4308) which restores esp to
+`E_frame`.
+
+**Root cause of the garbage size: NOT yet proven.** The bound is
+`Q->next->+0x10`, and `Q+0x10` itself is set in `sub_001C4C40`
+(`loc_001C4D9A`, line 3210) as `ceil(MEM32(record-4)/16)` — but
+which record, and whether its size field is garbage or the record
+is being parsed at the wrong offset, cannot be named from the
+static code. `eaglrm.o` opening just before the freeze is
+suggestive (the parse follows it) but is NOT evidence of a bad
+read — the next log's `[57D0] in-flight` line (Q, next, bound,
+counter) is the arbiter. No file-read-path change was made on a
+hunch.
+
+### (b) The fix — in-flight loop-2 bound cap (`native_entry.cpp` only)
+
+On a frozen heartbeat, under the same double gate as the list walk
+(frozen 6 s + sampler names `sub_001C57D0`/`sub_001C5360`), the
+heartbeat scans the guest stack around the sampled `esp` (±256
+below, +4096 above, 4-byte aligned, range-checked) for the
+`sub_001C5360` return address (`0x001C5864` loop 2, `0x001C580D`
+loop 1), taking the lowest (most recent) match. It reads bound,
+counter and the saved-Q slot, logs once:
+
+`[57D0] in-flight loop2 Q=0x... next=0x... Q+0x10=0x... next+0x10=0x... bound=0x... counter=0x... cross=match|MISMATCH`
+
+(`cross` = whether `MEM32(MEM32(Q)+0x10) == bound`; it is logged
+for diagnosis but does NOT gate the patch.) If bound >
+`RECOMP_57D0_MAX_COUNT` (default 65536, `=0` disables the write)
+and `0 <= counter <= bound`, the bound slot is rewritten to the
+cap in place (`[57D0] in-flight bound capped 0x... -> 0x00010000`).
+Loop 2 exits on its next bound check — immediately if the counter
+already passed the cap. Safe: the slot belongs to this invocation's
+private frame (no other code reads it), the container's `+0x10`
+field is NOT touched, and a single aligned 32-bit store is atomic
+on AArch64. If no frame is found, `[57D0] in-flight: no 57D0 frame
+on guest stack (esp=0x...)` is logged once. If the frame is loop 1,
+the same slot is capped (it is the bound loop 2 will read when
+loop 1 finishes) and the line says `loop1`. The round 13 list walk
++ cap is kept unchanged.
+
+### (c) Verification
+
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so`
+  contains the new `[57D0] in-flight` strings; zero undefined
+  `xbox_`/`recomp_`/`ohci`/`apu_` symbols. (Host suites not
+  re-run: no CS/heap-audit/bridge code touched; the change is
+  Android-only heartbeat diagnostics + one bounded guest-memory
+  write.)
+- No CS/heap-lock code touched; Windows untouched; no XBE/assets/
+  generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-14 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[57D0] in-flight loop2 Q=0x... next=0x... bound=0x... counter=0x...`**
+   — the live in-flight values. A bound in the millions proves the
+   garbage-count mechanism and names the container/next pair; the
+   counter shows how far the grind had already gone.
+2. **`[57D0] in-flight bound capped 0x... -> 0x00010000`** — the cap
+   fired (unless the bound was already sane, or the frame was not
+   found — the `no 57D0 frame` line would say so).
+3. **`[SAMPLE]` frameLR leaves `sub_001C57D0`/`sub_001C5360`**,
+   `icall_count` past 2807, `[FILE] D:\data\game.cfg ...
+   0x00000000` — the `data\` case fix proven once the spin is
+   past. `game_frames > 0` if the boot advances.
+4. If the freeze persists past the cap, the next log's `counter`
+   (already beyond the cap vs still climbing) discriminates a
+   failed patch from a second grind elsewhere.

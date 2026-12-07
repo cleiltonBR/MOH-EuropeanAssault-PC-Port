@@ -457,6 +457,9 @@ void heartbeatThreadMain() {
     /* Round 13: whether the container list walk below has logged its
      * first snapshot. */
     bool reported57d0 = false;
+    /* Round 14: whether the in-flight loop-2 frame scan below has
+     * logged its first snapshot for this freeze. */
+    bool reported57d0Inflight = false;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
@@ -927,20 +930,25 @@ void heartbeatThreadMain() {
          * (recomp_0013.c:6089, return after its call to sub_001C57D0)
          * and sub_001C57D0 (recomp_0013.c:5306, return after its call
          * to sub_001C5360) -- the thread oscillates between
-         * sub_001C57D0 and sub_001C5360. sub_001C57D0's loop 1
-         * (loc_001C5800, recomp_0013.c:5274) is bounded by ebp =
-         * MEM32(Q+0x10) of a 0x430-byte container Q (list head global
-         * 0x5286A8, [0]=next, [4]=prev, [0xC]=done flag, [0x10]=entry
-         * count); loop 2 (loc_001C5857, line 5353) re-reads the same
-         * count. Q+0x10 is set in sub_001C4C40 (loc_001C4D9A, line
-         * 3210) as (MEM32(record-4)+15)>>4 -- ceil(record_size/16)
-         * from a size field of the parsed resource record -- so a
+         * sub_001C57D0 and sub_001C5360. Round 14 CORRECTS the round
+         * 13 bound model: sub_001C57D0's loops are bounded by ebp =
+         * MEM32(MEM32(Q)+0x10) -- the count of the NEXT container
+         * after Q (recomp_0013.c:5209-5227: eax = MEM32(esi); if
+         * non-zero, ebp = MEM32(eax+0x10)), NOT by MEM32(Q+0x10)
+         * as round 13 said. Loop 1 (loc_001C5800, line 5237) uses
+         * the ebp register copy; loop 2 (loc_001C5857, line 5353)
+         * re-reads the same count from the guest stack slot
+         * [esp+0x10] every iteration. Q+0x10 is set in
+         * sub_001C4C40 (loc_001C4D9A, line 3210) as
+         * (MEM32(record-4)+15)>>4 -- ceil(record_size/16) from a
+         * size field of the parsed resource record -- so a
          * mis-parsed record hands the loop a garbage count in the
          * millions and the loop grinds for minutes in recompiled
-         * code (it does terminate: edi++ toward the bound; this is a
-         * grind, not a deadlock). The count's provenance (which
-         * record, which file) is still unknown -- this walk logs the
-         * live bounds so the next log names them.
+         * code (it does terminate: the counter increments toward
+         * the bound; this is a grind, not a deadlock). The count's
+         * provenance (which record, which file) is still unknown --
+         * the round 14 in-flight diagnostic below logs the live
+         * Q/next/bound/counter so the next log names them.
          * THE CAP: every listed container's bound above
          * RECOMP_57D0_MAX_COUNT (default 65536) is rewritten to the
          * cap in place. Safe by construction: (1) a container is
@@ -957,7 +965,14 @@ void heartbeatThreadMain() {
          * in-flight iteration -- it takes effect on the NEXT
          * container (read at entry) and makes out-of-range
          * sub_001C5360 calls early-return for the current one; the
-         * current call still finishes on its own. A single aligned
+         * current call still finishes on its own. Round 14 CORRECTS
+         * (3): the list cap only helps containers reached through
+         * the list, and the 11:15 log shows the list EMPTY (n=0) at
+         * freeze time -- the in-flight Q comes from the
+         * game_camera object (sub_001C58E0: ebx = MEM32(this),
+         * Q = MEM32(ebx+0x18)+0x14), not from the list, so no list
+         * cap can reach it. The round 14 in-flight cap below is the
+         * fix for the current call. A single aligned
          * 32-bit store is atomic on AArch64 and the list is stable
          * while the render thread spins (no mutation mid-spin), so
          * the walk cannot race the game. Gated twice: only while
@@ -1009,6 +1024,122 @@ void heartbeatThreadMain() {
                              " (n=%d)", n);
                     appendRuntimeLog(line);
                     reported57d0 = true;
+                }
+            }
+            /* Round 14: cap the IN-FLIGHT loop-2 bound. The 11:15
+             * log refutes the round 13 list cap for the current
+             * call: [57D0] containers: (n=0) -- the list is empty
+             * because sub_001C4C40 links a container only at its
+             * END (loc_001C509D) and the in-flight Q has not
+             * completed parsing yet. The freeze is in loop 2
+             * (frameLR recomp_0013.c:5306, return after the loop-2
+             * call to sub_001C5360 at line 5303; a direct PC hit
+             * in sub_001C5360's return epilogue, line 4302,
+             * confirms it) -- and loop 2 re-reads its bound from
+             * the guest stack slot [esp+0x10] EVERY iteration
+             * (line 5354: ecx = MEM32(esp+0x10)), unlike loop 1,
+             * whose bound is a C local in a host register and is
+             * NOT patchable from guest memory (loop 1 terminates
+             * on its own; it already did -- the thread is in
+             * loop 2). The slot is located from the guest stack:
+             * sub_001C57D0's frame pushes the sub_001C5360 return
+             * address (0x001C5864 loop 2, 0x001C580D loop 1) at
+             * E_frame-12, so the bound slot is retaddr+0x1C, the
+             * counter slot ([esp+0x14]) retaddr+0x20, and the
+             * saved-esi slot (Q while inside sub_001C5360)
+             * retaddr-0x18 -- all derived from the prologue
+             * (esp-=0x18, PUSH ebx/ebp/esi/edi) and the 3-push
+             * call sequence, verified against sub_001C5360's
+             * `esp += 12; return` cleanup (line 4308) which
+             * restores esp to E_frame. The scan takes the lowest
+             * (most recent) match above/below the sampled esp and
+             * validates before writing: bound > cap, 0 <= counter
+             * <= bound, and the Q cross-check
+             * (MEM32(MEM32(Q)+0x10) == bound) is logged but does
+             * NOT gate the patch -- the patch only touches this
+             * invocation's private stack slot, so a cross-check
+             * miss cannot make it unsafe, it only means the Q
+             * identity is unconfirmed. Writing the cap makes loop
+             * 2 exit on its next bound check (immediately if the
+             * counter already passed the cap). The container's
+             * +0x10 field is NOT touched. Same double gate as the
+             * list walk (frozen 6 s + sampler names 57D0/5360);
+             * RECOMP_57D0_MAX_COUNT=0 disables the write
+             * (diagnostic-only). */
+            {
+                const uint32_t cap = moh_57d0_max_count();
+                const uint32_t kRetLoop2 = 0x001C5864u;
+                const uint32_t kRetLoop1 = 0x001C580Du;
+                const uint32_t stackLo = g_xbox_stack_base;
+                const uint32_t stackHi =
+                    g_xbox_stack_base + g_xbox_stack_size;
+                uint32_t scanLo = esp > 256u ? esp - 256u : stackLo;
+                if (scanLo < stackLo) scanLo = stackLo;
+                uint32_t scanHi = esp + 4096u;
+                if (scanHi > stackHi) scanHi = stackHi;
+                uint32_t retSlot = 0, retVal = 0;
+                for (uint32_t a = scanLo & ~3u;
+                     a + 4 <= scanHi; a += 4) {
+                    uint32_t v = 0;
+                    if (!heapMem32(a, &v)) break;
+                    if (v == kRetLoop2 || v == kRetLoop1) {
+                        retSlot = a;
+                        retVal = v;
+                        break;
+                    }
+                }
+                if (retSlot == 0) {
+                    if (!reported57d0Inflight) {
+                        char l2[128];
+                        snprintf(l2, sizeof(l2),
+                                 "[57D0] in-flight: no 57D0 frame on"
+                                 " guest stack (esp=0x%08X)",
+                                 esp);
+                        appendRuntimeLog(l2);
+                        reported57d0Inflight = true;
+                    }
+                } else {
+                    const uint32_t boundSlot = retSlot + 0x1Cu;
+                    const uint32_t counterSlot = retSlot + 0x20u;
+                    const uint32_t qSlot = retSlot - 0x18u;
+                    uint32_t bound = 0, counter = 0, qSaved = 0;
+                    const bool ok =
+                        heapMem32(boundSlot, &bound) &&
+                        heapMem32(counterSlot, &counter) &&
+                        heapMem32(qSlot, &qSaved);
+                    uint32_t qNext = 0, nextBound = 0, qOwn = 0;
+                    bool crossOk = false;
+                    if (ok && heapMem32(qSaved, &qNext) &&
+                        heapMem32(qNext + 0x10u, &nextBound))
+                        crossOk = (nextBound == bound);
+                    if (ok) heapMem32(qSaved + 0x10u, &qOwn);
+                    if (!reported57d0Inflight) {
+                        char l2[320];
+                        snprintf(l2, sizeof(l2),
+                                 "[57D0] in-flight %s Q=0x%08X"
+                                 " next=0x%08X Q+0x10=0x%08X"
+                                 " next+0x10=0x%08X bound=0x%08X"
+                                 " counter=0x%08X cross=%s",
+                                 retVal == kRetLoop2 ? "loop2"
+                                                     : "loop1",
+                                 qSaved, qNext, qOwn, nextBound,
+                                 bound, counter,
+                                 crossOk ? "match" : "MISMATCH");
+                        appendRuntimeLog(l2);
+                        reported57d0Inflight = true;
+                    }
+                    if (ok && cap != 0 && bound > cap &&
+                        (int32_t)counter >= 0 &&
+                        (int32_t)counter <= (int32_t)bound &&
+                        heapMem32Write(boundSlot, cap)) {
+                        char capLine[192];
+                        snprintf(capLine, sizeof(capLine),
+                                 "[57D0] in-flight bound capped"
+                                 " 0x%08X -> 0x%08X"
+                                 " (RECOMP_57D0_MAX_COUNT=%u)",
+                                 bound, cap, cap);
+                        appendRuntimeLog(capLine);
+                    }
                 }
             }
         }
