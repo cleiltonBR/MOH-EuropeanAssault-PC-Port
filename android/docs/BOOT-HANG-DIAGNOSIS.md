@@ -3328,3 +3328,114 @@ is not needed for the fix.
    it); if a SKIP does appear, it names a different bad pointer.
 4. `icall_count` past 13863, `D3D/NV2A synchronization installed`,
    `game_frames > 0` if the boot advances.
+
+## Round 21 -- BF900 loop counter clobbered by sub_002E4780 stub exits
+
+### What the 16:19 log proved (round 20's fix, measured live)
+
+- `[2DDEB0] call #1 entry=0x00F7F630 exit=0x00F7F610 espFix=+40
+  slotsRestored=0`, calls #2-8 `entry=0x00F7F630 exit=0x00F7F60C
+  espFix=+44 slotsRestored=0`. The esp leak is real (40-44 bytes,
+  larger than round 20's 4-20 estimate), the wrapper corrects it,
+  slots were NOT overwritten (pure esp leak).
+- The -1 crash did NOT recur: no FATAL, no crash marker, no exit
+  records.
+- New freeze: icall_count 2791 -> 13841, frozen from t~+41.8s to
+  t~+102.4s. render_frames frozen at 1274, game_frames=0.
+  Registers change between beats (executing guest code, not stuck at
+  one PC). Samples oscillate between the three hooks
+  (moh_1d0ea0_entry_hook+0x344, moh_2ddeb0_entry_hook+0x1B0,
+  moh_bf900_entry_hook+0x284) -- inside the BF900 -> 1D0EA0 ->
+  2DDEB0 chain. The 1D0EA0 sample PC resolves (shift +0x30) to
+  recomp_0013.c:33805, inside loc_001D0F19, the copy block after the
+  2DDEB0 call.
+- The freeze's call was invisible: only BF900 call #1 logged
+  (a2=4, sane) and the 8 logged 1D0EA0 calls all had identical args
+  (a3=0x00F7F660 a2=0x00F7F65C a1=0x00F7F690, ret=0x000BFACB) --
+  expected with a stable esp (the args are pointers into BF900's own
+  stack frame), and now a confirmation of the round 20 fix rather
+  than a stuck loop.
+
+### Mechanism: sub_002E4780 destroys the loop counter (and 1D0EA0's esi)
+
+- `sub_000BF900`'s vertex loop (`recomp_0005.c:64424-64541`) is
+  counted by ebx (TLS global g_ebx), loaded once from arg2 (=4,
+  sane) and decremented per iteration; it exits only when ebx hits
+  0. Each iteration calls `sub_001D0EA0`, whose realloc path calls
+  `sub_002DDEB0`, which calls `sub_002E4780`.
+- `sub_002E4780` (`recomp_0021.c:5383`) PUSHes ebx/esi/edi/ebp,
+  then overwrites ebx with the D3D state flags word
+  MEM32(0x2E90A8) and uses esi/edi/ebp as scratch. Its normal
+  epilogue (`loc_002E4888`, recomp_0021.c:5562) POPs them all back
+  -- but ALL THREE early exits go through the unresolved stubs
+  `sub_002E4909` / `sub_002E4908` / `sub_002E4898`
+  (`recomp_stubs_unresolved.c:212-214`), which do only `g_esp += 8`
+  and never POP anything. So on every early exit the caller sees
+  ebx = the flags word (or 0, on the 2E4898 path) instead of its loop
+  counter, and the BF900 loop can never reach 0: ebx is
+  re-randomized on every iteration. The heartbeat's eax values
+  cycling through 0x40000000 (bit 30, tested by 2E4780's
+  `test ebx, 0x40000000`) are consistent with ebx holding the flags
+  word.
+- The same clobber destroys `sub_001D0EA0`'s esi (its buffer-object
+  pointer, g_esi): the counter++ at [esi+0xA8] lands on a garbage
+  object, which is why the counter reads 0 at every 1D0EA0 entry and
+  every call takes the realloc path (8/8 logged 2DDEB0 calls).
+- Round 19's claim that "neither callee clobbers ebx" is corrected:
+  it checked `sub_001D0EA0`'s own code but did not follow the call
+  chain into 2DDEB0/2E4780. Round 20 fixed only the esp half of the
+  same stub bug; the register half is this round.
+
+### Fix: sub_002E4780 callee-saved-register wrapper + dead-gate repair
+
+- New GOT wrapper `moh_2e4780_entry_hook` (via the shared
+  `moh_install_got_hook`; JUMP_SLOT verified in the local .so, GOT
+  0x3949ba8). All 4 call sites reach it through the PLT. It saves
+  the caller's ebx/esi/edi/ebp before the real call and restores
+  them after -- exactly what the original x86 function does on its
+  normal path, and what every caller already assumes (the callers
+  PUSH/POP these registers around the call). eax/ecx/edx are
+  caller-saved and deliberately NOT restored. esp is forced back to
+  entry+8 if below it (ret 4, 1 arg -- same rule as the 2DDEB0
+  wrapper; the +40/+44 leak is mostly this function's stub exits).
+  No call is suppressed and no argument is rewritten; the wrapper
+  only enforces the callee-saved ABI the recompiler's stubs break.
+  First 8 calls log `[2E4780] call #N entry=... exit=...
+  espFix=+N regsRestored=N ebx=<clobbered>-><restored>
+  esi=<clobbered>-><restored>`, which measures the clobber live.
+  Gated on `RECOMP_1D0EA0_GUARD`. No `sub_002E4780_enter` in
+  `recomp_manual.c`: an `_enter` hook cannot restore registers
+  after the call. Windows untouched; no XBE/assets/generated code.
+- Second bug fixed in the same round: the round 19 BF900
+  in-flight exit-write gate in the heartbeat never fired in the
+  16:19 log -- it matches `sampleFunc` against
+  `sub_000BF900`/`sub_00137950`/`sub_001D0EA0`, but the sampler's
+  frameLR now names the GOT wrappers (`moh_bf900_entry_hook`,
+  `moh_1d0ea0_entry_hook`, `moh_2ddeb0_entry_hook`), so the gate
+  never matched and no `[BF900] frozen` / `[BF900] in-flight exit
+  written` line appeared. The gate now accepts the three wrapper
+  names too. `moh_2e4780_entry_hook` is deliberately NOT in the
+  gate: 2E4780 has 4 call sites, 3 in other D3D functions, so its
+  name alone does not prove the BF900 loop. The 57D0 gate got the
+  same one-name fix (`moh_57d0_entry_hook`; 57D0 has a single call
+  site, so the name proves the location).
+- `bf900DiagLogged`/`bf900ExitLogged` are now reset when a freeze
+  ends, so the `[BF900] frozen` line is per freeze episode, not
+  per boot -- a new freeze after an unblock logs its own live
+  ebx/arg2 again.
+
+### What the next log should show
+
+1. `[2E4780] entry hook installed: GOT slot 0x... (was ...) ->
+   wrapper ...` -- the wrapper is in.
+2. `[2E4780] call #N entry=0x... exit=0x... espFix=+N
+   regsRestored=N ebx=0x...->0x... esi=0x...->0x...` -- the
+   clobber, measured live. `regsRestored=0` with ebx/esi unchanged
+   would mean the normal epilogue ran and this mechanism is not
+   the freeze.
+3. `[BF900] frozen ebx=0x... arg2=... (1D0EA0 calls=N skips=M)` --
+   the freeze's own call, now visible (gate fixed). A small,
+   counting-down ebx means the loop is terminating.
+4. `icall_count` past 13841, `D3D/NV2A synchronization installed`,
+   `game_frames > 0` if the boot advances; or the next spinning
+   function if it freezes again.

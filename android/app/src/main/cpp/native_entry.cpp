@@ -1304,6 +1304,104 @@ static bool moh_2ddeb0_hook_install(void)
     return true;
 }
 
+/* Round 21: entry hook for sub_002E4780 (D3D state helper) through
+ * the PLT/GOT, same mechanism as rounds 16/18/19/20 -- the generated
+ * code has no sub_002E4780_enter call site, but all 4 calls reach it
+ * through its R_AARCH64_JUMP_SLOT (verified in the local .so: GOT
+ * 0x3949ba8).
+ *
+ * WHY: the 16:19 log's new freeze (icall stuck at 13841, thread
+ * oscillating between the BF900/1D0EA0/2DDEB0 hooks) is a loop-counter
+ * clobber, not a garbage count. sub_000BF900's vertex loop
+ * (recomp_0005.c:64424-64541) is counted by ebx (the TLS global
+ * g_ebx), loaded once from arg2 (=4, sane, proven by the hook) and
+ * decremented per iteration; it exits only when ebx hits 0. Each
+ * iteration calls sub_001D0EA0, whose realloc path calls
+ * sub_002DDEB0, which calls sub_002E4780. sub_002E4780 PUSHes
+ * ebx/esi/edi/ebp, then overwrites ebx with the D3D state flags word
+ * MEM32(0x2E90A8) and uses esi/edi/ebp as scratch. Its normal
+ * epilogue (loc_002E4888, recomp_0021.c:5562) POPs them all back --
+ * but ALL THREE early exits go through the unresolved stubs
+ * sub_002E4909 / sub_002E4908 / sub_002E4898
+ * (recomp_stubs_unresolved.c:212-214), which do only `g_esp += 8`
+ * and never POP anything. So on every early exit the caller sees
+ * ebx = the flags word (or 0, on the 2E4898 path) instead of its loop
+ * counter, and the BF900 loop can never reach 0: ebx is
+ * re-randomized on every iteration. The same clobber destroys
+ * sub_001D0EA0's esi (its buffer-object pointer, g_esi): the
+ * counter++ at [esi+0xA8] lands on a garbage object, which is why
+ * the counter reads 0 at every 1D0EA0 entry and every call takes the
+ * realloc path (8/8 logged 2DDEB0 calls). Round 19's claim that
+ * "neither callee clobbers ebx" checked sub_001D0EA0's own code but
+ * did not follow the call chain into 2DDEB0/2E4780.
+ *
+ * THE FIX: the wrapper saves the caller's ebx/esi/edi/ebp (the
+ * callee-saved guest registers) before the real call and restores
+ * them after it -- exactly what the original x86 function does on
+ * its normal path, and what every caller already assumes (the
+ * callers PUSH/POP these registers around the call). eax/ecx/edx
+ * are caller-saved and are deliberately NOT restored. esp is forced
+ * back to entry+8 if below it (ret 4, 1 arg -- the same rule as the
+ * 2DDEB0 wrapper; the leak measured live in round 20, +40/+44, is
+ * mostly this function's stub exits). Nothing legitimate is skipped:
+ * no call is suppressed and no argument is rewritten; the wrapper
+ * only enforces the callee-saved ABI the recompiler's stubs break.
+ * Gated on RECOMP_1D0EA0_GUARD (same switch as the 1D0EA0 guard and
+ * the 2DDEB0 wrapper): =0 skips the install. */
+static void (*g_2e4780_real_fn)(void) = nullptr;
+static unsigned g_2e4780_calls_logged = 0;
+
+extern "C" void moh_2e4780_entry_hook(void)
+{
+    const uint32_t e = g_esp;
+    const uint32_t saveEbx = g_ebx, saveEsi = g_esi,
+                   saveEdi = g_edi, saveEbp = g_ebp;
+    if (g_2e4780_real_fn) g_2e4780_real_fn();
+    const uint32_t exitEsp = g_esp;
+    const uint32_t exitEbx = g_ebx, exitEsi = g_esi,
+                   exitEdi = g_edi, exitEbp = g_ebp;
+    uint32_t espFixed = 0;
+    if (exitEsp < e + 8u) {
+        espFixed = (e + 8u) - exitEsp;
+        g_esp = e + 8u;
+    }
+    unsigned restored = 0;
+    if (exitEbx != saveEbx) { g_ebx = saveEbx; ++restored; }
+    if (exitEsi != saveEsi) { g_esi = saveEsi; ++restored; }
+    if (exitEdi != saveEdi) { g_edi = saveEdi; ++restored; }
+    if (exitEbp != saveEbp) { g_ebp = saveEbp; ++restored; }
+    if (g_2e4780_calls_logged < 8) {
+        ++g_2e4780_calls_logged;
+        char line[384];
+        snprintf(line, sizeof(line),
+                 "[2E4780] call #%u entry=0x%08X exit=0x%08X"
+                 " espFix=+%u regsRestored=%u"
+                 " ebx=0x%08X->0x%08X esi=0x%08X->0x%08X",
+                 g_2e4780_calls_logged, e, exitEsp, espFixed,
+                 restored, exitEbx, saveEbx, exitEsi, saveEsi);
+        appendRuntimeLog(line);
+    }
+}
+
+static bool moh_2e4780_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_1D0EA0_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[2E4780] entry hook skipped"
+                         " (RECOMP_1D0EA0_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "2E4780", "sub_002E4780",
+        (uintptr_t)&moh_2e4780_entry_hook);
+    if (!real) return false;
+    g_2e4780_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Round 19: cap for the sub_000BF900 vertex count (arg2, see the
  * heartbeat). Default 65536 vertices -- far above any sane draw
  * batch, so a count above it can only be a garbage count. 0 disables
@@ -1602,6 +1700,11 @@ void heartbeatThreadMain() {
             lastSeenIcall = lastIcall;
             lastSeenCaller = g_moh_blocked_caller;
             lastSeenCs = g_moh_blocked_cs_va;
+            /* Round 21: the [BF900] frozen line is per freeze
+             * episode, not per boot -- a new freeze after an
+             * unblock must log its own live ebx/arg2 again. */
+            bf900DiagLogged = false;
+            bf900ExitLogged = false;
         }
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
@@ -1989,7 +2092,12 @@ void heartbeatThreadMain() {
          * sane bound (< cap) is never rewritten. */
         if (frozenSamples >= 3 &&
             (strcmp(sampleFunc, "sub_001C57D0") == 0 ||
-             strcmp(sampleFunc, "sub_001C5360") == 0)) {
+             strcmp(sampleFunc, "sub_001C5360") == 0 ||
+             /* Round 21: same gate bug as the BF900 gate -- the
+              * sampler can name the GOT wrapper instead of the
+              * wrapped function. 57D0 has a single call site, so
+              * the wrapper name proves the location. */
+             strcmp(sampleFunc, "moh_57d0_entry_hook") == 0)) {
             const uint32_t k57d0ListHead = 0x005286A8u;
             const uint32_t cap = moh_57d0_max_count();
             uint32_t head = 0;
@@ -2400,7 +2508,19 @@ void heartbeatThreadMain() {
         if (frozenSamples >= 3 &&
             (strcmp(sampleFunc, "sub_000BF900") == 0 ||
              strcmp(sampleFunc, "sub_00137950") == 0 ||
-             strcmp(sampleFunc, "sub_001D0EA0") == 0)) {
+             strcmp(sampleFunc, "sub_001D0EA0") == 0 ||
+             /* Round 21: the sampler's frameLR names the GOT
+              * wrappers, not the wrapped functions, so the gate
+              * never matched in the 16:19 log (samples were
+              * moh_1d0ea0_entry_hook+0x344, moh_2ddeb0_entry_hook
+              * +0x1B0, moh_bf900_entry_hook+0x284). The wrapper
+              * names mean the same location. moh_2e4780_entry_hook
+              * is deliberately NOT here: 2E4780 has 4 call sites,
+              * 3 of them in other D3D functions, so its name alone
+              * does not prove the BF900 loop. */
+             strcmp(sampleFunc, "moh_bf900_entry_hook") == 0 ||
+             strcmp(sampleFunc, "moh_1d0ea0_entry_hook") == 0 ||
+             strcmp(sampleFunc, "moh_2ddeb0_entry_hook") == 0)) {
             const uint32_t cap = moh_bf900_max_count();
             if (cap != 0 && g_hb_ebx) {
                 const uint32_t ebx = *g_hb_ebx;
@@ -3399,6 +3519,12 @@ void initializeXboxRuntimeLocked() {
      * failed install only logs; the 1D0EA0 entry guard stays as the
      * only protection and the realloc-path crash may recur. */
     moh_2ddeb0_hook_install();
+    /* Round 21: install the sub_002E4780 callee-saved-register
+     * wrapper (PLT/GOT redirect) -- see moh_2e4780_hook_install
+     * above. A failed install only logs; the BF900 in-flight
+     * exit-write in the heartbeat remains as the fallback, and the
+     * 2DDEB0 esp wrapper still corrects the esp leak. */
+    moh_2e4780_hook_install();
     /* Round 19: install the sub_000BF900 entry hook (PLT/GOT
      * redirect) -- see moh_bf900_hook_install above. A failed
      * install only logs; the in-flight exit-write in the heartbeat
