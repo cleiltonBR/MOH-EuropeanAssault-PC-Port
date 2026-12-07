@@ -460,6 +460,19 @@ void heartbeatThreadMain() {
     /* Round 14: whether the in-flight loop-2 frame scan below has
      * logged its first snapshot for this freeze. */
     bool reported57d0Inflight = false;
+    /* Round 15: pending validated loop-2 candidate (slot + counter
+     * at validation time) awaiting the counter-advance liveness
+     * check on the next frozen beat; whether the "no valid frame"
+     * line has been logged; whether the bound was already capped
+     * this freeze (after a cap the scan stops: the slot then reads
+     * the cap, so the cross-check against the untouched container
+     * would fail and the scan would wrongly report "no valid
+     * frame"). */
+    uint32_t inflightSlot = 0;
+    uint32_t inflightCounter = 0;
+    bool inflightPending = false;
+    bool inflightNoFrameLogged = false;
+    bool inflightCapped = false;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
@@ -1026,46 +1039,66 @@ void heartbeatThreadMain() {
                     reported57d0 = true;
                 }
             }
-            /* Round 14: cap the IN-FLIGHT loop-2 bound. The 11:15
-             * log refutes the round 13 list cap for the current
-             * call: [57D0] containers: (n=0) -- the list is empty
-             * because sub_001C4C40 links a container only at its
-             * END (loc_001C509D) and the in-flight Q has not
-             * completed parsing yet. The freeze is in loop 2
-             * (frameLR recomp_0013.c:5306, return after the loop-2
-             * call to sub_001C5360 at line 5303; a direct PC hit
-             * in sub_001C5360's return epilogue, line 4302,
-             * confirms it) -- and loop 2 re-reads its bound from
-             * the guest stack slot [esp+0x10] EVERY iteration
-             * (line 5354: ecx = MEM32(esp+0x10)), unlike loop 1,
-             * whose bound is a C local in a host register and is
-             * NOT patchable from guest memory (loop 1 terminates
-             * on its own; it already did -- the thread is in
-             * loop 2). The slot is located from the guest stack:
-             * sub_001C57D0's frame pushes the sub_001C5360 return
-             * address (0x001C5864 loop 2, 0x001C580D loop 1) at
-             * E_frame-12, so the bound slot is retaddr+0x1C, the
-             * counter slot ([esp+0x14]) retaddr+0x20, and the
-             * saved-esi slot (Q while inside sub_001C5360)
-             * retaddr-0x18 -- all derived from the prologue
-             * (esp-=0x18, PUSH ebx/ebp/esi/edi) and the 3-push
-             * call sequence, verified against sub_001C5360's
-             * `esp += 12; return` cleanup (line 4308) which
-             * restores esp to E_frame. The scan takes the lowest
-             * (most recent) match above/below the sampled esp and
-             * validates before writing: bound > cap, 0 <= counter
-             * <= bound, and the Q cross-check
-             * (MEM32(MEM32(Q)+0x10) == bound) is logged but does
-             * NOT gate the patch -- the patch only touches this
-             * invocation's private stack slot, so a cross-check
-             * miss cannot make it unsafe, it only means the Q
-             * identity is unconfirmed. Writing the cap makes loop
-             * 2 exit on its next bound check (immediately if the
-             * counter already passed the cap). The container's
-             * +0x10 field is NOT touched. Same double gate as the
-             * list walk (frozen 6 s + sampler names 57D0/5360);
-             * RECOMP_57D0_MAX_COUNT=0 disables the write
-             * (diagnostic-only). */
+            /* Round 15: rewrite of the round 14 in-flight scan.
+             * The 11:49 log proves the round 14 scan matched a
+             * WRONG slot: "[57D0] in-flight loop2 Q=0 next=0
+             * bound=0 counter=0x86A3A5D0 cross=MISMATCH". bound=0
+             * cannot be live (loop 1 exits at recomp_0013.c:5232
+             * when bound <= 0, so loop 2 is never reached) and
+             * Q=0 would have faulted at line 5210 (MEM32(esi)).
+             * The live loop-2 counter starts at 0 (line 5296) and
+             * cannot reach 0x86A3A5D0 in this session either: the
+             * first heartbeat (t=+20.166s, ~1.2 s after entry)
+             * already shows eax=0x83BD1FF0, which would need
+             * ~2e9 loop iterations in ~1 s -- physically
+             * impossible for a body that calls sub_001C5360 plus
+             * hash lookups per iteration. (Corollary: the
+             * heartbeat eax is NOT the loop counter, despite
+             * rising steadily -- its identity is unknown; do not
+             * use it as a counter sanity check.) What went wrong:
+             * (1) the scan took the FIRST (lowest) 0x001C5864 /
+             * 0x001C580D match in a wide [esp-256, esp+4096]
+             * window -- stale return addresses from EARLIER
+             * sub_001C57D0 invocations linger below the current
+             * esp (sub_001C58E0/game_camera runs per camera
+             * object; sub_001C57D0 has a single call site, line
+             * 6085, but 58E0 is called from several constructors,
+             * so several stale frames can sit on the stack) and
+             * the lowest match shadows the live slot; (2) the
+             * cross-check was logged but did NOT gate anything,
+             * so garbage was reported as data; (3) Q came from
+             * [retaddr-0x18], sub_001C5360's saved-esi slot,
+             * which deeper callees (hash calls, icall) overwrite
+             * -- the correct Q is sub_001C57D0's OWN saved esi
+             * at [E0+0x04] = retaddr+0x10, written once in the
+             * prologue and never touched afterwards.
+             * THE FIX: narrow window [esp-0x40, esp+0x80] (the
+             * live slot is at E_frame-12; the sampled esp is
+             * within [E_frame-0x2C, E_frame] inside 5360 and
+             * within ~0x50 below E_frame inside 57D0's callees,
+             * while two distinct 57D0 invocations are >= 0xB8
+             * apart -- 58E0's frame alone is 0xB8, line 6095 --
+             * so this window cannot contain two invocations'
+             * slots); collect ALL candidates and VALIDATE each
+             * before believing it: bound > 0 (signed), the
+             * loop's own still-running condition
+             * (int32)(counter+1) < (int32)(bound), Q plausible
+             * (nonzero, aligned, readable) and the cross-check
+             * MEM32(MEM32(Q)+0x10) == bound MUST pass; prefer
+             * the candidate nearest the sampled esp. Nothing is
+             * logged as data until a candidate validates; with
+             * no valid candidate the log says so honestly.
+             * LIVENESS: a validated loop-2 candidate is only
+             * capped after its counter is observed ADVANCING on
+             * the next frozen beat (a stale slot's counter is
+             * frozen; a live one advances by millions per beat).
+             * A validated loop-1 candidate is capped at once
+             * (its patch only affects the loop 2 that follows;
+             * patching a stale slot is harmless dead stack).
+             * The container's +0x10 field is NOT touched. Same
+             * double gate as the list walk (frozen 6 s + sampler
+             * names 57D0/5360); RECOMP_57D0_MAX_COUNT=0 disables
+             * the write (diagnostic-only). */
             {
                 const uint32_t cap = moh_57d0_max_count();
                 const uint32_t kRetLoop2 = 0x001C5864u;
@@ -1073,72 +1106,150 @@ void heartbeatThreadMain() {
                 const uint32_t stackLo = g_xbox_stack_base;
                 const uint32_t stackHi =
                     g_xbox_stack_base + g_xbox_stack_size;
-                uint32_t scanLo = esp > 256u ? esp - 256u : stackLo;
-                if (scanLo < stackLo) scanLo = stackLo;
-                uint32_t scanHi = esp + 4096u;
-                if (scanHi > stackHi) scanHi = stackHi;
-                uint32_t retSlot = 0, retVal = 0;
-                for (uint32_t a = scanLo & ~3u;
-                     a + 4 <= scanHi; a += 4) {
-                    uint32_t v = 0;
-                    if (!heapMem32(a, &v)) break;
-                    if (v == kRetLoop2 || v == kRetLoop1) {
-                        retSlot = a;
-                        retVal = v;
-                        break;
-                    }
-                }
-                if (retSlot == 0) {
-                    if (!reported57d0Inflight) {
-                        char l2[128];
-                        snprintf(l2, sizeof(l2),
-                                 "[57D0] in-flight: no 57D0 frame on"
-                                 " guest stack (esp=0x%08X)",
-                                 esp);
-                        appendRuntimeLog(l2);
-                        reported57d0Inflight = true;
+                if (inflightCapped) {
+                    /* Already capped this freeze; the slot now
+                     * reads the cap, so a fresh scan would fail
+                     * its cross-check -- stay silent. */
+                } else if (inflightPending) {
+                    /* Round 15: confirm liveness of the validated
+                     * loop-2 candidate before writing. */
+                    uint32_t counterNow = 0;
+                    const bool ok = heapMem32(inflightSlot + 0x20u,
+                                              &counterNow);
+                    if (ok && counterNow != inflightCounter) {
+                        uint32_t boundNow = 0;
+                        const bool bok = heapMem32(
+                            inflightSlot + 0x1Cu, &boundNow);
+                        if (bok && cap != 0 && boundNow > cap &&
+                            heapMem32Write(inflightSlot + 0x1Cu,
+                                           cap)) {
+                            char capLine[192];
+                            snprintf(capLine, sizeof(capLine),
+                                     "[57D0] in-flight bound capped"
+                                     " 0x%08X -> 0x%08X"
+                                     " (RECOMP_57D0_MAX_COUNT=%u)",
+                                     boundNow, cap, cap);
+                            appendRuntimeLog(capLine);
+                            inflightCapped = true;
+                        }
+                        inflightPending = false;
+                    } else if (ok) {
+                        char stale[192];
+                        snprintf(stale, sizeof(stale),
+                                 "[57D0] in-flight slot 0x%08X"
+                                 " stale (counter 0x%08X frozen),"
+                                 " rescanning",
+                                 inflightSlot, inflightCounter);
+                        appendRuntimeLog(stale);
+                        inflightPending = false;
+                        reported57d0Inflight = false;
+                    } else {
+                        inflightPending = false;
+                        reported57d0Inflight = false;
                     }
                 } else {
-                    const uint32_t boundSlot = retSlot + 0x1Cu;
-                    const uint32_t counterSlot = retSlot + 0x20u;
-                    const uint32_t qSlot = retSlot - 0x18u;
-                    uint32_t bound = 0, counter = 0, qSaved = 0;
-                    const bool ok =
-                        heapMem32(boundSlot, &bound) &&
-                        heapMem32(counterSlot, &counter) &&
-                        heapMem32(qSlot, &qSaved);
-                    uint32_t qNext = 0, nextBound = 0, qOwn = 0;
-                    bool crossOk = false;
-                    if (ok && heapMem32(qSaved, &qNext) &&
-                        heapMem32(qNext + 0x10u, &nextBound))
-                        crossOk = (nextBound == bound);
-                    if (ok) heapMem32(qSaved + 0x10u, &qOwn);
-                    if (!reported57d0Inflight) {
+                    uint32_t scanLo =
+                        esp > 0x40u ? esp - 0x40u : stackLo;
+                    if (scanLo < stackLo) scanLo = stackLo;
+                    uint32_t scanHi = esp + 0x80u;
+                    if (scanHi > stackHi) scanHi = stackHi;
+                    uint32_t bestSlot = 0, bestVal = 0;
+                    uint32_t bestBound = 0, bestCounter = 0;
+                    uint32_t bestQ = 0, bestNext = 0;
+                    uint32_t bestDist = 0xFFFFFFFFu;
+                    int rejected = 0;
+                    for (uint32_t a = scanLo & ~3u;
+                         a + 4 <= scanHi; a += 4) {
+                        uint32_t v = 0;
+                        if (!heapMem32(a, &v)) break;
+                        if (v != kRetLoop2 && v != kRetLoop1)
+                            continue;
+                        uint32_t bound = 0, counter = 0, q = 0;
+                        if (!heapMem32(a + 0x1Cu, &bound) ||
+                            !heapMem32(a + 0x20u, &counter) ||
+                            !heapMem32(a + 0x10u, &q)) {
+                            ++rejected;
+                            continue;
+                        }
+                        if ((int32_t)bound <= 0) {
+                            ++rejected;
+                            continue;
+                        }
+                        if (!((int64_t)(int32_t)counter + 1 <
+                              (int64_t)(int32_t)bound)) {
+                            ++rejected;
+                            continue;
+                        }
+                        uint32_t qNext = 0, nextBound = 0;
+                        if (q == 0 || (q & 3u) != 0 ||
+                            !heapMem32(q, &qNext) ||
+                            qNext == 0 ||
+                            !heapMem32(qNext + 0x10u,
+                                       &nextBound) ||
+                            nextBound != bound) {
+                            ++rejected;
+                            continue;
+                        }
+                        const uint32_t dist =
+                            a >= esp ? a - esp : esp - a;
+                        if (dist < bestDist) {
+                            bestDist = dist;
+                            bestSlot = a;
+                            bestVal = v;
+                            bestBound = bound;
+                            bestCounter = counter;
+                            bestQ = q;
+                            bestNext = qNext;
+                        }
+                    }
+                    if (bestSlot == 0) {
+                        if (!inflightNoFrameLogged) {
+                            char l2[192];
+                            snprintf(l2, sizeof(l2),
+                                     "[57D0] in-flight: no valid"
+                                     " frame on guest stack"
+                                     " (esp=0x%08X, %d candidate(s)"
+                                     " rejected)",
+                                     esp, rejected);
+                            appendRuntimeLog(l2);
+                            inflightNoFrameLogged = true;
+                        }
+                    } else if (!reported57d0Inflight) {
+                        uint32_t qOwn = 0;
+                        heapMem32(bestQ + 0x10u, &qOwn);
                         char l2[320];
                         snprintf(l2, sizeof(l2),
                                  "[57D0] in-flight %s Q=0x%08X"
                                  " next=0x%08X Q+0x10=0x%08X"
                                  " next+0x10=0x%08X bound=0x%08X"
-                                 " counter=0x%08X cross=%s",
-                                 retVal == kRetLoop2 ? "loop2"
-                                                     : "loop1",
-                                 qSaved, qNext, qOwn, nextBound,
-                                 bound, counter,
-                                 crossOk ? "match" : "MISMATCH");
+                                 " counter=0x%08X cross=match",
+                                 bestVal == kRetLoop2 ? "loop2"
+                                                      : "loop1",
+                                 bestQ, bestNext, qOwn, bestBound,
+                                 bestBound, bestCounter);
                         appendRuntimeLog(l2);
                         reported57d0Inflight = true;
-                    }
-                    if (ok && cap != 0 && bound > cap &&
-                        (int32_t)counter >= 0 &&
-                        (int32_t)counter <= (int32_t)bound &&
-                        heapMem32Write(boundSlot, cap)) {
-                        char capLine[192];
-                        snprintf(capLine, sizeof(capLine),
-                                 "[57D0] in-flight bound capped"
-                                 " 0x%08X -> 0x%08X"
-                                 " (RECOMP_57D0_MAX_COUNT=%u)",
-                                 bound, cap, cap);
-                        appendRuntimeLog(capLine);
+                        inflightNoFrameLogged = false;
+                        if (bestVal == kRetLoop1) {
+                            if (cap != 0 && bestBound > cap &&
+                                heapMem32Write(bestSlot + 0x1Cu,
+                                               cap)) {
+                                char capLine[192];
+                                snprintf(capLine, sizeof(capLine),
+                                         "[57D0] in-flight bound"
+                                         " capped 0x%08X -> 0x%08X"
+                                         " (RECOMP_57D0_MAX_COUNT"
+                                         "=%u)",
+                                         bestBound, cap, cap);
+                                appendRuntimeLog(capLine);
+                                inflightCapped = true;
+                            }
+                        } else if (cap != 0 &&
+                                   bestBound > cap) {
+                            inflightSlot = bestSlot;
+                            inflightCounter = bestCounter;
+                            inflightPending = true;
+                        }
                     }
                 }
             }

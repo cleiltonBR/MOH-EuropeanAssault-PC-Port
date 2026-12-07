@@ -2476,3 +2476,137 @@ Install the APK from the round-14 CI run, INICIAR JOGO, share via ZIP:
 4. If the freeze persists past the cap, the next log's `counter`
    (already beyond the cap vs still climbing) discriminates a
    failed patch from a second grind elsewhere.
+
+## Round 15 (2026-12-07) — the round 14 in-flight scan matched a wrong slot; scan rewritten with validation
+
+### (a) What the 11:49 log proves
+
+- Freeze UNCHANGED: `icall_count=2807`, `cs_enters=453/cs_leaves=453`
+  (balanced, IDENTICAL counts to the 11:15 log), `blocked_caller=
+  0x001F32CB`, `blocked_ord=294` (Leave), `game_frames=0`,
+  `render_frames=259`, no crash. `D:\eaglrm.o` opens; still NO
+  `D:\data` opens. Heap identical (bins 110-114, bin 113 ->
+  `0x000FD000`). `[57D0] containers: (n=0)` again.
+- The new in-flight line is self-contradictory:
+  `[57D0] in-flight loop2 Q=0x00000000 next=0x00000000 Q+0x10=0x00000000
+  next+0x10=0x00000000 bound=0x00000000 counter=0x86A3A5D0
+  cross=MISMATCH` — logged once, no `bound capped` line.
+  `bound=0` cannot be the live loop-2 bound: loop 1 exits at
+  `recomp_0013.c:5232` (`jle` to `loc_001C58CC`, return) when
+  `bound <= 0`, so loop 2 is never reached; `Q=0` would have
+  faulted at line 5210 (`eax = MEM32(esi)`). The scan matched a
+  WRONG stack slot, and the cross-check (which correctly said
+  MISMATCH) did not gate anything, so garbage was logged as data.
+- The live loop-2 counter starts at 0 (line 5296) and cannot reach
+  `0x86A3A5D0` in this session either: the first heartbeat
+  (t=+20.166s, ~1.2 s after `entry()`) already shows
+  `eax=0x83BD1FF0`, which would need ~2e9 loop iterations in ~1 s
+  — physically impossible for a body that calls `sub_001C5360`
+  plus hash lookups per iteration. CORRECTION to the round 14
+  brief's assumption: **the heartbeat `eax` is NOT the loop-2
+  counter**, despite rising steadily (~3M/s); its identity is
+  unknown (possibly a `sub_001C5360` scan pointer or output value)
+  and it must NOT be used as a counter sanity check.
+- Samples again alternate `frameLR sub_001C58E0+0x4AFC` (3x,
+  `recomp_0013.c:6089`) and `sub_001C57D0+0xC7C` (5x,
+  `recomp_0013.c:5306`) — thread oscillates between `sub_001C57D0`
+  and `sub_001C5360`, same as before.
+- Minor, verified, not chased: the `[CS]` line flipped this run
+  (`thread 1003 waiting on guest lock 0x83912EF0 (held by thread
+  1010)`, `waiter_tid=1003`; previously 1010 waiting, held by
+  1003). The samples prove the main thread is EXECUTING guest code
+  (changing `eax`, PCs in guest code), and tid 1010 is itself parked
+  in an ordinal-234 wait — so the `[CS]` line is a stale contention
+  record from D3D init, not a block. No action.
+
+### (b) The scan bugs, proven from the generated code
+
+- **First-match-lowest in a wide window.** The round 14 scan took
+  the first `0x001C5864`/`0x001C580D` in `[esp-256, esp+4096]`.
+  Stale return addresses from EARLIER `sub_001C57D0` invocations
+  linger below the current `esp`: `sub_001C58E0`/game_camera runs
+  per camera object, and while `sub_001C57D0` has a single call
+  site (line 6085), `58E0` is called from several constructors
+  (`sub_001C60A0`/`sub_001C60F0`, `0x00151743`), so several stale
+  frames can sit on the stack. The lowest match shadows the live
+  slot. (The bound/counter offsets themselves were CORRECT for a
+  live slot — verified against the prologue at lines 5202-5211 and
+  both call sequences at 5238-5242 and 5299-5303: bound =
+  `retaddr+0x1C`, counter = `retaddr+0x20`.)
+- **Wrong Q slot.** Round 14 read Q from `retaddr-0x18`, which is
+  `sub_001C5360`'s saved-esi slot (`esp-=0x10`, PUSH ebx, PUSH esi
+  at lines 4280-4284) — deeper callees (hash calls `sub_001D2C90`/
+  `sub_001D2CB0`, the icall) extend their frames below `E0-0x0C`
+  and overwrite it. The correct Q is `sub_001C57D0`'s OWN saved
+  esi at `[E0+0x04]` = `retaddr+0x10`, written once in the prologue
+  (line 5208) and never touched afterwards (the body only reads
+  through `esi`; the slot is restored at exit).
+- **Validation logged but not enforced.** The cross-check said
+  MISMATCH and the line was still printed as values.
+
+### (c) The fix — validated, narrow-window scan (`native_entry.cpp` only)
+
+- Window narrowed to `[esp-0x40, esp+0x80]`: the live slot is at
+  `E_frame-12`; the sampled `esp` is within `[E_frame-0x2C,
+  E_frame]` inside 5360 and within ~0x50 below `E_frame` inside
+  57D0's callees, while two distinct 57D0 invocations are >= 0xB8
+  apart (58E0's frame alone is 0xB8, line 6095) — so this window
+  cannot contain two invocations' slots.
+- ALL candidates in the window are collected and VALIDATED before
+  anything is believed: `bound > 0` (signed — loop 1 exits
+  otherwise), the loop's own still-running condition
+  `(int32)(counter+1) < (int32)(bound)`, Q plausible (nonzero,
+  aligned, readable) and the cross-check
+  `MEM32(MEM32(Q)+0x10) == bound` MUST pass. Nearest candidate to
+  the sampled `esp` wins. Nothing is logged as data until a
+  candidate validates; with none, the log says honestly
+  `[57D0] in-flight: no valid frame on guest stack (esp=0x...,
+  N candidate(s) rejected)`.
+- LIVENESS: a validated loop-2 candidate is capped only after its
+  counter is observed ADVANCING on the next frozen beat (a stale
+  slot's counter is frozen; a live one advances by millions per
+  beat). If the counter is frozen, the slot is reported stale and
+  the scan restarts. A validated loop-1 candidate is capped at
+  once (its patch only affects the loop 2 that follows; patching
+  a stale slot is harmless dead stack). After a cap the scan stops
+  (the slot then reads the cap, so its cross-check against the
+  untouched container would fail and the scan would wrongly report
+  "no valid frame"). The list walk + cap from round 13 is kept.
+- The container's `+0x10` field is NOT touched. Same double gate
+  (frozen 6 s + sampler names 57D0/5360);
+  `RECOMP_57D0_MAX_COUNT=0` disables the write (diagnostic-only).
+
+### (d) Verification
+
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so`
+  contains the new `[57D0] in-flight` / `no valid frame` / `stale`
+  strings; zero undefined `xbox_`/`recomp_`/`ohci`/`apu_` symbols.
+  (Host suites not re-run: no CS/heap-audit/bridge code touched;
+  the change is Android-only heartbeat diagnostics + one bounded
+  guest-memory write.)
+- No CS/heap-lock code touched; Windows untouched; no XBE/assets/
+  generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-15 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[57D0] in-flight loop2 Q=0x... next=0x... bound=0x... counter=0x... cross=match`**
+   — VALIDATED live values. A bound in the millions proves the
+   garbage-count mechanism and names the container/next pair; the
+   counter shows how far the grind had gone. (Or `no valid frame`
+   / `stale ... rescanning` — which would mean the frame still
+   cannot be located, and the next step is a different anchor,
+   not another window tweak.)
+2. **`[57D0] in-flight bound capped 0x... -> 0x00010000`** — the cap
+   fired on the live slot (one beat after validation).
+3. **`[SAMPLE]` frameLR leaves `sub_001C57D0`/`sub_001C5360`**,
+   `icall_count` past 2807, `[FILE] D:\data\game.cfg ...
+   0x00000000` — the `data\` case fix proven once the spin is
+   past. `game_frames > 0` if the boot advances.
+4. The validated bound is the evidence for the root cause: it names
+   the next container whose `+0x10` (set in `sub_001C4C40`,
+   `loc_001C4D9A`, as `ceil(MEM32(record-4)/16)`) is garbage, and
+   the next step is tracing which record/file supplied that size —
+   no read-path change is made on a guess.
