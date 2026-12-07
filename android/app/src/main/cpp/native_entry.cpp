@@ -1431,6 +1431,22 @@ static bool moh_heap_repair_enabled(void)
     return enabled != 0;
 }
 
+/* Round 25: the sub_0026E380 string-table chain repair (see the
+ * heartbeat). Default 1 (on) -- it only fires on a frozen beat with
+ * the sampler naming the lookup (or its caller sub_00270B60) and the
+ * cursor verified live to be self-looping, and it writes a single
+ * chain slot to the terminator the walk already handles; 0 disables
+ * it (diagnostic-only). */
+static bool moh_26e380_repair_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_26E380_REPAIR");
+        enabled = (v && *v) ? atoi(v) : 1;
+    }
+    return enabled != 0;
+}
+
 extern "C" void sub_000BF900(void);
 
 /* Round 19: entry hook for sub_000BF900 (game_render) through the
@@ -2923,6 +2939,94 @@ void heartbeatThreadMain() {
                             appendRuntimeLog(rline);
                             heapRescueLogged = true;
                         }
+                    }
+                }
+                /* Round 25: string-table chain repair
+                 * (sub_0026E380). The game builds a string hash table
+                 * in sub_002687B0 (allocates the 144-byte table, then
+                 * sub_00270B60 interns 21 names from the table at
+                 * 0x34B660, one sub_0026E380 call each). The lookup
+                 * hashes the string, takes bucket (count-1) & hash,
+                 * then walks the bucket chain at loc_0026E3D1 <->
+                 * loc_0026E3E5 (recomp_0016.c:34401-34426) following
+                 * MEM32(eax) until null, when it inserts a fresh
+                 * entry (sub_0026E2E0) -- the walk's own "not found"
+                 * exit. The round 24 device log froze there for 828 s
+                 * (icall 14048, game_frames 3): 86 identical
+                 * heartbeats with eax=0x00F8007E, ecx=0xB (bucket 11),
+                 * edx=0x3246B (hash), sample PCs at lines 34401
+                 * (length check), 34423 (advance) and 34426
+                 * (loop-back). A constant cursor across 86 beats
+                 * means the chain's next pointer is a self-loop:
+                 * MEM32(eax) == eax, so the walk never reaches null.
+                 * (The node address is below the CRT heap and only
+                 * 2-aligned -- the pointer itself is corrupt, a
+                 * member of the same garbage-data family as the
+                 * round-13 counter, the round-18 -1 pointer and the
+                 * heap free lists; which write put it there is not
+                 * established.)
+                 *
+                 * Fix: when frozen with the sampler naming the
+                 * lookup, verify the self-loop LIVE (read the
+                 * cursor's next pointer through heapMem32 and require
+                 * it to equal the cursor) and cut it by writing the
+                 * chain terminator 0 -- the walk then takes its own
+                 * "not found" exit and inserts a fresh entry, exactly
+                 * as for a string genuinely absent from the table.
+                 * A MEMORY write, not a register write: the round 24
+                 * rescue showed a register write into a call-free
+                 * loop races with the loop's own advance (the walk
+                 * re-reads the node from guest memory every
+                 * iteration, so a memory cut cannot be overwritten by
+                 * it). The gate also accepts the caller sub_00270B60
+                 * (the frameLR names it in every sample of the
+                 * freeze); the live self-loop check is the real gate,
+                 * so a freeze elsewhere in the caller's tree cannot
+                 * trigger a cut. Once per freeze episode: after the
+                 * cut the self-loop check fails, so it cannot re-fire
+                 * on the same node; a still-frozen next log then
+                 * proves the spin was NOT a self-looped chain (the
+                 * "not self-looped" / "unreadable" lines say which).
+                 * RECOMP_26E380_REPAIR=0 disables it. It never
+                 * touches the heap lock, and never returns a corrupt
+                 * entry: the lookup inserts a fresh one. */
+                static bool chainRepairLogged = false;
+                if (frozenSamples == 0)
+                    chainRepairLogged = false;
+                if (!chainRepairLogged && frozenSamples >= 3 &&
+                    (strcmp(sampleFunc, "sub_0026E380") == 0 ||
+                     strcmp(samplePcFunc, "sub_0026E380") == 0 ||
+                     strcmp(sampleFunc, "sub_00270B60") == 0 ||
+                     strcmp(samplePcFunc, "sub_00270B60") == 0) &&
+                    moh_26e380_repair_enabled() && g_hb_eax) {
+                    const uint32_t curEax = *g_hb_eax;
+                    uint32_t next = 0;
+                    chainRepairLogged = true;
+                    if (curEax != 0 && heapMem32(curEax, &next)) {
+                        if (next == curEax) {
+                            if (heapMem32Write(curEax, 0)) {
+                                char cline[192];
+                                snprintf(cline, sizeof(cline),
+                                         "[26E380] chain self-loop at"
+                                         " node 0x%08X cut -> null"
+                                         " (lookup will insert)",
+                                         curEax);
+                                appendRuntimeLog(cline);
+                            }
+                        } else {
+                            char cline[192];
+                            snprintf(cline, sizeof(cline),
+                                     "[26E380] chain not self-looped:"
+                                     " cursor 0x%08X next 0x%08X"
+                                     " (no cut)", curEax, next);
+                            appendRuntimeLog(cline);
+                        }
+                    } else {
+                        char cline[192];
+                        snprintf(cline, sizeof(cline),
+                                 "[26E380] cursor 0x%08X unreadable"
+                                 " (no cut)", curEax);
+                        appendRuntimeLog(cline);
                     }
                 }
                 /* Round 10: one-time dump of the heap header words and

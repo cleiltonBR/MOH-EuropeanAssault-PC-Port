@@ -3845,3 +3845,116 @@ XBE/assets/generated code.
 4. If it freezes again, the next spinning function/PC decides
    the next round. `D3D/NV2A synchronization installed` once
    the game reaches its first `D3D_BlockOnTime`.
+
+## Round 25 (2026-12-07): string-table chain self-loop
+
+### What the round 24 log proved
+
+- The rescue + repair WORKED: `[HEAP-REPAIR] bin 0: cut
+  0x00000000 at 0x00F85E50; 3 blink fixes; well-formed (2 nodes)`,
+  `[HEAP-REPAIR] bins 2,4,5,6,7,8,10,11,+4 more: 27 fixes across
+  12 bins`, `[HEAP-RESCUE] walk cursor eax=0x00000000 -> head
+  0x00F81180` (all ~t=+68s). The malloc completed at t=+274.2s
+  (icall 13985 -> 14048, blocked_caller 0x001F2D1A -> 0x001F32CB,
+  depth 1 -> 0, CS balanced 1055/1055, esp 0x00F7F1D4 ->
+  0x00F7F3DC). No crash in 1102+ s.
+- New freeze, t=+274.2s to t=+1102.6s (828 s, 86 identical
+  heartbeats): icall 14048, game_frames 3, registers constant
+  esp=0x00F7F3DC eax=0x00F8007E ecx=0xB edx=0x3246B,
+  stack_ret=0x002BEDA2. Samples name frameLR
+  `sub_00270B60+0x42C` every time; direct PCs in
+  `sub_0026E380+0x64C/+0x864/+0x8A4/+0x8B8` (shift +0x30,
+  measured via `sub_001C57D0`: device 0x2310C9C vs local
+  0x2310C6C -- the brief's 0x231129C anchor arithmetic was
+  wrong; re-derive, don't copy).
+
+### The spin
+
+- `sub_002687B0` builds a string hash table (allocates the
+  144-byte table, then `sub_00270B60` interns 21 names from the
+  table at 0x34B660, one `sub_0026E380` call each).
+  `sub_0026E380` hashes the string, takes bucket
+  `(count-1) & hash`, then walks the bucket chain at
+  `loc_0026E3D1 <-> loc_0026E3E5` (recomp_0016.c:34401-34426)
+  following `MEM32(eax)` until null, when it inserts a fresh
+  entry (`sub_0026E2E0`) -- the walk's own "not found" exit.
+  Sample PCs resolve to line 34401 (length check), 34423
+  (advance `eax = MEM32(eax)`), 34426 (loop-back test).
+- A constant cursor across 86 beats means the chain's next
+  pointer is a self-loop: `MEM32(eax) == eax`, so the walk
+  never reaches null. The node (0x00F8007E) is below the CRT
+  heap and only 2-aligned -- the pointer itself is corrupt,
+  same garbage-data family as the round-13 counter, the
+  round-18 -1 pointer and the heap free lists; the writer is
+  not established. `ecx=0xB` is the bucket index (11),
+  `edx=0x3246B` the hash -- both constant because the walk
+  never modifies them.
+
+### Why the allocator took 200 s after the rescue
+
+- The rescue writes `*g_hb_eax = head` (live TLS, `g_hb_eax =
+  &g_eax`), and the compiled walk reloads `g_eax` via
+  `__emutls_get_address` every iteration (verified in the
+  `.so` disassembly around 0x1f3ec10-0x1f3ec28) -- so the
+  write is visible in principle. But the walk's own advance
+  (`eax = MEM32(eax)`, the last step of the iteration)
+  overwrites `g_eax` with the next flink, so a rescue write
+  only takes effect if it lands in the few-instruction window
+  between the advance's store and the next check's load; any
+  other landing is overwritten before the check sees it.
+  The gate throttles attempts further (the sampled PC is
+  usually in `__emutls_get_address`, not in `sub_001F2CC5`'s
+  body, so `samplePcFunc` names the allocator only ~1 in 6
+  beats). And when a write does win, the fake "bin 0
+  exhausted" exit runs the `loc_001F3067` unlink with the head
+  as the found node, re-linking header-area slots (head's
+  blink := `esi+8`, `[esi+8]` := head); the walk then follows
+  the re-linked list, whose cursor oscillates between the
+  header-area nodes 0x00F811C8/0x00F811E0, until a later
+  rescue/repair round breaks it (allocator returned at
+  t=+274s). Lesson, applied below: in a call-free loop,
+  prefer a MEMORY write (the loop re-reads the node every
+  iteration) over a register write.
+
+### The fix
+
+- `native_entry.cpp` only; Windows untouched; no XBE/assets/
+  generated code. Heartbeat chain repair, next to the heap
+  rescue: when frozen >= 6 s and the sampler names
+  `sub_0026E380` (frameLR or PC) or its caller `sub_00270B60`
+  (the frameLR names it in every sample of the freeze),
+  verify the self-loop LIVE -- read the cursor's next pointer
+  through `heapMem32` and require it to equal the cursor --
+  and cut it by writing the chain terminator 0
+  (`heapMem32Write`). The walk then takes its own "not found"
+  exit and inserts a fresh entry, exactly as for a string
+  genuinely absent from the table. The live check is the real
+  gate, so a freeze elsewhere in the caller's tree cannot
+  trigger a cut. Once per freeze episode; a still-frozen next
+  log proves the spin was NOT a self-loop (the "not
+  self-looped" / "unreadable" lines say which). Switch
+  `RECOMP_26E380_REPAIR`, default 1 (`=0` disables), via
+  `moh_26e380_repair_enabled()`. Never touches the heap lock;
+  never returns a corrupt entry.
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  96,029,240 bytes contains `[26E380]` strings, zero
+  undefined `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- No host-suite change: the repair is three lines over the
+  already-tested `heapMem32`/`heapMem32Write` helpers, gated
+  on heartbeat state; verification is the device log.
+
+### What the next log should show
+
+1. `[26E380] chain self-loop at node 0x00F8007E cut -> null
+   (lookup will insert)` on a frozen beat.
+2. Then the freeze breaking: `game_frames` past 3,
+   `icall_count` past 14048.
+3. If it freezes again with `[26E380] chain not self-looped`
+   or `cursor ... unreadable`, the spin is NOT a 1-cycle --
+   the next spinning function/PC (and the reported
+   cursor/next values) decide the next round.
+   `D3D/NV2A synchronization installed` once the game reaches
+   its first `D3D_BlockOnTime`.
