@@ -2819,7 +2819,21 @@ void heartbeatThreadMain() {
                  * flink pointing at it is cut at the node that
                  * points at it -- and never returns a corrupt block:
                  * it only removes a link the allocator could not
-                 * have followed to a valid block. */
+                 * have followed to a valid block.
+                 *
+                 * Round 24 (2026-12-07): the 19:02 device log proves
+                 * the round-23 repair is NECESSARY but NOT SUFFICIENT
+                 * (see the rescue block below: the walk's cursor had
+                 * already fallen off the list before the repair).
+                 * The repair below therefore (a) cuts EVERY bad flink
+                 * and restores the blink invariant, re-verifying the
+                 * list is well-formed before stopping, and (b)
+                 * repairs bins 1-127 too (the log proves bins 2, 4,
+                 * 5, 6 corrupt); and (c) the once-per-episode guard
+                 * still stands for the bin-0 repair, but the rescue
+                 * write repeats every frozen beat -- a rescue is not
+                 * a list mutation, it only forces the walk to take
+                 * its own "bin exhausted" exit. */
                 static bool heapRepairAttempted = false;
                 if (frozenSamples == 0)
                     heapRepairAttempted = false;
@@ -2828,12 +2842,88 @@ void heartbeatThreadMain() {
                      strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
                     moh_heap_repair_enabled()) {
                     heapRepairAttempted = true;
-                    char repair[512];
+                    char repair[1024];
                     (void)moh_heap_repair_bin0(heapRead32Adapter,
                                                heapWrite32Adapter,
                                                nullptr, heapBase, mapped,
                                                repair, sizeof(repair));
                     appendRuntimeLog(repair);
+                    /* Round 24: bins 1-127 the same way. The 19:02 log
+                     * proves bins 2, 4, 5, 6 (and more) are corrupt
+                     * while the spin is in bin 0 -- the next malloc of
+                     * a different size searches one of those bins
+                     * instead, so leaving them means the next round is
+                     * the same freeze in another bin. Only logged when
+                     * it fixed something (or could not): a clean
+                     * "well-formed" line every freeze would be noise. */
+                    char repairRest[1024];
+                    int restFixes = moh_heap_repair_all_bins(
+                        heapRead32Adapter, heapWrite32Adapter, nullptr,
+                        heapBase, mapped, repairRest, sizeof(repairRest));
+                    if (restFixes != 0)
+                        appendRuntimeLog(repairRest);
+                }
+                /* Round 24: rescue the CURRENT bin-0 walk, not just
+                 * the next one. The 19:02 log proves the round-23
+                 * list repair is necessary but not sufficient: it
+                 * fired ("cut bad flink 0x00000000 at node
+                 * 0x00F85E50 -> head") yet the thread stayed in the
+                 * allocator for 100+ s after, at identical registers
+                 * (eax=0, ecx=0x00F81180, edx=0xFFFFFFFD). The walk's
+                 * cursor (eax) had already fallen off the list
+                 * through that null flink BEFORE the repair (freeze
+                 * from t=+132 s, repair at t=+190 s) and now spins
+                 * reading MEM16(0xFFFFFFF8) / MEM32(0), both below
+                 * the 0xFFFD size it wants -- edx=0xFFFFFFFD is the
+                 * split remainder underflowing (the block being split
+                 * had a zero-size header, so remainder = 0 - 3 = -3).
+                 * Repairing the list cannot rescue a walk whose
+                 * cursor is past the cut. So, on the same gate as
+                 * the repair (frozen 6 s + sampler names the
+                 * allocator) plus the register check (ecx is the
+                 * bin-0 head, so the thread is in the walk; eax is
+                 * not the head, so it cannot exit on the next
+                 * iteration), write eax = head through the captured
+                 * g_hb_eax pointer -- the same hand-over as the
+                 * BF900 exit-write's g_hb_ebx. That reproduces the
+                 * walk's own "bin 0 exhausted" exit (loc_001F3130
+                 * -> loc_001F3067 -> return of the grown block in
+                 * [ebp-56]): the path the original code takes
+                 * whenever bin 0 is empty, so the 3067 unlink with
+                 * the head as the "found" node is a case the code
+                 * already handles (its list then holds the heap+8
+                 * sentinel as the sole node, which still terminates
+                 * future walks at the head; the repair above resets
+                 * it to empty on the next frozen beat if the
+                 * auditor still reports corruption). The write
+                 * repeats every frozen beat (the guest may overwrite
+                 * it between load and store); only the log line is
+                 * once per freeze episode. RECOMP_HEAP_REPAIR=0
+                 * disables it. */
+                static bool heapRescueLogged = false;
+                if (frozenSamples == 0)
+                    heapRescueLogged = false;
+                if (frozenSamples >= 3 &&
+                    (strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
+                     strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
+                    moh_heap_repair_enabled() && g_hb_eax && g_hb_ecx) {
+                    const uint32_t bin0Head = heapBase + 0x180u;
+                    const uint32_t curEax = *g_hb_eax;
+                    const uint32_t curEcx = *g_hb_ecx;
+                    if (moh_heap_walk_rescue_needed(curEax, curEcx,
+                                                    bin0Head)) {
+                        *g_hb_eax = bin0Head;
+                        if (!heapRescueLogged) {
+                            char rline[192];
+                            snprintf(rline, sizeof(rline),
+                                     "[HEAP-RESCUE] walk cursor"
+                                     " eax=0x%08X -> head 0x%08X"
+                                     " (heap 0x%08X)", curEax, bin0Head,
+                                     heapBase);
+                            appendRuntimeLog(rline);
+                            heapRescueLogged = true;
+                        }
+                    }
                 }
                 /* Round 10: one-time dump of the heap header words and
                  * every bin-head flink, on the first beat the heap is

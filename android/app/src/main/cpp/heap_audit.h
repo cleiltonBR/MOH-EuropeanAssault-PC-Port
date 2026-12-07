@@ -141,10 +141,56 @@ uint32_t moh_heap_resolve_base(moh_heap_read32_fn read, void* ctx,
  * list was well-formed, the repair changes nothing and the freeze
  * persists visibly -- the repair never returns a corrupt block, it
  * only ever removes a link the allocator could not have followed
- * to a valid block. */
+ * to a valid block.
+ *
+ * Round 24 (2026-12-07): the 19:02 device log proves the round-23
+ * repair is NECESSARY but NOT SUFFICIENT. The repair fired
+ * ("[HEAP-REPAIR] bin 0: cut bad flink 0x00000000 at node
+ * 0x00F85E50 -> head 0x00F81180") yet the thread stayed in the
+ * allocator for 100+ s after, at identical registers (eax=0,
+ * ecx=0x00F81180, edx=0xFFFFFFFD). The walk's cursor (eax) had
+ * already fallen off the list through that null flink BEFORE the
+ * repair (freeze from t=+132 s, repair at t=+190 s) and now spins
+ * reading MEM16(0xFFFFFFF8) / MEM32(0), both below the 0xFFFD size
+ * it wants -- edx=0xFFFFFFFD is the split remainder underflowing:
+ * the block being split had a zero-size header, so remainder =
+ * 0 - 3 = -3, and the walk searches bin 0 for a block >= 0xFFFD
+ * units. Repairing the list cannot rescue a walk whose cursor is
+ * past the cut, so round 24 adds the cursor rescue below
+ * (moh_heap_walk_rescue_needed + the heartbeat's eax=head write)
+ * and completes the list repair itself: it now cuts EVERY bad
+ * flink (re-tracing to well-formed), restores the blink invariant
+ * (each node's blink is its predecessor, the head's blink the last
+ * node -- the tail-unlink paths read it), treats the 3067 sentinel
+ * (heap+0x08) as an invalid node like the lock, and repairs bins
+ * 1-127 too (the log proves bins 2, 4, 5, 6 corrupt; the next
+ * malloc of a different size searches one of them).
+ * Return value, all repair entry points: the number of fixes
+ * (flink cuts + blink fixes) on success, 0 when already
+ * well-formed, -1 when the bin(s) could not be made well-formed
+ * (unreadable head, a write that failed, or still corrupt after
+ * 4 cut rounds); `out` always gets one "[HEAP-REPAIR] ..." line. */
 int moh_heap_repair_bin0(moh_heap_read32_fn read, moh_heap_write32_fn write,
                          void* ctx, uint32_t heap_base,
                          uint32_t mapped_size, char* out, size_t out_len);
+
+/* Round 24: repair bins 1-127 the same way as bin 0 (see above).
+ * Bin 0 is skipped: it has its own detailed line from
+ * moh_heap_repair_bin0. Returns the total fixes, 0 when all bins
+ * are already well-formed, -1 when any bin could not be made
+ * well-formed; `out` gets one compact summary line. */
+int moh_heap_repair_all_bins(moh_heap_read32_fn read,
+                             moh_heap_write32_fn write, void* ctx,
+                             uint32_t heap_base, uint32_t mapped_size,
+                             char* out, size_t out_len);
+
+/* Round 24: whether the bin-0 search walk's cursor needs rescuing.
+ * Returns 1 when the walk's cursor (eax) cannot exit on the next
+ * iteration: ecx is the bin-0 head (the thread is in the walk) and
+ * eax is not the head. The caller gates this on frozen-6s + the
+ * sampler naming the allocator and then writes eax = head. See
+ * heap_audit.c for the full mechanism. */
+int moh_heap_walk_rescue_needed(uint32_t eax, uint32_t ecx, uint32_t head);
 
 #ifdef __cplusplus
 }

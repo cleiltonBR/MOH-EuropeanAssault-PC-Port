@@ -3671,3 +3671,177 @@ is not needed for the fix.
    defect -- the next spinning function/PC then decides the
    next round. `D3D/NV2A synchronization installed` once the
    game reaches its first `D3D_BlockOnTime`.
+
+## Round 24 (2026-12-07) -- the round 23 repair fired but the freeze held; the walk's cursor had already fallen off the list
+
+### The 19:02 log (294 s, no crash)
+
+- Round 23's base correction is PROVEN live: `[HEAP-BASE]
+  heap=0x00F81000 (blocked_cs=0x00F81610; naive base 0x00F81090
+  was wrong: the lock slot is at heap+0x580, not at
+  blocked_cs)`.
+- The repair FIRED but the freeze persists: `[HEAP-REPAIR] bin 0:
+  cut bad flink 0x00000000 at node 0x00F85E50 -> head 0x00F81180
+  (heap 0x00F81000)` at ~t=+190 s. The thread is STILL in the
+  allocator (sample PC `sub_001F2CC5+0x3408`, frameLR
+  `sub_002BED7C+0x2F4`) at identical registers
+  (`esp=0x00F7F1D4 eax=0 ecx=0x00F81180 edx=0xFFFFFFFD`,
+  `stack_ret=0x002BEDA2,0x00268AD5`, `holder_tid=1003`,
+  `depth=1`, `cs_enters=1014/leaves=1013`,
+  `blocked_caller=0x001F2D1A`, `blocked_ord=277`) from t=+172 s
+  through t=+294 s -- 100+ s AFTER the repair. `game_frames`
+  stuck at 3, icall frozen at 13902. The frozen malloc is
+  32 bytes: `alloc_heap=0x00F81000 alloc_size=0x00000020
+  alloc_flags=0x00000000`.
+- The repair itself revealed more corruption: immediately after
+  the cut, `[HEAP] bin 0 blink out of range at node 0x00F85E50
+  value 0x00000000 (node flink 0x00F81180 blink 0x00000000
+  header 0x00F81260) (heap 0x00F81000) (+11 more corrupt bins:
+  2,4,5,6)`. The same node the repair fixed still has blink=0,
+  and bins 2, 4, 5, 6 (and more) are corrupt. The round 23
+  repair cut ONE bad flink, once per freeze episode, then
+  stopped.
+- Sequence repeated identically to the round 22 log: 57D0 grind
+  -> exit-write -> `D:\data\game.cfg` + `START.XSH` open ->
+  BF900 call #1 (a2=4) -> 1D0EA0 calls #1-4 (ok) -> 2E4780
+  calls #1-3 (ebx 4->3->2) -> limiter returns (`game_frames`
+  0->3) -> allocator freeze at icall ~13902 (vs 13925 last
+  run).
+- `render_frames` is NOT a progress signal: it reads 6293 from
+  the first heartbeat (t=+124 s) and never moves -- the render
+  thread keeps presenting the frozen framebuffer while the game
+  thread is frozen. Judge progress by `game_frames` and
+  `icall_count` only. (The first heartbeat in this log is at
+  t=+124 s, vs ~+19 s in earlier logs -- the heartbeat thread
+  start may have moved; noted, not investigated.)
+- vblank side-observation (NOT the freeze): heartbeat `vblank=`
+  climbs at ~60/s (120 -> 10303) but `game_vb=0` throughout --
+  raises happen, the game's callback never fires. Recorded for
+  a later real-vblank repair.
+
+### Why the cut did not free the walk
+
+The walk, exactly (`sub_001F2CC5`, `recomp_0014.c:20633-20646`,
+`loc_001F3109`-`loc_001F3130`):
+
+- `ecx = heap + 0x180` (bin-0 head, never modified in the loop);
+  `eax = MEM32(ecx)` (first node).
+- Loop (`loc_001F3117`): if `ecx == eax` exit (back at head);
+  `edi = eax - 8`; if requested size (`LO16(edx)`) <=
+  `MEM16(edi)` (block size at node-8) exit (found);
+  `eax = MEM32(eax)` (next flink); repeat. It NEVER reads blink.
+- Exit (`loc_001F3130`): `edi = MEM32(eax + 4)` (node's blink);
+  `goto loc_001F3067`, which unlinks the node (heap+8 sentinel
+  dance) and returns the grown block in `[ebp-56]`
+  (`esi = MEM32(ebp-56); esi += 0x10` at `loc_001F32B0`, then
+  Leave CS and return).
+- Sample PCs in the freeze resolve (shift +0x30, measured via
+  `sub_001C57D0`: device `0x230FEE0` vs local `0x230FEB0`;
+  `.so` base in this run `0x76446D3000`) to
+  `recomp_0014.c:20635`, `20640`, `20645` -- all inside the walk
+  loop; the round 22 log's `+0x3328` resolves to line 20463
+  (heap-grow/remainder path, `MEM16(esi) = LO16(edx)` -- writing
+  a remainder block header).
+
+The root cause of this freeze (proven from the log + generated
+code):
+
+- The frozen malloc is 32 bytes -> rounded to 0x30, 3 units
+  (`[ebp-40]`=3). The allocator found a block, split it at
+  `loc_001F2F3F`: `edx = ZX16(MEM16(block header)) - [ebp-40]`.
+  The block's size field was **0** (zero-size header -- the heap
+  corruption), so the remainder underflowed to
+  `edx = 0 - 3 = -3 = 0xFFFFFFFD` (matches frozen heartbeat
+  `edx=0xFFFFFFFD`). The remainder block was created with size
+  `0xFFFD` (`MEM16(esi) = LO16(edx)`), and since `0xFFFD >=
+  0x80` the flow went to the bin-0 walk (`loc_001F3095` ->
+  `loc_001F3109`) looking for a block with size >= `0xFFFD`
+  units (~1 MB) -- which essentially never exists, so the ONLY
+  exit is returning to the head.
+- The walk started at `head->flink = 0x00F811C8` (a node inside
+  the bin-head array -- the list was already garbage), followed
+  corrupt flinks (bins 2, 4, 5, 6 corrupt; bin 2's head flink
+  `0x00F80003` outside the heap), reached node `0x00F85E50`
+  whose flink was 0, and fell to **`eax = 0`**. It now spins at
+  `eax=0`: `edi = 0-8 = 0xFFFFFFF8`, `MEM16(0xFFFFFFF8)` returns
+  < `0xFFFD`, `eax = MEM32(0)` returns 0, repeat forever.
+  Direct evidence: frozen heartbeat `eax=0x00000000`,
+  `ecx=0x00F81180` (the head) on every frozen beat in both the
+  round 22 and round 23 logs.
+- **Why the round 23 cut didn't help:** the repair fired at
+  t=+190 s, ~60 s after the freeze started (t=+132 s). By then
+  the guest's cursor was already 0 -- past the cut point.
+  Repairing the list fixes FUTURE walks but cannot rescue a
+  walk whose cursor already fell off the end. One cut, once per
+  episode, was doubly insufficient: too late for this walk, and
+  it left the blink fields and the other corrupt bins
+  untouched.
+
+### The fix (round 24)
+
+`heap_audit.{c,h}` + `native_entry.cpp`; Windows untouched; no
+XBE/assets/generated code.
+
+1. **Complete the list repair** (`moh_heap_repair_bin0` v2):
+   loops up to 4 cut rounds until the chain closes on the head
+   (re-verify well-formed); treats the `loc_001F3067` sentinel
+   (`heap+0x08`) as an invalid node like the lock slot (a flink
+   pointing at it is cut at the node pointing at it -- a block
+   header at heap+0 would overlap the descriptor, so it can
+   never be a legitimate node); then fixes blink fields (each
+   node's blink = predecessor; head's blink = last node, or
+   head if empty -- the tail-unlink paths `loc_001F2EC4` /
+   `loc_001F2D3C` take the last node from the head's blink).
+   New `moh_heap_repair_all_bins` applies the same per-bin
+   repair to bins 1-127 (bin 0 keeps its own detailed line);
+   the 19:02 log proves bins 2, 4, 5, 6 are corrupt and the
+   next malloc of a different size searches one of them (a
+   16-byte request searches bin 2, a 48-byte one bin 3), so
+   leaving them means the next round is the same freeze in
+   another bin. Return convention: fix count >= 0 on success
+   (0 = already well-formed), -1 when incomplete/unrepairable.
+   Single-line `[HEAP-REPAIR]` outputs (no embedded newlines);
+   per-cut detail format `cut 0x<bad> at 0x<node>`.
+2. **Rescue the CURRENT walk** (cursor reset in the heartbeat,
+   mirroring the proven BF900 `g_hb_ebx` exit-write pattern):
+   when frozen >= 6 s (`frozenSamples >= 3`) AND the sampler
+   names the allocator (`sampleFunc` or `samplePcFunc` ==
+   `sub_001F2CC5`) AND the guest's `ecx` is the bin-0 head AND
+   `eax != head`, write `*g_hb_eax = head` (via the existing
+   `g_hb_eax` pointer to the render thread's TLS `g_eax`).
+   The write repeats every frozen beat (only the
+   `[HEAP-RESCUE]` log line is once per freeze episode). Gate
+   helper `moh_heap_walk_rescue_needed(eax, ecx, head)` returns
+   `ecx == head && eax != head`. Safety argument: forcing
+   `eax=head` reproduces the walk's own "bin 0 exhausted" exit
+   (`loc_001F3130` -> `loc_001F3067` -> return of the grown
+   block in `[ebp-56]`) -- the path the original code takes
+   whenever bin 0 is empty. The post-exit list (sentinel
+   `heap+8` as sole node) still terminates future walks at the
+   head, and the repair resets it on the next frozen beat if
+   the auditor still reports corruption. Gated on the existing
+   `RECOMP_HEAP_REPAIR` switch (default 1) via
+   `moh_heap_repair_enabled()`.
+
+### Verification
+
+- Host heap-audit suite: **105/105** (78 after round 23 + 27
+  new/updated: multi-fix repair, blink repair, sentinel flink,
+  all-bins repair of bins 2 and 4, rescue-gate helper; case 22
+  self-cycle now expects 2 writes -- 1 cut + the head-blink fix
+  that follows).
+- Local NDK build exit 0; `.so` 96,027,488 bytes contains
+  `moh_heap_repair_all_bins` + `moh_heap_walk_rescue_needed`,
+  zero undefined `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+
+### What the next log should show
+
+1. `[HEAP-RESCUE] walk cursor eax=0x00000000 -> head
+   0x00F81180 (heap 0x00F81000)` on a frozen beat.
+2. `[HEAP-REPAIR]` lines: bin 0 (multi-cut + blink fixes) and
+   `bins 2,4,5,6...` for the other bins.
+3. Then the freeze breaking: `game_frames` past 3,
+   `icall_count` past 13902.
+4. If it freezes again, the next spinning function/PC decides
+   the next round. `D3D/NV2A synchronization installed` once
+   the game reaches its first `D3D_BlockOnTime`.

@@ -76,18 +76,24 @@ static uint32_t bin_head(int bin)
     return HEAP_BASE + 0x180u + (uint32_t)bin * 8u;
 }
 
-/* Empty every bin (head points at itself) and clear the region head. */
+/* Empty every bin (head points at itself) and clear the region head.
+ * Round 24: the blink invariant is part of "well-formed" now (the
+ * repair restores it), so an empty bin's head blink is itself too. */
 static void reset_heap(void)
 {
     memset(g_heap, 0, sizeof(g_heap));
-    for (int b = 0; b < 128; ++b)
+    for (int b = 0; b < 128; ++b) {
         w32(bin_head(b), bin_head(b));
+        w32(bin_head(b) + 4, bin_head(b));
+    }
     w32(HEAP_BASE + 0x38u, 0);
 }
 
 /* Link a well-formed 2-node circular list in `bin` at nodes n1, n2:
- * head -> n1 -> n2 -> head; blinks n1 <- head, n2 <- n1; headers hold
- * a nonzero size word (bin units, like the real allocator's node-8). */
+ * head -> n1 -> n2 -> head; blinks n1 <- head, n2 <- n1, head <- n2;
+ * headers hold a nonzero size word (bin units, like the real
+ * allocator's node-8). Round 24: the head's blink (the tail node) is
+ * part of the list now, so a well-formed list sets it. */
 static void link_bin_2(int bin, uint32_t n1, uint32_t n2, uint32_t units)
 {
     const uint32_t head = bin_head(bin);
@@ -96,6 +102,7 @@ static void link_bin_2(int bin, uint32_t n1, uint32_t n2, uint32_t units)
     w32(n2, head);
     w32(n1 + 4, head);
     w32(n2 + 4, n1);
+    w32(head + 4, n2);
     w32(n1 - 8, units);
     w32(n2 - 8, units);
 }
@@ -375,12 +382,17 @@ int main(void)
     link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
     w32(HEAP_BASE + 0x1000u, HEAP_BASE + 0x1000u); /* n1 flink -> self */
     g_writes = 0;
+    /* Round 24: the cut leaves head -> n1 -> head, so the head's blink
+     * (n2, no longer in the list) is also wrong and gets fixed: 1 cut
+     * + 1 blink fix = 2 writes. */
     check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
-                               MAPPED, out, sizeof(out)) == 1,
+                               MAPPED, out, sizeof(out)) == 2,
           "self-cycle repaired");
-    check(g_writes == 1, "exactly one write");
+    check(g_writes == 2, "exactly two writes (cut + head blink)");
     check(r32(HEAP_BASE + 0x1000u) == bin_head(0),
           "n1 flink rewritten to the bin head");
+    check(r32(bin_head(0) + 4) == HEAP_BASE + 0x1000u,
+          "head blink fixed to the last node (n1)");
     check_contains(out, "cycle", "message names the cycle");
 
     printf("case 23: repair_bin0 -- out-of-range flink cut (0x0003118D)\n");
@@ -419,6 +431,97 @@ int main(void)
                                MAPPED, out, sizeof(out)) == 0,
           "empty bin needs no repair");
     check(g_writes == 0, "no write on an empty bin");
+
+    /* Round 24: the 19:02 device log proves one cut was not enough --
+     * the same node still had blink=0 after the cut, and bins 2, 4, 5,
+     * 6 were corrupt too -- and the walk's cursor (eax=0) was already
+     * past the cut, so the list repair alone cannot free the walk. */
+    printf("case 26: repair_bin0 -- flink cut + blink fix together\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1800u, 0x0003118Du); /* n2 flink -> code address */
+    w32(HEAP_BASE + 0x1000u + 4, 0); /* n1 blink zeroed */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 2,
+          "cut + blink fix repaired");
+    check(g_writes == 2, "exactly two writes");
+    check(r32(HEAP_BASE + 0x1800u) == bin_head(0),
+          "n2 flink rewritten to the bin head");
+    check(r32(HEAP_BASE + 0x1000u + 4) == bin_head(0),
+          "n1 blink restored to the head");
+    check_contains(out, "0x0003118D", "message names the bad flink");
+    check_contains(out, "blink fix", "message names the blink fix");
+
+    printf("case 27: repair_bin0 -- blink-only fix, flinks clean\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1000u + 4, 0); /* n1 blink zeroed */
+    w32(bin_head(0) + 4, 0); /* head blink zeroed */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 2,
+          "blink-only repair");
+    check(g_writes == 2, "exactly two writes");
+    check(r32(HEAP_BASE + 0x1000u + 4) == bin_head(0),
+          "n1 blink restored to the head");
+    check(r32(bin_head(0) + 4) == HEAP_BASE + 0x1800u,
+          "head blink restored to the last node (n2)");
+
+    printf("case 28: repair_bin0 -- flink to the 3067 sentinel is cut\n"
+           "  at the node, sentinel untouched\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1800u, HEAP_BASE + 0x08u); /* n2 -> sentinel */
+    w32(HEAP_BASE + 0x08u, 0xDEADBEEFu); /* sentinel holds a value */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 1,
+          "flink-to-sentinel repaired");
+    check(g_writes == 1, "exactly one write");
+    check(r32(HEAP_BASE + 0x1800u) == bin_head(0),
+          "n2 flink rewritten to the bin head");
+    check(r32(HEAP_BASE + 0x08u) == 0xDEADBEEFu,
+          "sentinel slot itself untouched");
+
+    printf("case 29: repair_all_bins -- corrupt bins 2 and 4 fixed,\n"
+           "  bin 0 skipped (its own detailed line)\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    link_bin_2(2, HEAP_BASE + 0x2000u, HEAP_BASE + 0x2800u, 0x400);
+    link_bin_2(4, HEAP_BASE + 0x3000u, HEAP_BASE + 0x3800u, 0x400);
+    w32(HEAP_BASE + 0x2800u, 0x0003118Du); /* bin 2 n2 flink bad */
+    w32(HEAP_BASE + 0x3000u, 0); /* bin 4 n1 flink null */
+    g_writes = 0;
+    /* Bin 2: 1 cut. Bin 4: 1 cut (head -> head, list emptied) + 1 blink
+     * fix (the head's blink still named n2, no longer in the list). */
+    check(moh_heap_repair_all_bins(fake_read, fake_write, NULL, HEAP_BASE,
+                                   MAPPED, out, sizeof(out)) == 3,
+          "two bins repaired");
+    check(g_writes == 3, "exactly three writes");
+    check(r32(HEAP_BASE + 0x2800u) == bin_head(2),
+          "bin 2 n2 flink rewritten to its head");
+    check(r32(HEAP_BASE + 0x3000u) == bin_head(4),
+          "bin 4 n1 flink rewritten to its head");
+    check(r32(bin_head(4) + 4) == HEAP_BASE + 0x3000u,
+          "bin 4 head blink fixed to the last node (n1)");
+    check(r32(HEAP_BASE + 0x1000u) == HEAP_BASE + 0x1800u,
+          "bin 0 untouched by the all-bins repair");
+    check_contains(out, "2,4", "message names the repaired bins");
+
+    printf("case 30: walk_rescue_needed -- the cursor gate\n");
+    check(moh_heap_walk_rescue_needed(0, bin_head(0), bin_head(0)) == 1,
+          "eax=0 in the walk needs rescue (the 19:02 log)");
+    check(moh_heap_walk_rescue_needed(bin_head(0), bin_head(0),
+                                      bin_head(0)) == 0,
+          "eax already the head needs no rescue");
+    check(moh_heap_walk_rescue_needed(HEAP_BASE + 0x1000u, bin_head(0),
+                                      bin_head(0)) == 1,
+          "valid node in a cycle past the cut needs rescue");
+    check(moh_heap_walk_rescue_needed(0, bin_head(2), bin_head(0)) == 0,
+          "ecx is another bin's head: not the bin-0 walk");
+    check(moh_heap_walk_rescue_needed(0, 0, bin_head(0)) == 0,
+          "ecx=0: not in the walk");
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
