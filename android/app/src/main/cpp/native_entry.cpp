@@ -474,25 +474,42 @@ extern "C" void sub_001C57D0(void);
  * the list walk + stack scan remain as fallbacks. */
 static void (*g_57d0_real_fn)(void) = nullptr;
 static bool g_57d0_hook_capped_logged = false;
+static unsigned g_57d0_hook_calls_logged = 0;
 
 extern "C" void moh_57d0_entry_hook(void)
 {
     const uint32_t cap = moh_57d0_max_count();
-    if (cap != 0) {
-        const uint32_t q = g_ecx;
-        uint32_t next = 0, bound = 0;
-        if (heapMem32(q, &next) && next != 0 &&
-            heapMem32(next + 0x10u, &bound) && bound > cap &&
-            heapMem32Write(next + 0x10u, cap) &&
-            !g_57d0_hook_capped_logged) {
-            g_57d0_hook_capped_logged = true;
-            char line[192];
-            snprintf(line, sizeof(line),
-                     "[57D0] entry hook capped next=0x%08X bound"
-                     " 0x%08X -> 0x%08X (Q=0x%08X)",
-                     next, bound, cap, q);
-            appendRuntimeLog(line);
-        }
+    const uint32_t q = g_ecx;
+    uint32_t next = 0, bound = 0;
+    const bool readOk = heapMem32(q, &next) && next != 0 &&
+                        heapMem32(next + 0x10u, &bound);
+    /* Round 17: log EVERY invocation (first 8) -- the 13:29 log
+     * proved the hook runs (samples name moh_57d0_entry_hook+0x128
+     * as frameLR) but never logs what it saw, so a no-cap is blind:
+     * a sane bound here means the spin is not the container bound
+     * at all, and a failed read means the hook's Q is wrong. */
+    if (g_57d0_hook_calls_logged < 8) {
+        ++g_57d0_hook_calls_logged;
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[57D0] entry hook call #%u Q=0x%08X next=0x%08X"
+                 " bound=0x%08X (%s)",
+                 g_57d0_hook_calls_logged, q, next, bound,
+                 !readOk ? "read-failed"
+                         : (cap != 0 && bound > cap ? "over-cap"
+                                                    : "ok"));
+        appendRuntimeLog(line);
+    }
+    if (cap != 0 && readOk && bound > cap &&
+        heapMem32Write(next + 0x10u, cap) &&
+        !g_57d0_hook_capped_logged) {
+        g_57d0_hook_capped_logged = true;
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[57D0] entry hook capped next=0x%08X bound"
+                 " 0x%08X -> 0x%08X (Q=0x%08X)",
+                 next, bound, cap, q);
+        appendRuntimeLog(line);
     }
     if (g_57d0_real_fn) g_57d0_real_fn();
 }
@@ -706,19 +723,18 @@ void heartbeatThreadMain() {
     /* Round 14: whether the in-flight loop-2 frame scan below has
      * logged its first snapshot for this freeze. */
     bool reported57d0Inflight = false;
-    /* Round 15: pending validated loop-2 candidate (slot + counter
-     * at validation time) awaiting the counter-advance liveness
-     * check on the next frozen beat; whether the "no valid frame"
-     * line has been logged; whether the bound was already capped
-     * this freeze (after a cap the scan stops: the slot then reads
-     * the cap, so a re-scan would see counter >= bound and wrongly
-     * report "no valid frame"). Round 16: no Q cross-check anymore
-     * (Q is not on the guest stack -- see the scan comment). */
-    uint32_t inflightSlot = 0;
-    uint32_t inflightCounter = 0;
-    bool inflightPending = false;
+    /* Round 17: the round 15 liveness-pending state is gone (the
+     * exit-write below needs no liveness gate -- it writes exit
+     * values to a frame's own slots, which is safe on a live frame
+     * and a no-op on dead stack). inflightCapped now only guards
+     * the loop-1 bound cap; inflightExitLogged guards the
+     * exit-write's log line (the WRITE itself repeats every frozen
+     * beat while the sampler names 57D0/5360, so a write clobbered
+     * by the render thread's own counter write-back is retried --
+     * see the race note at the exit-write). */
     bool inflightNoFrameLogged = false;
     bool inflightCapped = false;
+    bool inflightExitLogged = false;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
@@ -1368,7 +1384,65 @@ void heartbeatThreadMain() {
              * anchor is now the PLT/GOT entry hook above, which
              * caps the bound before the prologue reads it; this
              * scan stays as a fallback for a call that somehow
-             * bypasses the hook. */
+             * bypasses the hook.
+             * Round 17 -- ESP TRACE (recomp_0013.c, sub_001C57D0
+             * lines 5192-5385; sub_001C5360 lines 4269-4470;
+             * recomp_types.h PUSH32/POP32/RECOMP_ABI_CALL): esp is
+             * the SHARED TLS global g_esp, and RECOMP_ABI_CALL is a
+             * plain C call, so a callee's esp changes DO reach the
+             * caller. Prologue: entry esp = E_entry (retaddr
+             * 0x001C5D4D); esp -= 0x18, PUSH ebx/ebp/esi/edi ->
+             * E0 = E_entry-0x28; bound slot [E0+0x10] (written
+             * lines 5219/5224), counter slot [E0+0x14] (zeroed
+             * line 5296). Loop-2 call (5299-5303): PUSH eax, PUSH
+             * (esp+0x1C), PUSH 0x001C5864 -> callee entry esp =
+             * E0-0x0C; all three 5360 epilogues end `esp += 12`
+             * (ret 8: retaddr + 8 args) -> esp = E0 on return.
+             * Loop-2 check (5353-5361, loc_001C58B0) reads
+             * [esp+0x14]/[esp+0x10]. Path A (flag==0, je from
+             * 5309): esp = E0 at the check. Path B (flag!=0):
+             * the hash calls 2C90/2CB0 are BOTH ret 4 (lines
+             * 37924, 37962), so each returns esp to E0; the icall
+             * (5336) is followed by the caller's explicit
+             * `esp += 0xC` (5345, cdecl cleanup of 3 args), so
+             * its target must be plain-ret -- a ret-12 target
+             * would double-clean, and the original game works on
+             * Windows. Hence esp = E0 at the check on BOTH paths
+             * and the check ALWAYS reads the prologue slots
+             * [E0+0x10]/[E0+0x14]. The round 17 brief's
+             * shifted-slot hypothesis (check reads [E0+0x1C]/
+             * [E0+0x20]) is REFUTED -- it would need esp = E0+0xC
+             * at the check, i.e. a ret-12 icall target. (Caveat:
+             * the target is data-dependent (ebx = hash result), so
+             * this is proven for the standard case, not for every
+             * conceivable target; the exit-write below only
+             * touches the proven slots.)
+             * SIGNED-COMPARISON MECHANISM (confirmed): the 13:29
+             * log's live slot reads bound=0, counter=0x8BDF085C.
+             * The check's `jl` is SIGNED: counter+1 = 0x8BDF085D
+             * is NEGATIVE as int32, so it is < bound=0 and the
+             * loop keeps going -- ~1.96e9 more iterations toward
+             * 0. That is why bound=0 does NOT exit the loop, and
+             * why the round 15/16 validation (bound<=0 rejects)
+             * was rejecting the live frame.
+             * OPEN CONTRADICTION (not resolved statically): the
+             * prologue bound must have been > 0 (loop 1 ran -- its
+             * bound is ebp, read from [E0+0x10] at line 5227, and
+             * line 5232 returns at once if <= 0), yet the live
+             * slot reads 0; and the counter 0x8BDF085C cannot be a
+             * live iteration count (2.35e9 iterations in ~15 s of
+             * spinning is physically impossible for a body that
+             * calls sub_001C5360 + hash lookups per iteration --
+             * same rate argument that killed the eax-as-counter
+             * idea in round 15). Leading candidates: the slot is
+             * stale after all (an older invocation's frame, whose
+             * prologue wrote 0 on the next==0 path and whose
+             * counter was never zeroed), or a wild write through a
+             * corrupt pointer overwrote the live slots. The hook's
+             * per-invocation log (round 17) names the entry bound
+             * the prologue actually received and discriminates
+             * these on the next log; the exit-write does not depend
+             * on resolving it. */
             {
                 const uint32_t cap = moh_57d0_max_count();
                 const uint32_t kRetLoop2 = 0x001C5864u;
@@ -1376,48 +1450,12 @@ void heartbeatThreadMain() {
                 const uint32_t stackLo = g_xbox_stack_base;
                 const uint32_t stackHi =
                     g_xbox_stack_base + g_xbox_stack_size;
-                if (inflightCapped) {
-                    /* Already capped this freeze; the slot now
-                     * reads the cap, so a fresh scan would fail
-                     * its cross-check -- stay silent. */
-                } else if (inflightPending) {
-                    /* Round 15: confirm liveness of the validated
-                     * loop-2 candidate before writing. */
-                    uint32_t counterNow = 0;
-                    const bool ok = heapMem32(inflightSlot + 0x20u,
-                                              &counterNow);
-                    if (ok && counterNow != inflightCounter) {
-                        uint32_t boundNow = 0;
-                        const bool bok = heapMem32(
-                            inflightSlot + 0x1Cu, &boundNow);
-                        if (bok && cap != 0 && boundNow > cap &&
-                            heapMem32Write(inflightSlot + 0x1Cu,
-                                           cap)) {
-                            char capLine[192];
-                            snprintf(capLine, sizeof(capLine),
-                                     "[57D0] in-flight bound capped"
-                                     " 0x%08X -> 0x%08X"
-                                     " (RECOMP_57D0_MAX_COUNT=%u)",
-                                     boundNow, cap, cap);
-                            appendRuntimeLog(capLine);
-                            inflightCapped = true;
-                        }
-                        inflightPending = false;
-                    } else if (ok) {
-                        char stale[192];
-                        snprintf(stale, sizeof(stale),
-                                 "[57D0] in-flight slot 0x%08X"
-                                 " stale (counter 0x%08X frozen),"
-                                 " rescanning",
-                                 inflightSlot, inflightCounter);
-                        appendRuntimeLog(stale);
-                        inflightPending = false;
-                        reported57d0Inflight = false;
-                    } else {
-                        inflightPending = false;
-                        reported57d0Inflight = false;
-                    }
-                } else {
+                /* Round 17: no capped-skip and no liveness-pending
+                 * arm anymore. The old code stopped scanning after a
+                 * cap and waited a beat to confirm liveness before
+                 * writing; the exit-write below replaces both -- it
+                 * is idempotent, safe on dead stack, and retried
+                 * every frozen beat, so the scan runs directly. */
                     uint32_t scanLo =
                         esp > 0x40u ? esp - 0x40u : stackLo;
                     if (scanLo < stackLo) scanLo = stackLo;
@@ -1434,6 +1472,13 @@ void heartbeatThreadMain() {
                     uint32_t rejSlot = 0, rejVal = 0, rejBound = 0,
                              rejCounter = 0;
                     const char* rejWhy = nullptr;
+                    /* Round 17: first loop-2 slot found, for the
+                     * exit-write below -- recorded whether or not
+                     * it validates. Validation was rejecting the
+                     * live frame (13:29 log: bound<=0), and the
+                     * exit-write does not need a valid bound. */
+                    uint32_t exitSlot = 0, exitBound = 0,
+                             exitCounter = 0;
                     for (uint32_t a = scanLo & ~3u;
                          a + 4 <= scanHi; a += 4) {
                         uint32_t v = 0;
@@ -1441,9 +1486,17 @@ void heartbeatThreadMain() {
                         if (v != kRetLoop2 && v != kRetLoop1)
                             continue;
                         uint32_t bound = 0, counter = 0;
+                        const bool slotsOk =
+                            heapMem32(a + 0x1Cu, &bound) &&
+                            heapMem32(a + 0x20u, &counter);
+                        if (v == kRetLoop2 && slotsOk &&
+                            exitSlot == 0) {
+                            exitSlot = a;
+                            exitBound = bound;
+                            exitCounter = counter;
+                        }
                         const char* why = nullptr;
-                        if (!heapMem32(a + 0x1Cu, &bound) ||
-                            !heapMem32(a + 0x20u, &counter)) {
+                        if (!slotsOk) {
                             why = "slots unreadable";
                         } else if ((int32_t)bound <= 0) {
                             why = "bound<=0";
@@ -1470,8 +1523,63 @@ void heartbeatThreadMain() {
                             bestCounter = counter;
                         }
                     }
+                    /* Round 17: EXIT-WRITE -- force the loop-2
+                     * check to exit at once, instead of capping a
+                     * bound the check may never read. The check at
+                     * loc_001C58B0 (recomp_0013.c:5353-5361) is
+                     *   eax = MEM32(esp+0x14); ecx = MEM32(esp+0x10);
+                     *   eax++; cmp eax,ecx; MEM32(esp+0x14)=eax;
+                     *   jl loop   (SIGNED less-than)
+                     * with esp == E0 (prologue esp) on both paths --
+                     * see the esp trace in the scan comment: the
+                     * 13:29 log's bound=0 does NOT exit the loop
+                     * because the counter read from the live slot
+                     * (0x8BDF085C) is NEGATIVE as int32, so the
+                     * signed compare stays true for ~2e9 more
+                     * iterations toward 0. Writing counter=-1
+                     * (0xFFFFFFFF) and bound=0 makes the next check
+                     * compute eax=0, and 0 < 0 is false, so the loop
+                     * falls through to loc_001C58C1 and returns.
+                     * The slots are the check's own -- [A+0x1C] is
+                     * [E0+0x10] (bound) and [A+0x20] is [E0+0x14]
+                     * (counter) for the retaddr slot A = E0-0x0C.
+                     * Safe: the slots are per-iteration temporaries
+                     * of the spinning frame (loop 1 already finished
+                     * -- its bound lives in ebp, a register -- and
+                     * nothing reads them after the loop exits); a
+                     * write to dead stack is a no-op. RACE: the
+                     * render thread writes the counter back after
+                     * each check, so a write landing between the
+                     * check's read and its write-back is clobbered
+                     * -- that is why the write repeats on EVERY
+                     * frozen beat while the sampler names 57D0/5360
+                     * (only the log line is once). Once the loop
+                     * exits, sampleFunc changes and this block stops
+                     * running. RECOMP_57D0_MAX_COUNT=0 disables the
+                     * write (diagnostic-only). No validation gate:
+                     * validation was rejecting the live frame. */
+                    if (exitSlot != 0 && cap != 0) {
+                        const bool w1 = heapMem32Write(
+                            exitSlot + 0x1Cu, 0);
+                        const bool w2 = heapMem32Write(
+                            exitSlot + 0x20u, 0xFFFFFFFFu);
+                        if (!inflightExitLogged) {
+                            char wline[256];
+                            snprintf(wline, sizeof(wline),
+                                     "[57D0] in-flight exit written"
+                                     " slot=0x%08X bound=0x%08X -> 0"
+                                     " counter=0x%08X -> 0xFFFFFFFF"
+                                     " (%s)",
+                                     exitSlot, exitBound, exitCounter,
+                                     (w1 && w2) ? "ok"
+                                                : "WRITE FAILED");
+                            appendRuntimeLog(wline);
+                            inflightExitLogged = true;
+                        }
+                    }
                     if (bestSlot == 0) {
-                        if (!inflightNoFrameLogged) {
+                        if (!inflightNoFrameLogged &&
+                            !inflightExitLogged) {
                             char l2[256];
                             snprintf(l2, sizeof(l2),
                                      "[57D0] in-flight: no valid"
@@ -1511,14 +1619,11 @@ void heartbeatThreadMain() {
                                 appendRuntimeLog(capLine);
                                 inflightCapped = true;
                             }
-                        } else if (cap != 0 &&
-                                   bestBound > cap) {
-                            inflightSlot = bestSlot;
-                            inflightCounter = bestCounter;
-                            inflightPending = true;
                         }
+                        /* Round 17: no loop-2 pending arm -- the
+                         * exit-write above already fired for any
+                         * loop-2 slot found. */
                     }
-                }
             }
         }
         /* Round 8: audit the heap on EVERY heartbeat beat, not only

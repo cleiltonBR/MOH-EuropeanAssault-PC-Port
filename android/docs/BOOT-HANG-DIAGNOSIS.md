@@ -2790,3 +2790,133 @@ Install the APK from the round-16 CI run, INICIAR JOGO, share via ZIP:
    `[SAMPLE]` frameLR names where it actually is, and the
    `[57D0] in-flight ... reason=` line (if the stack scan runs)
    says why no frame validated.
+
+## Round 17 (2026-12-07) — the entry hook cannot fix the loop if the check reads shifted slots; the esp trace refutes the shift, and the loop is forced to exit in place
+
+### What the 13:29 log proved
+
+- Freeze unchanged: `icall_count=2801`, `cs_enters=451` /
+  `cs_leaves=451` (balanced), `blocked_caller=0x001F32CB`,
+  `game_frames=0`, `render_frames=188`, no crash.
+  `D:\eaglrm.o` opens; still no `D:\data` opens.
+  `[57D0] containers: (n=0)` again.
+- `[57D0] entry hook installed: GOT slot 0x0393F3F8 (was
+  0x0000007646853CA4) -> wrapper 0x00000076448B4E88` — and NO
+  `[57D0] entry hook capped` line. The samples PROVE the call goes
+  through the wrapper: 5 samples have `caller
+  frameLR=... moh_57d0_entry_hook+0x128`. So the wrapper ran and did
+  NOT cap — either it saw a sane bound (contradicting the spin) or
+  its Q/next read is wrong. The hook logged only caps, never what it
+  saw, so the log leaves this blind.
+- In-flight scan still reads `bound=0`: `[57D0] in-flight: no
+  valid frame on guest stack (esp=0x00F7F9B0, 1 candidate(s)
+  rejected; e.g. slot=0x00F7F9AC ret=0x001C5864 bound=0x00000000
+  counter=0x8BDF085C reason=bound<=0)`. The slot holds the LIVE
+  loop-2 return address, yet the bound slot reads 0 and the counter
+  reads `0x8BDF085C` — again in the heartbeat-eax range.
+- New direct PC hit: `sub_001C57D0+0xCC0` =
+  `recomp_0013.c:5308`, loop 2's body just after the `sub_001C5360`
+  call returns. The spin is confirmed in loop 2, after the
+  per-iteration call returns.
+
+### The esp trace (refutes the shifted-slot hypothesis)
+
+`esp` is the SHARED TLS global `g_esp`
+(`recomp_types.h:168`), and `RECOMP_ABI_CALL` is a plain C call, so
+a callee's esp changes DO reach the caller. Exact accounting
+(`recomp_0013.c`, `sub_001C57D0` lines 5192-5385,
+`sub_001C5360` lines 4269-4470):
+
+- Prologue: entry esp = E_entry (retaddr `0x001C5D4D`); `esp -=
+  0x18`, PUSH ebx/ebp/esi/edi -> E0 = E_entry-0x28. Bound slot
+  `[E0+0x10]` (written lines 5219/5224), counter slot `[E0+0x14]`
+  (zeroed line 5296).
+- Loop-2 call (5299-5303): PUSH eax, PUSH `(esp+0x1C)`, PUSH
+  `0x001C5864` -> callee entry esp = E0-0x0C. All three `sub_001C5360`
+  epilogues end `esp += 12` (ret 8: retaddr + 8 args) -> esp = E0 on
+  return.
+- Loop-2 check (5353-5361, `loc_001C58B0`) reads
+  `[esp+0x14]` (counter) and `[esp+0x10]` (bound). Path A (flag==0,
+  `je` from 5309): esp = E0 at the check. Path B (flag!=0): the hash
+  calls `sub_001D2C90`/`sub_001D2CB0` are BOTH ret 4 (lines 37924,
+  37962), so each returns esp to E0; the icall (5336) is followed by
+  the caller's explicit `esp += 0xC` (5345, cdecl cleanup of 3
+  args), so its target must be plain-ret — a ret-12 target would
+  double-clean, and the original game works on Windows.
+- Hence esp = E0 at the check on BOTH paths and the check ALWAYS
+  reads the prologue slots `[E0+0x10]`/`[E0+0x14]`. The
+  shifted-slot hypothesis (check reads `[E0+0x1C]`/`[E0+0x20]`,
+  i.e. esp = E0+0xC at the check) is REFUTED — it would need a
+  ret-12 icall target. Caveat: the target is data-dependent
+  (ebx = hash result), so this is proven for the standard case, not
+  for every conceivable target; the fix below only touches the
+  proven slots.
+
+### The signed-comparison mechanism (confirmed)
+
+The 13:29 log's live slot reads bound=0, counter=`0x8BDF085C`.
+The check's `jl` is SIGNED: counter+1 = `0x8BDF085D` is NEGATIVE
+as int32, so it is < bound=0 and the loop keeps going — ~1.96e9
+more iterations toward 0. That is why bound=0 does NOT exit the
+loop, and why the round 15/16 validation (`bound<=0` rejects) was
+rejecting the live frame.
+
+### Open contradiction (not resolved statically)
+
+The prologue bound must have been > 0 (loop 1 ran — its bound is
+ebp, read from `[E0+0x10]` at line 5227, and line 5232 returns at
+once if <= 0), yet the live slot reads 0; and the counter
+`0x8BDF085C` cannot be a live iteration count (2.35e9 iterations in
+~15 s of spinning is physically impossible for a body that calls
+`sub_001C5360` + hash lookups per iteration — the same rate
+argument that killed the eax-as-counter idea in round 15). Leading
+candidates: the slot is stale after all (an older invocation's
+frame, whose prologue wrote 0 on the next==0 path and whose counter
+was never zeroed), or a wild write through a corrupt pointer
+overwrote the live slots. The hook's per-invocation log (below)
+names the entry bound the prologue actually received and
+discriminates these on the next log; the exit-write does not depend
+on resolving it.
+
+### The round 17 fix (`native_entry.cpp` only; Windows untouched)
+
+1. **Per-invocation hook logging.** `moh_57d0_entry_hook` now
+   reads Q/next/bound on EVERY call and logs the first 8 as
+   `[57D0] entry hook call #N Q=0x... next=0x... bound=0x...
+   (ok|over-cap|read-failed)`. The cap itself is unchanged.
+2. **In-flight exit-write.** When frozen and the sampler names
+   57D0/5360, the scan finds the loop-2 retaddr slot A (= E0-0x0C)
+   and writes the exit pair to the check's proven slots:
+   `[A+0x1C]` (bound `[E0+0x10]`) = 0 and `[A+0x20]` (counter
+   `[E0+0x14]`) = `0xFFFFFFFF` (-1). The next check computes
+   eax = 0, and `0 < 0` is false, so the loop falls through to
+   `loc_001C58C1` and returns at once. No validation gate (it was
+   rejecting the live frame); the write is logged once as
+   `[57D0] in-flight exit written slot=0x... bound=0x... -> 0
+   counter=0x... -> 0xFFFFFFFF (ok|WRITE FAILED)` and REPEATED on
+   every frozen beat while the sampler names 57D0/5360, because the
+   render thread writes the counter back after each check and can
+   clobber a write that lands between the check's read and its
+   write-back. Safe: the slots are per-iteration temporaries of
+   the spinning frame (loop 1 already finished — its bound lives
+   in ebp — and nothing reads them after the loop exits); a write
+   to dead stack is a no-op. `RECOMP_57D0_MAX_COUNT=0` disables the
+   write (diagnostic-only). The round 15 liveness-pending arm is
+   removed; the loop-1 bound cap and the list walk are kept.
+
+### What the next log should show
+
+1. `[57D0] entry hook call #1 Q=0x... next=0x... bound=0x...
+   (ok|over-cap|read-failed)` — the entry truth. A huge bound
+   proves the container field is garbage (and the hook should have
+   capped it — if it did not, the write path is broken); a sane
+   bound proves the spin is the slot/counter mechanism, not the
+   container.
+2. `[57D0] in-flight exit written slot=0x... bound=0x... -> 0
+   counter=0x... -> 0xFFFFFFFF (ok)` — the exit fired.
+3. `[SAMPLE]` frameLR leaving `sub_001C57D0`/`sub_001C5360`,
+   `icall_count` past 2801, `[FILE] D:\data\game.cfg ...
+   0x00000000`, `game_frames > 0` if the boot advances.
+4. If the freeze persists after the exit-write, the loop is NOT
+   exiting on the check's slots — the next log's `[SAMPLE]` and the
+   hook call lines say where it actually is.
