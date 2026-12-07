@@ -1417,6 +1417,20 @@ static uint32_t moh_bf900_max_count(void)
     return (uint32_t)cap;
 }
 
+/* Round 23: the bin-0 free-list repair (see the heartbeat). Default 1
+ * (on) -- it only ever fires on a frozen beat with the sampler naming
+ * the allocator and the auditor confirming the heap, and it writes a
+ * single flink slot; 0 disables it (diagnostic-only). */
+static bool moh_heap_repair_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_HEAP_REPAIR");
+        enabled = (v && *v) ? atoi(v) : 1;
+    }
+    return enabled != 0;
+}
+
 extern "C" void sub_000BF900(void);
 
 /* Round 19: entry hook for sub_000BF900 (game_render) through the
@@ -1522,6 +1536,15 @@ static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
     return heapMem32(va, out) ? 1 : 0;
 }
 
+/* Round 23: write adapter for moh_heap_repair_bin0 -- the same
+ * mapped-range check as heapMem32Write, so a bad address fails
+ * instead of faulting the heartbeat thread. */
+static int heapWrite32Adapter(uint32_t va, uint32_t value, void* ctx)
+{
+    (void)ctx;
+    return heapMem32Write(va, value) ? 1 : 0;
+}
+
 /* Heartbeat while entry() runs: every 2 s one line with the stage, the
  * frame counters and the guest registers sampled through the captured TLS
  * pointers, plus the indirect-call ring. A stuck boot now shows exactly
@@ -1543,6 +1566,15 @@ void heartbeatThreadMain() {
      * named the allocator while the thread was spinning in
      * sub_001C57D0). Empty until the first sample lands. */
     char sampleFunc[64] = {0};
+    /* Round 23: the function the PC itself resolves to. sampleFunc
+     * above is the CALLER (frameLR), so the alloc gate and the
+     * frozen-beat gates never saw the function the PC is actually in
+     * -- the 17:40 log's samples name sub_002BED7C (the allocator's
+     * caller) while every PC is inside sub_001F2CC5, which is why no
+     * alloc_* field was ever published while frozen in the
+     * allocator. Set by logSample from dladdr(pc); empty until the
+     * first sample lands. */
+    char samplePcFunc[64] = {0};
     /* Round 13: whether the container list walk below has logged its
      * first snapshot. */
     bool reported57d0 = false;
@@ -1650,9 +1682,17 @@ void heartbeatThreadMain() {
          * only while a sample actually names sub_001F2CC5. Before the
          * first sample (or with RECOMP_PC_SAMPLE=0) the suffix is
          * omitted -- honest, because the location is unknowable
-         * then. */
+         * then.
+         * Round 23 CORRECTS round 13's gate the same way: sampleFunc
+         * is the CALLER (frameLR), so while frozen in the allocator
+         * it names sub_002BED7C and the gate never fired -- the
+         * 17:40 log has no alloc_* fields even though every sample
+         * PC is inside sub_001F2CC5. The gate now also accepts the
+         * PC's own function (samplePcFunc). */
         char allocInfo[128] = {0};
-        if (strcmp(sampleFunc, "sub_001F2CC5") == 0 && g_hb_ebp && g_hb_ebx) {
+        if ((strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
+             strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
+            g_hb_ebp && g_hb_ebx) {
             const uint32_t ebp = *g_hb_ebp;
             const uint32_t stackLo = g_xbox_stack_base;
             const uint32_t stackHi = g_xbox_stack_base + g_xbox_stack_size;
@@ -1818,9 +1858,11 @@ void heartbeatThreadMain() {
                  * names the spinning guest function. Both addresses
                  * carry their file offset so they resolve offline with
                  * llvm-addr2line to a recomp_*.c line and x86 loc_. */
-                auto logSample = [&sampleFunc](uintptr_t pc, uintptr_t sp,
-                                    uintptr_t lr, uintptr_t fp,
-                                    uintptr_t frameLr, const char* via) {
+                auto logSample = [&sampleFunc, &samplePcFunc](
+                                       uintptr_t pc, uintptr_t sp,
+                                       uintptr_t lr, uintptr_t fp,
+                                       uintptr_t frameLr,
+                                       const char* via) {
                     Dl_info info{};
                     Dl_info lrInfo{};
                     const bool hasPc =
@@ -1861,6 +1903,16 @@ void heartbeatThreadMain() {
                         strncpy(sampleFunc, lrInfo.dli_sname,
                                 sizeof(sampleFunc) - 1);
                         sampleFunc[sizeof(sampleFunc) - 1] = '\0';
+                    }
+                    /* Round 23: remember the function the PC itself
+                     * is in, not just its caller -- the alloc gate
+                     * and the frozen-beat gates need the PC's
+                     * function (see samplePcFunc above). Only a
+                     * resolved symbol overwrites it. */
+                    if (hasPc) {
+                        strncpy(samplePcFunc, info.dli_sname,
+                                sizeof(samplePcFunc) - 1);
+                        samplePcFunc[sizeof(samplePcFunc) - 1] = '\0';
                     }
                     char sample[1024];
                     char caller[384];
@@ -2592,6 +2644,18 @@ void heartbeatThreadMain() {
          * zeroed lists), or wrong heap base (garbage throughout).
          * heapBase is the blocked CS minus 0x580 (the heap lock lives
          * at heap+0x580); audits only run once a block has named it.
+         * Round 23 CORRECTS that derivation: the allocator passes
+         * MEM32(heap+0x580) as the CS argument (loc_001F2D0E), so the
+         * true base B satisfies MEM32(B+0x580) == blocked_cs -- the
+         * naive B = blocked_cs - 0x580 assumes the slot holds itself.
+         * In the 17:40 log the naive base 0x00F81090 made the auditor
+         * read the heap 0x90 too high, so its "bin 110" WAS the lock
+         * slot (0x00F81580 holds 0x00F81610) and its "bins 110-114
+         * corruption" was the lock/region area, not free lists; the
+         * true base is 0x00F81000 (moh_heap_resolve_base scans for
+         * the slot that actually holds blocked_cs). The [HEAP-BASE]
+         * line below logs the correction once, so the next log shows
+         * which base the auditor is actually using.
          * Round 19: heapBase is only a heap when blocked_cs IS the
          * heap lock. The 14:44 log's "[HEAP] bin 0 first flink out
          * of range ... (+127 more corrupt bins)" is a FALSE positive:
@@ -2605,7 +2669,7 @@ void heartbeatThreadMain() {
          * blocked_cs on a different lock cannot re-point the
          * auditor at a random object. (Trade-off: a genuine second
          * CRT heap later in the boot would be skipped -- none has
-         * ever been observed; the CRT heap is 0x00F81090 in every
+         * ever been observed; the CRT heap is 0x00F81000 in every
          * log so far.) */
         auto heapBasePlausible = [](uint32_t heapBase) -> bool {
             static uint32_t knownHeapBase = 0;
@@ -2621,8 +2685,24 @@ void heartbeatThreadMain() {
             return true;
         };
         {
-            const uint32_t heapBase = g_moh_blocked_cs_va
+            const uint32_t naiveBase = g_moh_blocked_cs_va
                 ? g_moh_blocked_cs_va - 0x580u : 0;
+            const uint32_t heapBase = g_moh_blocked_cs_va
+                ? moh_heap_resolve_base(heapRead32Adapter, nullptr,
+                                        g_moh_blocked_cs_va)
+                : 0;
+            static bool heapBaseLogged = false;
+            if (heapBase && naiveBase && heapBase != naiveBase &&
+                !heapBaseLogged) {
+                heapBaseLogged = true;
+                char bline[192];
+                snprintf(bline, sizeof(bline),
+                         "[HEAP-BASE] heap=0x%08X (blocked_cs=0x%08X;"
+                         " naive base 0x%08X was wrong: the lock slot"
+                         " is at heap+0x580, not at blocked_cs)",
+                         heapBase, g_moh_blocked_cs_va, naiveBase);
+                appendRuntimeLog(bline);
+            }
             if (heapBase && heapBasePlausible(heapBase)) {
                 const uint32_t mapped =
                     (uint32_t)xbox_GetMappedSize();
@@ -2710,6 +2790,50 @@ void heartbeatThreadMain() {
                     confirmAndLog(state, lastState, sizeof(lastState),
                                   pendingState, sizeof(pendingState),
                                   &firstStateMs, ms);
+                }
+                /* Round 23: bin-0 free-list repair. The 17:40 log
+                 * freezes for 525 s with the sampler naming the
+                 * allocator (PCs in sub_001F2CC5+0x3328/+0x3400,
+                 * recomp_0014.c:20633-20640) and the thread holding
+                 * the heap lock -- it spins in the second bin-0
+                 * search walk (loc_001F3117-001F312C), which follows
+                 * flinks until the node returns to the head or its
+                 * size fits, with no bound and no exit on a corrupt
+                 * link. The walk starts at the TRUE bin-0 head
+                 * (heap+0x180, 0x00F81180 here, one node at
+                 * 0x00F83418), so moh_heap_repair_bin0 traces that
+                 * list and cuts the first bad flink back to the head
+                 * -- the walk then exits to the head and the malloc
+                 * proceeds to its normal return with the block it
+                 * already found (the grown region in [ebp-56]).
+                 * Double gate: frozen 6 s AND the sampler names the
+                 * allocator (frameLR or PC function -- round 23's
+                 * samplePcFunc, since the frameLR names the caller
+                 * sub_002BED7C). Once per freeze episode: the write
+                 * is a single flink store the guest only reads, so
+                 * repeating it is pointless, and a still-frozen next
+                 * log then proves the spin was NOT a bin-0 list
+                 * defect instead of masking it. RECOMP_HEAP_REPAIR=0
+                 * disables the write (diagnostic-only). The repair
+                 * never touches the heap lock (heap+0x580) -- a
+                 * flink pointing at it is cut at the node that
+                 * points at it -- and never returns a corrupt block:
+                 * it only removes a link the allocator could not
+                 * have followed to a valid block. */
+                static bool heapRepairAttempted = false;
+                if (frozenSamples == 0)
+                    heapRepairAttempted = false;
+                if (!heapRepairAttempted && frozenSamples >= 3 &&
+                    (strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
+                     strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
+                    moh_heap_repair_enabled()) {
+                    heapRepairAttempted = true;
+                    char repair[512];
+                    (void)moh_heap_repair_bin0(heapRead32Adapter,
+                                               heapWrite32Adapter,
+                                               nullptr, heapBase, mapped,
+                                               repair, sizeof(repair));
+                    appendRuntimeLog(repair);
                 }
                 /* Round 10: one-time dump of the heap header words and
                  * every bin-head flink, on the first beat the heap is

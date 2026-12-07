@@ -44,6 +44,28 @@ static int fake_read(uint32_t va, uint32_t* out, void* ctx)
     return 1;
 }
 
+/* Round 23: fake write for moh_heap_repair_bin0 -- counts writes so a
+ * test can prove the repair wrote exactly the intended slot (and, for
+ * the lock case, that the lock slot itself was never written). */
+static int g_writes = 0;
+
+static int fake_write(uint32_t va, uint32_t value, void* ctx)
+{
+    (void)ctx;
+    if (va < 4 || (uint64_t)va + 4 > MAPPED)
+        return 0;
+    memcpy(g_heap + va, &value, 4);
+    ++g_writes;
+    return 1;
+}
+
+static uint32_t r32(uint32_t va)
+{
+    uint32_t v = 0;
+    memcpy(&v, g_heap + va, 4);
+    return v;
+}
+
 static void w32(uint32_t va, uint32_t v)
 {
     memcpy(g_heap + va, &v, 4);
@@ -306,6 +328,97 @@ int main(void)
     check_contains(out, "0x00000800", "trace names the first hop");
     check_contains(out, "unreadable at 0x000F0000",
                    "trace names where the walk ends");
+
+    printf("case 18: resolve_base -- naive candidate is correct\n");
+    reset_heap();
+    /* blocked_cs 0x00001580, lock slot at heap+0x580 holds it, so the
+     * naive base (blocked_cs - 0x580 = HEAP_BASE) is the true base. */
+    w32(HEAP_BASE + 0x580u, HEAP_BASE + 0x580u);
+    check(moh_heap_resolve_base(fake_read, NULL, HEAP_BASE + 0x580u) ==
+              HEAP_BASE,
+          "naive base accepted when the slot holds the CS");
+
+    printf("case 19: resolve_base -- the 17:40 regression (round 23)\n");
+    reset_heap();
+    /* blocked_cs 0x00001610; the naive base 0x00001090 is wrong (its
+     * +0x580 slot holds 0); the true base HEAP_BASE is 0x90 lower --
+     * the slot at HEAP_BASE+0x580 holds blocked_cs. */
+    w32(HEAP_BASE + 0x580u, HEAP_BASE + 0x610u);
+    check(moh_heap_resolve_base(fake_read, NULL, HEAP_BASE + 0x610u) ==
+              HEAP_BASE,
+          "true base found 0x90 below the naive candidate");
+    check(moh_heap_resolve_base(fake_read, NULL, HEAP_BASE + 0x610u) !=
+              HEAP_BASE + 0x90u,
+          "naive base is NOT returned");
+
+    printf("case 20: resolve_base -- blocked_cs is not a heap lock\n");
+    reset_heap();
+    /* No slot in the window holds blocked_cs (the round-19 false
+     * positive shape: a KeWaitForMultipleObjects lock). */
+    check(moh_heap_resolve_base(fake_read, NULL, HEAP_BASE + 0x610u) == 0,
+          "no base when no lock slot holds the CS");
+    check(moh_heap_resolve_base(fake_read, NULL, 0) == 0,
+          "blocked_cs 0 resolves to nothing");
+
+    printf("case 21: repair_bin0 -- well-formed 1-node list, no write\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 0,
+          "well-formed list needs no repair");
+    check(g_writes == 0, "no write on a well-formed list");
+    check_contains(out, "well-formed", "message says well-formed");
+
+    printf("case 22: repair_bin0 -- self-cycle cut at the node\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1000u, HEAP_BASE + 0x1000u); /* n1 flink -> self */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 1,
+          "self-cycle repaired");
+    check(g_writes == 1, "exactly one write");
+    check(r32(HEAP_BASE + 0x1000u) == bin_head(0),
+          "n1 flink rewritten to the bin head");
+    check_contains(out, "cycle", "message names the cycle");
+
+    printf("case 23: repair_bin0 -- out-of-range flink cut (0x0003118D)\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1800u, 0x0003118Du); /* n2 flink -> code address */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 1,
+          "out-of-range flink repaired");
+    check(g_writes == 1, "exactly one write");
+    check(r32(HEAP_BASE + 0x1800u) == bin_head(0),
+          "n2 flink rewritten to the bin head");
+    check_contains(out, "0x0003118D", "message names the bad flink");
+
+    printf("case 24: repair_bin0 -- flink to the heap lock is cut at\n"
+           "  the node pointing at it, never at the lock itself\n");
+    reset_heap();
+    link_bin_2(0, HEAP_BASE + 0x1000u, HEAP_BASE + 0x1800u, 0x400);
+    w32(HEAP_BASE + 0x1800u, HEAP_BASE + 0x580u); /* n2 -> lock slot */
+    w32(HEAP_BASE + 0x580u, HEAP_BASE + 0x610u); /* lock holds a CS */
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 1,
+          "flink-to-lock repaired");
+    check(g_writes == 1, "exactly one write");
+    check(r32(HEAP_BASE + 0x1800u) == bin_head(0),
+          "n2 flink rewritten to the bin head");
+    check(r32(HEAP_BASE + 0x580u) == HEAP_BASE + 0x610u,
+          "lock slot itself untouched");
+
+    printf("case 25: repair_bin0 -- empty bin, no write\n");
+    reset_heap();
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 0,
+          "empty bin needs no repair");
+    check(g_writes == 0, "no write on an empty bin");
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

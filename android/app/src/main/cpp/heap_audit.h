@@ -50,6 +50,31 @@ extern "C" {
 #endif
 
 typedef int (*moh_heap_read32_fn)(uint32_t va, uint32_t* out, void* ctx);
+typedef int (*moh_heap_write32_fn)(uint32_t va, uint32_t value, void* ctx);
+
+/* Round 23 (2026-12-07): the 17:40 device log CORRECTS the heap base
+ * the auditor had used since round 7. The allocator passes
+ * MEM32(heap+0x580) as the critical-section argument
+ * (sub_001F2CC5, loc_001F2D0E, recomp_0014.c), so the true base B
+ * satisfies MEM32(B+0x580) == blocked_cs -- the old derivation
+ * B = blocked_cs - 0x580 assumed the slot holds itself. In the
+ * 17:40 log blocked_cs = 0x00F81610, so the old base was 0x00F81090
+ * while the only slot in the dumped region holding 0x00F81610 at a
+ * +0x580 offset is 0x00F81580 -- the true base is 0x00F81000, 0x90
+ * lower. Consequence: the "bins 110-114 corruption" was an artifact
+ * of the wrong base (auditor bin N = true bin N+18; the auditor's
+ * bin-110 head IS the true heap's lock slot, its flink the CS
+ * address), and the true bin-0 head is 0x00F81180 with one node at
+ * 0x00F83418 -- the list the spinning second bin-0 walk
+ * (recomp_0014.c:20633-20640, loc_001F3117-001F312C) actually follows.
+ * moh_heap_resolve_base finds B by the lock-slot invariant; the
+ * repair below traces the TRUE bin-0 list and cuts the first bad
+ * flink back to its head, which is what lets that walk exit.
+ * The alloc gate in native_entry.cpp had the same blind spot: it
+ * matched the sampler's frame-LR function (sub_002BED7C, the
+ * allocator's caller) and never the PC's function (sub_001F2CC5),
+ * so no alloc_heap/alloc_size/alloc_flags was ever published while
+ * frozen in the allocator. */
 
 /* Audit the CRT heap's 128 small-bin free lists. Heads are at
  * heap_base+0x180, 8 bytes each (flink, blink); a free block's flink is
@@ -84,6 +109,42 @@ int moh_heap_audit_slist(moh_heap_read32_fn read, void* ctx,
 int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
                                uint32_t heap_base, uint32_t mapped_size,
                                char* out, size_t out_len);
+
+/* Round 23: resolve the CRT heap's true base from a blocked critical
+ * section. The allocator passes MEM32(heap+0x580) as the CS argument,
+ * so the true base B is the VA whose +0x580 slot holds blocked_cs.
+ * Scans outward from the naive candidate (blocked_cs - 0x580) in
+ * 0x10 steps up to +-0x1000 and returns the first base whose lock
+ * slot holds blocked_cs, or 0 when no slot in the window does (then
+ * blocked_cs is not a heap lock and nothing may be audited). */
+uint32_t moh_heap_resolve_base(moh_heap_read32_fn read, void* ctx,
+                               uint32_t blocked_cs);
+
+/* Round 23: repair bin 0's flink chain on the TRUE heap so the
+ * allocator's bin-0 search walks (sub_001F2CC5 loc_001F3031 /
+ * loc_001F3109 / loc_001F3240, recomp_0014.c) terminate. Traces the
+ * chain from the bin-0 head (heap+0x180) with a bounded visited set
+ * (512 nodes). On the first bad link -- a flink outside the heap
+ * window, misaligned, unreadable, pointing at the heap lock, closing
+ * a cycle that does not include the head, or a list longer than 512
+ * nodes -- rewrites THAT link's slot to the head through `write` and
+ * returns 1 with "[HEAP-REPAIR] bin 0: ...". Returns 0 with a
+ * "[HEAP-REPAIR] ..." message when the list is well-formed (closes
+ * on the head) or no repair was possible (unreadable head, failed
+ * write). The write is always a single 4-byte flink store to a slot
+ * the trace already validated as a list node; the heap lock slot
+ * (heap+0x580) is NEVER written -- a flink pointing at it is cut at
+ * the node that points at it, not at the lock. A bailed malloc is
+ * not affected by the cut itself: the walk that was spinning either
+ * exits to the head (and the allocator proceeds to its normal
+ * split/return path with the block it already found) or, if the
+ * list was well-formed, the repair changes nothing and the freeze
+ * persists visibly -- the repair never returns a corrupt block, it
+ * only ever removes a link the allocator could not have followed
+ * to a valid block. */
+int moh_heap_repair_bin0(moh_heap_read32_fn read, moh_heap_write32_fn write,
+                         void* ctx, uint32_t heap_base,
+                         uint32_t mapped_size, char* out, size_t out_len);
 
 #ifdef __cplusplus
 }

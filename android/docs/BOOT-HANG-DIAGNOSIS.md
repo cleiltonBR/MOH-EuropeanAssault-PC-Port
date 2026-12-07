@@ -3532,3 +3532,142 @@ is not needed for the fix.
 3. `D3D/NV2A synchronization installed` once the game reaches
    its first `D3D_BlockOnTime`, or the next spinning function
    if it freezes again.
+
+## Round 23 -- limiter returns (game_frames 0 -> 3), then the allocator spins on its bin-0 free list (17:40 log, 552 s)
+
+- Round 22 PROVEN live: `game_frames` went 0 -> 3 at t=+27.6 s
+  (4 heartbeats at 0, then 56 at 3) -- the limiter returned 3 times
+  on the host clock, the first non-zero `game_frames` ever. The game
+  ran 552+ s with no crash (session ended when the ZIP was taken).
+- New freeze, t=+27.6 s to t=+552.9 s (525 s), completely frozen:
+  `icall_count=13925`, `cs_enters=1019` / `cs_leaves=1018` (one
+  unmatched enter -- the thread HOLDS the heap lock),
+  `holder_tid=1003`, depth=1, `blocked_caller=0x001F2D1A` (return
+  after the heap-lock Enter inside `sub_001F2CC5`),
+  `blocked_ord=277` (`RtlEnterCriticalSection`),
+  `blocked_cs=0x00F81610`, `stack_ret=0x002BEDA2, 0x00268AD5`.
+  Registers frozen: `esp=0x00F7F1D4 eax=0x00000000
+  ecx=0x00F81180 edx=0xFFFFFFFD`. Samples put the PC in
+  `sub_001F2CC5+0x3400` (file offset 0x1F3D110) and `+0x3328`
+  (0x1F3D038), frameLR `sub_002BED7C+0x2F4` (0xA4AC44) -- the
+  allocator's bin search walk, same family as rounds 10-11. The
+  call chain (`002BED7C <- 00268AD5 <- ...`) matches the original
+  round 3-6 frozen malloc chain.
+- Spin location, resolved against the local Round 22 `.so` after
+  measuring the shift via a known symbol (sample line 161,
+  `sub_001C57D0+0xC7C` file offset 0x230FCE4, so device
+  `sub_001C57D0` = 0x230F068; local .so 96,011,976 bytes, shift
+  +0x30): `recomp_0014.c:20633-20640`, the SECOND bin-0 search
+  walk `loc_001F3117`-`loc_001F312C` in `sub_001F2CC5`. The walk:
+  start at bin-0 head's flink; while node != head: if requested
+  size (LO16(edx)) <= block header size (MEM16(node-8)) exit;
+  else node = MEM32(node) (follow flink). No bound, no exit on a
+  corrupt link. All three bin-search walks in the function start
+  at `ebx+0x180` (bin-0 head): `loc_001F3031`, `loc_001F3109`
+  (the spinning one), `loc_001F3240`. The second walk is entered
+  from `loc_001F3095` when the remainder size LO16(edx) >= 0x80
+  (request >= 2048 bytes), on the heap-grow path after
+  `sub_001F2470` returned a region (`[ebp-56]` already holds the
+  grown block, line 20412) -- so the walk's result only affects
+  bookkeeping; the malloc returns the grown block once the walk
+  exits.
+- WRONG HEAP BASE -- the round-7..22 auditor derived
+  `heap = blocked_cs - 0x580` (0x00F81090), but the allocator
+  passes `MEM32(heap+0x580)` as the CS argument
+  (`loc_001F2D0E`), so the true base B satisfies
+  `MEM32(B+0x580) == blocked_cs`. In this log the only slot in
+  the dumped region holding 0x00F81610 at a +0x580 offset is
+  0x00F81580, so the true base is **0x00F81000**, 0x90 lower.
+  Supporting evidence: frozen heartbeat `ecx=0x00F81180` =
+  true heap +0x180 (the bin-0 head the walk loads at
+  `loc_001F3109`). Consequence: the "bins 110-114 corruption"
+  was an artifact of the wrong base (auditor bin N = true bin
+  N+18; the auditor's bin-110 head IS the true heap's lock
+  slot, its flink the CS address; the auditor's bin 110-114
+  "corruption" is the lock/region area, not free lists). The
+  true bin-0 head is 0x00F81180 with one node at 0x00F83418
+  (from the `[HEAP-HEAD]` dump row at heap+0xF0: flink=blink=
+  0x00F83418); true bins 1-17 and 18-127 are self-pointing
+  (empty) as dumped. The `0x0003118D` flink value (stable since
+  round 7) sits at 0x00F811C0, the true heap's bin-8 head. The
+  `[HEAP-STATE]` line never changed during the freeze (bin0
+  flink stayed 0x00F81210, lock slot stayed 0), refuting round
+  11's "heap mutated between beats" hypothesis for this log.
+  The true bin-0 node's flink and size header at freeze time
+  are NOT in the log (the auditor dumped the wrong base) --
+  the repair below traces them live instead.
+- ALLOC GATE BUG: `sampleFunc` is set only from the frame LR
+  (or x30 fallback), never from the PC -- so it reads
+  `sub_002BED7C` (the allocator's caller) and the round-12 gate
+  (`strcmp(sampleFunc, "sub_001F2CC5")`) never fires, which is
+  why this log has no `alloc_heap`/`alloc_size`/`alloc_flags`
+  fields even though every sample PC is inside `sub_001F2CC5`.
+- Fix (this round, `native_entry.cpp` + `heap_audit.{c,h}` only;
+  Windows untouched):
+  1. `moh_heap_resolve_base`: find the true base by the
+     lock-slot invariant -- scan outward from the naive
+     candidate in 0x10 steps up to +-0x1000 for a base whose
+     +0x580 slot holds blocked_cs; 0 when no slot does (then
+     blocked_cs is not a heap lock and nothing is audited --
+     this also kills the round-19 false-positive class more
+     robustly than the bin-0 check alone). The auditor now
+     uses the resolved base, keeps the bin-0 plausibility
+     check as a second validation, and logs `[HEAP-BASE]` once
+     when the resolved base differs from the naive candidate.
+     The `[HEAP-STATE]` line and the one-time `[HEAP-HEAD]` /
+     `[HEAP-BINS]` dump now read the TRUE heap, so the next
+     log's dump shows the real header (0x00F81000..0x00F81180)
+     and the true region list (head slot 0x00F81038, not
+     0x00F810C8).
+  2. Alloc gate: `logSample` now also records the PC's own
+     function (`samplePcFunc`, from `dladdr(pc)`); the gate
+     accepts either the frameLR or the PC function naming
+     `sub_001F2CC5`.
+  3. Bin-0 repair (`moh_heap_repair_bin0`, `heap_audit.c`):
+     on a frozen beat (frozenSamples >= 3) with the sampler
+     naming the allocator and the repair switch on
+     (`RECOMP_HEAP_REPAIR`, default 1; `=0` disables), trace
+     the TRUE bin-0 list from its head with a bounded visited
+     set (512 nodes) and cut the first bad flink back to the
+     head -- out-of-heap, misaligned, unreadable, pointing at
+     the heap lock, closing a cycle not containing the head, or
+     a list longer than 512 nodes (the walk bound as a
+     backstop). One 4-byte write to a slot the trace validated
+     as a list node; the heap lock (heap+0x580) is NEVER
+     written -- a flink pointing at it is cut at the node that
+     points at it. Once per freeze episode: the guest only
+     reads flinks, so repeating the write is pointless, and a
+     still-frozen next log then proves the spin was NOT a bin-0
+     list defect instead of masking it. Logs `[HEAP-REPAIR]`
+     with bin/node/old-value. A bailed malloc is not harmed:
+     the walk exits to the head and the allocator proceeds to
+     its normal return with the grown block already in
+     `[ebp-56]`; the repair never returns a corrupt block, it
+     only removes a link the allocator could not have followed
+     to a valid block. Host tests: 78/78 (56 existing + 22 new:
+     resolve-base naive/regression/no-lock, repair well-formed
+     / self-cycle / out-of-range 0x0003118D / flink-to-lock
+     with the lock untouched / empty bin).
+- vblank side-observation (NOT the freeze): heartbeat `vblank=`
+  climbs at ~60/s (120 -> 32123) but `game_vb=0` the whole run
+  -- raises happen, the game's callback (0x38DC8C) never fires.
+  The D3D ISR/DPC chain is still broken. Recorded for a later
+  real-vblank repair; the immediate blocker is the allocator
+  spin, and the limiter no longer needs vblanks.
+
+### What the next log should show
+
+1. `[HEAP-BASE] heap=0x00F81000 ...` on the first beat the heap
+   is known, and `[HEAP-STATE]` naming the true bin-0 flink
+   (expect 0x00F83418) and the true lock slot (expect
+   0x00F81610).
+2. `alloc_heap=0x00F81000 alloc_size=... alloc_flags=...` on
+   frozen heartbeats while the sampler names the allocator.
+3. `[HEAP-REPAIR] bin 0: ...` once, if the repair fires -- and
+   then the freeze breaking: `game_frames` past 3,
+   `render_frames` past 432, `icall_count` past 13925.
+4. If it freezes again in the allocator with `[HEAP-REPAIR]
+   bin 0 list well-formed`, the spin is NOT a bin-0 list
+   defect -- the next spinning function/PC then decides the
+   next round. `D3D/NV2A synchronization installed` once the
+   game reaches its first `D3D_BlockOnTime`.

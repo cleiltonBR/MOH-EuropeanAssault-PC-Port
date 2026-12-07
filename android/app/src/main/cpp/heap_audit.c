@@ -537,3 +537,128 @@ int moh_heap_audit_flink_cycles(moh_heap_read32_fn read, void* ctx,
              heap_base);
     return 0;
 }
+
+uint32_t moh_heap_resolve_base(moh_heap_read32_fn read, void* ctx,
+                               uint32_t blocked_cs)
+{
+    if (blocked_cs == 0)
+        return 0;
+    const uint32_t naive = blocked_cs - 0x580u;
+    /* The true base B satisfies MEM32(B+0x580) == blocked_cs. Scan
+     * outward from the naive candidate in 0x10 steps: the lock slot
+     * is 0x90 below the naive candidate in the 17:40 log, and a
+     * +-0x1000 window covers any plausible layout error with margin.
+     * A base whose lock slot does not hold blocked_cs is not the
+     * heap for this CS -- returning 0 keeps the auditor from
+     * auditing a random object (the round-19 false positive). */
+    for (uint32_t d = 0; d <= 0x1000u; d += 0x10u) {
+        uint32_t v = 0;
+        if (d == 0) {
+            if (read(naive + 0x580u, &v, ctx) && v == blocked_cs)
+                return naive;
+            continue;
+        }
+        if (naive >= d &&
+            read(naive - d + 0x580u, &v, ctx) && v == blocked_cs)
+            return naive - d;
+        if (read(naive + d + 0x580u, &v, ctx) && v == blocked_cs)
+            return naive + d;
+    }
+    return 0;
+}
+
+int moh_heap_repair_bin0(moh_heap_read32_fn read, moh_heap_write32_fn write,
+                         void* ctx, uint32_t heap_base,
+                         uint32_t mapped_size, char* out, size_t out_len)
+{
+    const uint32_t head = heap_base + 0x180u;
+    const uint32_t lockSlot = heap_base + 0x580u;
+    uint32_t first = 0;
+    if (!read(head, &first, ctx)) {
+        snprintf(out, out_len,
+                 "[HEAP-REPAIR] bin 0 head unreadable at 0x%08X"
+                 " (heap 0x%08X) -- no repair", head, heap_base);
+        return 0;
+    }
+    if (first == head) {
+        snprintf(out, out_len,
+                 "[HEAP-REPAIR] bin 0 list empty, well-formed"
+                 " (heap 0x%08X) -- no repair", heap_base);
+        return 0;
+    }
+    /* Walk the chain with a bounded visited set. `prev` is the node
+     * whose flink we followed to reach `cur`; a bad `cur` means
+     * prev's flink is the corrupt link, and cutting it (prev -> head)
+     * is what terminates the walk: the guest reaches prev on its
+     * current lap (cycle case) or before it leaves the list
+     * (out-of-range case) and exits to the head. The lock slot is
+     * treated as an invalid node, so a flink pointing at the lock is
+     * cut at the node that points at it -- the lock itself is never
+     * written, and prev can never become the lock (it is only ever
+     * set to a node that passed every check below). */
+    uint32_t visited[512];
+    uint32_t nvisited = 0;
+    uint32_t prev = head;
+    uint32_t cur = first;
+    for (;;) {
+        if (cur == head) {
+            snprintf(out, out_len,
+                     "[HEAP-REPAIR] bin 0 list well-formed (%u node%s),"
+                     " no repair (heap 0x%08X)", nvisited,
+                     nvisited == 1 ? "" : "s", heap_base);
+            return 0;
+        }
+        uint32_t next = 0;
+        if (cur == lockSlot ||
+            !in_heap_range(cur, heap_base, mapped_size) ||
+            (cur & 7u) || !read(cur, &next, ctx)) {
+            if (!write(prev, head, ctx)) {
+                snprintf(out, out_len,
+                         "[HEAP-REPAIR] bin 0 bad flink 0x%08X at node"
+                         " 0x%08X but the write failed -- no repair",
+                         cur, prev);
+                return 0;
+            }
+            snprintf(out, out_len,
+                     "[HEAP-REPAIR] bin 0: cut bad flink 0x%08X at"
+                     " node 0x%08X -> head 0x%08X (heap 0x%08X)",
+                     cur, prev, head, heap_base);
+            return 1;
+        }
+        for (uint32_t i = 0; i < nvisited; ++i) {
+            if (visited[i] == cur) {
+                if (!write(prev, head, ctx)) {
+                    snprintf(out, out_len,
+                             "[HEAP-REPAIR] bin 0 cycle at node"
+                             " 0x%08X (%u nodes) but the write failed"
+                             " -- no repair", cur, nvisited);
+                    return 0;
+                }
+                snprintf(out, out_len,
+                         "[HEAP-REPAIR] bin 0: cut cycle link at node"
+                         " 0x%08X (cycle re-enters 0x%08X, %u nodes)"
+                         " -> head 0x%08X (heap 0x%08X)",
+                         prev, cur, nvisited, head, heap_base);
+                return 1;
+            }
+        }
+        if (nvisited >= 512u) {
+            /* Over-long list: bound the walk by truncating here --
+             * the backstop, so no bin-0 walk can run unbounded. */
+            if (!write(prev, head, ctx)) {
+                snprintf(out, out_len,
+                         "[HEAP-REPAIR] bin 0 over-long list (>512"
+                         " nodes) but the write failed -- no repair");
+                return 0;
+            }
+            snprintf(out, out_len,
+                     "[HEAP-REPAIR] bin 0: truncated over-long list"
+                     " (>512 nodes) at node 0x%08X -> head 0x%08X"
+                     " (heap 0x%08X)", prev, head, heap_base);
+            return 1;
+        }
+        visited[nvisited++] = cur;
+        prev = cur;
+        cur = next;
+    }
+}
