@@ -34,6 +34,7 @@
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <linux/elf.h>
 #include "heap_audit.h"
 
@@ -427,6 +428,251 @@ static uint32_t moh_57d0_max_count(void)
     return (uint32_t)cap;
 }
 
+extern "C" void sub_001C57D0(void);
+
+/* Round 16: entry hook for sub_001C57D0 through the PLT/GOT -- a
+ * DIFFERENT anchor from the guest-stack scan (rounds 14-15), which the
+ * 12:10 log proved unworkable as designed: "[57D0] in-flight: no valid
+ * frame on guest stack (esp=0x00F7F998, 1 candidate(s) rejected)".
+ * The reason is in the generated code, not the window: the round 15
+ * cross-check read Q from [E0+0x04], the slot the prologue pushes as
+ * the CALLER's esi (recomp_0013.c:5206-5209 -- PUSH esi happens BEFORE
+ * esi=ecx). The argument Q travels in ecx (edi at the call site, line
+ * 6084: ecx=edi, where edi was loaded from [esp+0x24], the Q stored at
+ * line 5442) and is never pushed, so Q is not on the guest stack at
+ * all: [E0+0x04] holds the caller's esi, MEM32(ebx+0x1C) (line 5429),
+ * a different pointer, so MEM32(MEM32(that)+0x10) never equals the
+ * bound and every candidate fails the cross-check. The stack scan
+ * stays as a fallback with the cross-check removed (see the
+ * heartbeat), but the primary anchor is this hook, which intercepts
+ * the call itself.
+ *
+ * Why a GOT patch and not a sub_001C57D0_enter hook: the recompiler
+ * emits the _enter call only for functions the manual file defines a
+ * hook for at GENERATION time (tools/recomp/manual_scan.py), and the
+ * generated code in the private repo has no sub_001C57D0_enter call
+ * site (grep over gen/ finds none); regenerating needs the XBE, which
+ * is not on this VM. The manual-file hook is still added
+ * (recomp_manual.c, recomp_android_game_hooks.c) for the next
+ * regeneration. Until then, the call from sub_001C58E0 reaches
+ * sub_001C57D0 through its PLT stub (local .so: bl 0x38c1d40
+ * <sub_001C57D0@plt> at 58E0+0x4AF8; a R_AARCH64_JUMP_SLOT relocation
+ * for sub_001C57D0 is in .rela.plt), so rewriting that GOT slot
+ * redirects every call to the wrapper below. The wrapper runs on the
+ * render thread with g_ecx == Q (the call argument, set at
+ * recomp_0013.c:6084), caps MEM32(next+0x10) BEFORE the prologue reads
+ * the bound (lines 5219-5224) -- so it fixes the CURRENT call, not
+ * just the next container -- then calls the real function through a
+ * dlsym'd pointer (never through the patched PLT, which would
+ * recurse). RECOMP_ABI_CALL is a plain call in this build (no
+ * RECOMP_ABI_CHECK / RECOMP_CALL_PROFILE), so the wrapper's direct
+ * call is exactly equivalent to the generated one. The PLT stub does
+ * `br x17` (a tail jump, x30 untouched), so the wrapper returns
+ * straight to sub_001C58E0 and the guest return address on the guest
+ * stack (0x001C5D4D) is untouched. Install is once, just before
+ * entry(); RECOMP_57D0_HOOK=0 skips it. A failed install only logs --
+ * the list walk + stack scan remain as fallbacks. */
+static void (*g_57d0_real_fn)(void) = nullptr;
+static bool g_57d0_hook_capped_logged = false;
+
+extern "C" void moh_57d0_entry_hook(void)
+{
+    const uint32_t cap = moh_57d0_max_count();
+    if (cap != 0) {
+        const uint32_t q = g_ecx;
+        uint32_t next = 0, bound = 0;
+        if (heapMem32(q, &next) && next != 0 &&
+            heapMem32(next + 0x10u, &bound) && bound > cap &&
+            heapMem32Write(next + 0x10u, cap) &&
+            !g_57d0_hook_capped_logged) {
+            g_57d0_hook_capped_logged = true;
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "[57D0] entry hook capped next=0x%08X bound"
+                     " 0x%08X -> 0x%08X (Q=0x%08X)",
+                     next, bound, cap, q);
+            appendRuntimeLog(line);
+        }
+    }
+    if (g_57d0_real_fn) g_57d0_real_fn();
+}
+
+#ifndef R_AARCH64_JUMP_SLOT
+#define R_AARCH64_JUMP_SLOT 1026
+#endif
+
+static bool moh_57d0_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_57D0_HOOK");
+    if (off && *off == '0') {
+        appendRuntimeLog("[57D0] entry hook skipped"
+                         " (RECOMP_57D0_HOOK=0)");
+        return false;
+    }
+    dlerror();
+    void* real = dlsym(RTLD_DEFAULT, "sub_001C57D0");
+    if (!real) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " dlsym(sub_001C57D0) failed");
+        return false;
+    }
+    g_57d0_real_fn = reinterpret_cast<void (*)(void)>(real);
+    Dl_info info{};
+    if (!dladdr(real, &info) || !info.dli_fbase) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " dladdr failed");
+        return false;
+    }
+    const uintptr_t base = (uintptr_t)info.dli_fbase;
+    const Elf64_Ehdr* ehdr =
+        reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " not a 64-bit LE ELF");
+        return false;
+    }
+    const Elf64_Phdr* phdrs =
+        reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+    const Elf64_Phdr* dynPh = nullptr;
+    const Elf64_Phdr* firstLoad = nullptr;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && !firstLoad)
+            firstLoad = &phdrs[i];
+        if (phdrs[i].p_type == PT_DYNAMIC) dynPh = &phdrs[i];
+    }
+    if (!dynPh || !firstLoad || firstLoad->p_vaddr != 0) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " no PT_DYNAMIC or first LOAD vaddr != 0");
+        return false;
+    }
+    const Elf64_Dyn* dyn =
+        reinterpret_cast<const Elf64_Dyn*>(base + dynPh->p_vaddr);
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, pltrelsz = 0,
+              pltrel = 0;
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_STRTAB: strtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_JMPREL: jmprel = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_PLTRELSZ:
+                pltrelsz = (uintptr_t)d->d_un.d_val; break;
+            case DT_PLTREL: pltrel = (uintptr_t)d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || !pltrelsz ||
+        pltrel != DT_RELA) {
+        appendRuntimeLog("[57D0] entry hook NOT installed: missing"
+                         " DT_JMPREL/DT_SYMTAB/DT_STRTAB or"
+                         " PLTREL != RELA");
+        return false;
+    }
+    const Elf64_Sym* syms =
+        reinterpret_cast<const Elf64_Sym*>(base + symtab);
+    const char* strs = reinterpret_cast<const char*>(base + strtab);
+    const Elf64_Rela* rels =
+        reinterpret_cast<const Elf64_Rela*>(base + jmprel);
+    const size_t nrel = pltrelsz / sizeof(Elf64_Rela);
+    uintptr_t gotSlot = 0;
+    for (size_t i = 0; i < nrel; ++i) {
+        if (ELF64_R_TYPE(rels[i].r_info) != R_AARCH64_JUMP_SLOT)
+            continue;
+        const uint32_t si = ELF64_R_SYM(rels[i].r_info);
+        if (strcmp(strs + syms[si].st_name, "sub_001C57D0") == 0) {
+            gotSlot = base + rels[i].r_offset;
+            break;
+        }
+    }
+    if (!gotSlot) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " no JUMP_SLOT for sub_001C57D0");
+        return false;
+    }
+    const uintptr_t oldVal =
+        *reinterpret_cast<volatile uintptr_t*>(gotSlot);
+    const uintptr_t hookAddr = (uintptr_t)&moh_57d0_entry_hook;
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " bad page size");
+        return false;
+    }
+    const uintptr_t ps = (uintptr_t)pageSize;
+    const uintptr_t firstPage = gotSlot & ~(ps - 1);
+    const uintptr_t lastPage =
+        (gotSlot + sizeof(uintptr_t) - 1) & ~(ps - 1);
+    /* Write the slot: if its page is already writable (lazy binding),
+     * write directly; otherwise add PROT_WRITE and restore the exact
+     * original protection afterwards (read from /proc/self/maps), so
+     * a RELRO page goes back to read-only. Only mprotect when the
+     * page is read-only: with lazy binding there can be no concurrent
+     * GOT write to a read-only page, and with BIND_NOW every slot is
+     * already resolved, so the mprotect cannot race a lazy
+     * resolution. */
+    bool needMprotect = true;
+    int origProt = PROT_READ;
+    {
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps) {
+            char mline[512];
+            while (fgets(mline, sizeof(mline), maps)) {
+                unsigned long lo = 0, hi = 0;
+                char perms[8] = {0};
+                if (sscanf(mline, "%lx-%lx %7s", &lo, &hi,
+                           perms) == 3 &&
+                    gotSlot >= (uintptr_t)lo &&
+                    gotSlot < (uintptr_t)hi) {
+                    needMprotect = (strchr(perms, 'w') == nullptr);
+                    origProt = 0;
+                    if (strchr(perms, 'r')) origProt |= PROT_READ;
+                    if (strchr(perms, 'w')) origProt |= PROT_WRITE;
+                    if (strchr(perms, 'x')) origProt |= PROT_EXEC;
+                    break;
+                }
+            }
+            fclose(maps);
+        }
+    }
+    uintptr_t changedUpTo = firstPage;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= lastPage; p += ps) {
+            if (mprotect(reinterpret_cast<void*>(p), ps,
+                         PROT_READ | PROT_WRITE) != 0) {
+                for (uintptr_t q = firstPage; q < p; q += ps)
+                    (void)mprotect(reinterpret_cast<void*>(q), ps,
+                                   origProt);
+                appendRuntimeLog("[57D0] entry hook NOT installed:"
+                                 " mprotect RW failed");
+                return false;
+            }
+            changedUpTo = p;
+        }
+    }
+    *reinterpret_cast<volatile uintptr_t*>(gotSlot) = hookAddr;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= changedUpTo; p += ps)
+            (void)mprotect(reinterpret_cast<void*>(p), ps, origProt);
+    }
+    if (*reinterpret_cast<volatile uintptr_t*>(gotSlot) != hookAddr) {
+        appendRuntimeLog("[57D0] entry hook NOT installed:"
+                         " GOT write did not stick");
+        return false;
+    }
+    char line[256];
+    snprintf(line, sizeof(line),
+             "[57D0] entry hook installed: GOT slot 0x%08lX"
+             " (was 0x%016lX) -> wrapper 0x%016lX",
+             (unsigned long)(gotSlot - base),
+             (unsigned long)oldVal, (unsigned long)hookAddr);
+    appendRuntimeLog(line);
+    return true;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -465,9 +711,9 @@ void heartbeatThreadMain() {
      * check on the next frozen beat; whether the "no valid frame"
      * line has been logged; whether the bound was already capped
      * this freeze (after a cap the scan stops: the slot then reads
-     * the cap, so the cross-check against the untouched container
-     * would fail and the scan would wrongly report "no valid
-     * frame"). */
+     * the cap, so a re-scan would see counter >= bound and wrongly
+     * report "no valid frame"). Round 16: no Q cross-check anymore
+     * (Q is not on the guest stack -- see the scan comment). */
     uint32_t inflightSlot = 0;
     uint32_t inflightCounter = 0;
     bool inflightPending = false;
@@ -1072,6 +1318,25 @@ void heartbeatThreadMain() {
              * -- the correct Q is sub_001C57D0's OWN saved esi
              * at [E0+0x04] = retaddr+0x10, written once in the
              * prologue and never touched afterwards.
+             * Round 16 CORRECTS (3): [E0+0x04] is the CALLER's
+             * esi, not Q. The prologue pushes esi BEFORE esi=ecx
+             * (recomp_0013.c:5206-5209), so [E0+0x04] holds
+             * sub_001C58E0's esi -- MEM32(ebx+0x1C), line 5429 --
+             * while Q travels in ecx (edi at the call, line 6084)
+             * and is never pushed: Q is not on the guest stack at
+             * all, so the cross-check MEM32(MEM32(Q)+0x10)==bound
+             * could never pass and every candidate was rejected --
+             * that is the 12:10 log's "1 candidate(s) rejected".
+             * The cross-check is therefore REMOVED in round 16;
+             * validation is bound > 0 (signed) plus the loop's own
+             * still-running condition (int32)(counter+1) <
+             * (int32)(bound). A stale slot from a completed
+             * invocation has counter == bound, so it fails the
+             * second check; the liveness gate below (counter must
+             * advance) is the live/stale discriminator. The
+             * rejection diagnostic now names the failing check and
+             * the candidate's values, so the next "no valid frame"
+             * is evidence instead of a shrug.
              * THE FIX: narrow window [esp-0x40, esp+0x80] (the
              * live slot is at E_frame-12; the sampled esp is
              * within [E_frame-0x2C, E_frame] inside 5360 and
@@ -1080,14 +1345,15 @@ void heartbeatThreadMain() {
              * apart -- 58E0's frame alone is 0xB8, line 6095 --
              * so this window cannot contain two invocations'
              * slots); collect ALL candidates and VALIDATE each
-             * before believing it: bound > 0 (signed), the
+             * before believing it: bound > 0 (signed) and the
              * loop's own still-running condition
-             * (int32)(counter+1) < (int32)(bound), Q plausible
-             * (nonzero, aligned, readable) and the cross-check
-             * MEM32(MEM32(Q)+0x10) == bound MUST pass; prefer
-             * the candidate nearest the sampled esp. Nothing is
-             * logged as data until a candidate validates; with
-             * no valid candidate the log says so honestly.
+             * (int32)(counter+1) < (int32)(bound); prefer the
+             * candidate nearest the sampled esp. (Round 16: no
+             * Q cross-check -- Q is not on the guest stack, see
+             * above.) Nothing is logged as data until a candidate
+             * validates; with no valid candidate the log says so
+             * honestly, naming the rejected candidate and the
+             * failing check.
              * LIVENESS: a validated loop-2 candidate is only
              * capped after its counter is observed ADVANCING on
              * the next frozen beat (a stale slot's counter is
@@ -1098,7 +1364,11 @@ void heartbeatThreadMain() {
              * The container's +0x10 field is NOT touched. Same
              * double gate as the list walk (frozen 6 s + sampler
              * names 57D0/5360); RECOMP_57D0_MAX_COUNT=0 disables
-             * the write (diagnostic-only). */
+             * the write (diagnostic-only). Round 16: the primary
+             * anchor is now the PLT/GOT entry hook above, which
+             * caps the bound before the prologue reads it; this
+             * scan stays as a fallback for a call that somehow
+             * bypasses the hook. */
             {
                 const uint32_t cap = moh_57d0_max_count();
                 const uint32_t kRetLoop2 = 0x001C5864u;
@@ -1155,39 +1425,39 @@ void heartbeatThreadMain() {
                     if (scanHi > stackHi) scanHi = stackHi;
                     uint32_t bestSlot = 0, bestVal = 0;
                     uint32_t bestBound = 0, bestCounter = 0;
-                    uint32_t bestQ = 0, bestNext = 0;
                     uint32_t bestDist = 0xFFFFFFFFu;
                     int rejected = 0;
+                    /* Round 16: the first rejected candidate, for
+                     * the diagnostic below -- the 12:10 log only
+                     * said "1 candidate(s) rejected", which says
+                     * nothing about WHY. */
+                    uint32_t rejSlot = 0, rejVal = 0, rejBound = 0,
+                             rejCounter = 0;
+                    const char* rejWhy = nullptr;
                     for (uint32_t a = scanLo & ~3u;
                          a + 4 <= scanHi; a += 4) {
                         uint32_t v = 0;
                         if (!heapMem32(a, &v)) break;
                         if (v != kRetLoop2 && v != kRetLoop1)
                             continue;
-                        uint32_t bound = 0, counter = 0, q = 0;
+                        uint32_t bound = 0, counter = 0;
+                        const char* why = nullptr;
                         if (!heapMem32(a + 0x1Cu, &bound) ||
-                            !heapMem32(a + 0x20u, &counter) ||
-                            !heapMem32(a + 0x10u, &q)) {
-                            ++rejected;
-                            continue;
+                            !heapMem32(a + 0x20u, &counter)) {
+                            why = "slots unreadable";
+                        } else if ((int32_t)bound <= 0) {
+                            why = "bound<=0";
+                        } else if (!((int64_t)(int32_t)counter + 1 <
+                                     (int64_t)(int32_t)bound)) {
+                            why = "counter>=bound";
                         }
-                        if ((int32_t)bound <= 0) {
+                        if (why) {
                             ++rejected;
-                            continue;
-                        }
-                        if (!((int64_t)(int32_t)counter + 1 <
-                              (int64_t)(int32_t)bound)) {
-                            ++rejected;
-                            continue;
-                        }
-                        uint32_t qNext = 0, nextBound = 0;
-                        if (q == 0 || (q & 3u) != 0 ||
-                            !heapMem32(q, &qNext) ||
-                            qNext == 0 ||
-                            !heapMem32(qNext + 0x10u,
-                                       &nextBound) ||
-                            nextBound != bound) {
-                            ++rejected;
+                            if (!rejWhy) {
+                                rejSlot = a; rejVal = v;
+                                rejBound = bound;
+                                rejCounter = counter; rejWhy = why;
+                            }
                             continue;
                         }
                         const uint32_t dist =
@@ -1198,35 +1468,32 @@ void heartbeatThreadMain() {
                             bestVal = v;
                             bestBound = bound;
                             bestCounter = counter;
-                            bestQ = q;
-                            bestNext = qNext;
                         }
                     }
                     if (bestSlot == 0) {
                         if (!inflightNoFrameLogged) {
-                            char l2[192];
+                            char l2[256];
                             snprintf(l2, sizeof(l2),
                                      "[57D0] in-flight: no valid"
                                      " frame on guest stack"
                                      " (esp=0x%08X, %d candidate(s)"
-                                     " rejected)",
-                                     esp, rejected);
+                                     " rejected; e.g. slot=0x%08X"
+                                     " ret=0x%08X bound=0x%08X"
+                                     " counter=0x%08X reason=%s)",
+                                     esp, rejected, rejSlot, rejVal,
+                                     rejBound, rejCounter,
+                                     rejWhy ? rejWhy : "none");
                             appendRuntimeLog(l2);
                             inflightNoFrameLogged = true;
                         }
                     } else if (!reported57d0Inflight) {
-                        uint32_t qOwn = 0;
-                        heapMem32(bestQ + 0x10u, &qOwn);
-                        char l2[320];
+                        char l2[256];
                         snprintf(l2, sizeof(l2),
-                                 "[57D0] in-flight %s Q=0x%08X"
-                                 " next=0x%08X Q+0x10=0x%08X"
-                                 " next+0x10=0x%08X bound=0x%08X"
-                                 " counter=0x%08X cross=match",
+                                 "[57D0] in-flight %s slot=0x%08X"
+                                 " bound=0x%08X counter=0x%08X",
                                  bestVal == kRetLoop2 ? "loop2"
                                                       : "loop1",
-                                 bestQ, bestNext, qOwn, bestBound,
-                                 bestBound, bestCounter);
+                                 bestSlot, bestBound, bestCounter);
                         appendRuntimeLog(l2);
                         reported57d0Inflight = true;
                         inflightNoFrameLogged = false;
@@ -2172,6 +2439,11 @@ void initializeXboxRuntimeLocked() {
         g_render_pthread_valid = true;
     }
     std::thread(heartbeatThreadMain).detach();
+    /* Round 16: install the sub_001C57D0 entry hook (PLT/GOT redirect)
+     * before the first guest call can reach it -- see
+     * moh_57d0_hook_install above. A failed install only logs; the
+     * list walk + stack scan remain as fallbacks. */
+    moh_57d0_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

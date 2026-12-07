@@ -2610,3 +2610,183 @@ Install the APK from the round-15 CI run, INICIAR JOGO, share via ZIP:
    `loc_001C4D9A`, as `ceil(MEM32(record-4)/16)`) is garbage, and
    the next step is tracing which record/file supplied that size —
    no read-path change is made on a guess.
+
+## Round 16 (2026-12-07) — the stack anchor is not workable as designed; the bound is capped at entry through the PLT/GOT
+
+### (a) What the 12:10 log proved
+
+- Freeze UNCHANGED: `icall_count=2810` (vs 2807 — same-region
+  jitter), `cs_enters=454`/`cs_leaves=454` (balanced),
+  `blocked_caller=0x001F32CB`, `blocked_ord=294`,
+  `game_frames=0`, `render_frames=280`, no crash. `D:\eaglrm.o`
+  opens; still NO `D:\data` opens. Heap identical (same
+  `[HEAP-HEAD]` words as prior logs). `[57D0] containers: (n=0)`
+  again.
+- **`[57D0] in-flight: no valid frame on guest stack
+  (esp=0x00F7F998, 1 candidate(s) rejected)`** — the round 15
+  validation worked as designed (no garbage logged as data), but it
+  found only 1 candidate and rejected it, so NO cap fired. Per the
+  round 15 report's own instruction, the next step is ANOTHER
+  ANCHOR, not another window tweak. The log also did not say WHICH
+  check rejected the candidate — that diagnostic gap is fixed
+  below.
+- New direct PC hits pin the spin to loop 2's body: one sample has
+  PC in `sub_001C5360+0x194` → `recomp_0013.c:4290`, the `esi =
+  MEM32(ecx); cmp esi,0` entry check of `sub_001C5360` (entering it
+  per iteration); another has PC in `sub_001C57D0+0xBC4` →
+  `recomp_0013.c:5301`, inside loop 2's call sequence at
+  `loc_001C5857`. All other samples have frameLR
+  `sub_001C57D0+0xC7C` (`recomp_0013.c:5306`, return after the loop-2
+  call); the last sample has frameLR `sub_001C58E0+0x4AFC`. One
+  sample's PC (file offset `0x38D102C`) does not resolve in the
+  local `.so` — single occurrence, same frameLR as the others;
+  noted, not chased.
+- `[CS]` waiter/holder flipped back: `thread 1010 waiting on guest
+  lock 0x83912EF0 (held by thread 1003)`, heartbeat
+  `waiter_tid=1010` again. It flips between runs while the main
+  thread provably executes guest code — confirmed transient
+  contention, not a block. Closed; no round spent on it.
+
+### (b) Why the stack anchor failed (the check that rejected the candidate)
+
+Round 15's cross-check was wrong in a way the code proves, not a
+window problem:
+
+- The round 15 cross-check read Q from `[E0+0x04]`, "the correct Q
+  is sub_001C57D0's OWN saved esi". But the prologue pushes esi
+  BEFORE `esi=ecx` (`recomp_0013.c:5206-5209`: `PUSH32(esp, ebx);
+  PUSH32(esp, ebp); PUSH32(esp, esi); esi = ecx;`), so `[E0+0x04]`
+  holds the CALLER's esi — `sub_001C58E0`'s esi, `MEM32(ebx+0x1C)`
+  (line 5429) — not Q.
+- Q travels in ecx and is never pushed: at the call site
+  (`recomp_0013.c:6084-6085`) `ecx = edi`, where `edi` was loaded
+  from `[esp+0x24]` (line 6043), the Q stored at line 5442
+  (`ecx = MEM32(ebx+0x18)+0x14`). Q is a host-side C local of the
+  generated function, not a guest-stack slot — so Q is not on the
+  guest stack at all, and `MEM32(MEM32([E0+0x04])+0x10)` never
+  equals the bound. Every candidate failed the cross-check; that
+  is the 12:10 log's "1 candidate(s) rejected".
+- The bound/counter slot offsets were correct for a live slot
+  (`bound=[E0+0x10]`, `counter=[E0+0x14]`, retaddr slot at
+  `E0-0xC`), and loop 2 really does re-read the bound from
+  `[esp+0x10]` each iteration (`loc_001C58B0`, lines 5353-5361).
+  The stack anchor is therefore not dead — its validation was
+  broken. It stays as a fallback with the cross-check removed:
+  validation is now `bound > 0` (signed) plus the loop's own
+  still-running condition `(int32)(counter+1) < (int32)(bound)`,
+  and the liveness gate (counter must advance) is the live/stale
+  discriminator — a stale slot from a completed invocation has
+  `counter == bound` and fails the second check anyway. The
+  "no valid frame" line now names the first rejected candidate's
+  values and the failing check (`bound<=0` / `counter>=bound` /
+  `slots unreadable`).
+
+### (c) The new anchor: cap the bound at entry through the PLT/GOT
+
+- **Why not a `sub_001C57D0_enter` hook (the manual-hook layer)?**
+  The recompiler emits the `_enter` call only for functions the
+  manual file defines a hook for at GENERATION time
+  (`tools/recomp/manual_scan.py: entry_hooks()` scans
+  `recomp_manual.c` for `void sub_XXXXXXXX_enter(void)`); the
+  generated code in the private repo has NO `sub_001C57D0_enter`
+  call site (grep over `gen/` finds none), and regenerating needs
+  the XBE, which is not on this VM. The dispatch table does not
+  help either: direct calls go through `RECOMP_ABI_CALL`, a plain
+  C call in this build (no `RECOMP_ABI_CHECK` /
+  `RECOMP_CALL_PROFILE`), so there is no indirection to patch —
+  except the PLT. The call from `sub_001C58E0` reaches
+  `sub_001C57D0` through its PLT stub (local `.so`:
+  `bl 0x38c1d40 <sub_001C57D0@plt>` at `58E0+0x4AF8` — the same
+  `+0x4AFC` the sampler reports as 58E0's frameLR, i.e. the
+  instruction after the BL; exactly one such BL exists in 58E0),
+  and a `R_AARCH64_JUMP_SLOT` relocation for `sub_001C57D0` is in
+  `.rela.plt` (GOT slot `0x393df50` in the round-15 build).
+- **The fix (`native_entry.cpp` only):** just before `entry()`,
+  `moh_57d0_hook_install()` finds the `JUMP_SLOT` relocation for
+  `sub_001C57D0` by parsing the loaded `.so`'s `PT_DYNAMIC`
+  (`DT_SYMTAB`/`DT_STRTAB`/`DT_JMPREL`/`DT_PLTRELSZ`/`DT_PLTREL`,
+  no section headers needed, so it works on a stripped build too)
+  and rewrites that GOT slot to `moh_57d0_entry_hook`. The wrapper
+  runs on the render thread with `g_ecx == Q` (the call argument),
+  reads `next = MEM32(Q)` and `bound = MEM32(next+0x10)`, and if
+  `bound > RECOMP_57D0_MAX_COUNT` (default 65536, `=0` disables
+  the write) rewrites the container field to the cap and logs once
+  `[57D0] entry hook capped next=0x... bound 0x... -> 0x00010000
+  (Q=0x...)`, then calls the real function through a `dlsym`'d
+  pointer — never through the patched PLT, which would recurse.
+  Because the cap lands BEFORE the prologue reads the bound
+  (lines 5219-5224), it fixes the CURRENT call, not just the next
+  container. The PLT stub does `br x17` (a tail jump, `x30`
+  untouched), so the wrapper returns straight to `sub_001C58E0`
+  and the guest return address on the guest stack (`0x001C5D4D`)
+  is untouched. `RECOMP_57D0_HOOK=0` skips the install entirely.
+- **Safety of the GOT write:** the slot is data (no icache flush
+  needed). If its page is already writable (lazy binding) it is
+  written directly; otherwise `mprotect` adds `PROT_WRITE` and
+  restores the exact original protection read from
+  `/proc/self/maps` — so a RELRO page goes back to read-only and
+  later lazy resolutions of other slots are not disturbed. The
+  mprotect can only race a lazy resolution if the page is
+  writable, in which case no mprotect happens at all. A failed
+  install (no `dlsym`, no `PT_DYNAMIC`, no `JUMP_SLOT`, mprotect
+  failure, write-back mismatch) only logs
+  `[57D0] entry hook NOT installed: <reason>` — the list walk +
+  stack scan remain as fallbacks. Install runs once, before
+  `entry()`, while no guest code runs.
+- **Durable half (takes effect on the next regeneration):**
+  `sub_001C57D0_enter` was added to `source/mygame/src/recomp_manual.c`
+  (the file the recompiler scans — with `g_ecx` added to its
+  register extern and an `xbox_GetMappedSize` extern for the range
+  check) and to `android/app/src/main/cpp/recomp_android_game_hooks.c`
+  (so the Android build defines the symbol when the regenerated
+  code calls it; uses the existing range-checked
+  `moh_guest_read32`/`moh_guest_dword_readable` helpers). Same cap
+  and same switch. If both mechanisms are ever live, the `_enter`
+  hook caps first and the wrapper sees an already-capped bound
+  (no-op). On Windows the game boots, so the bound is sane there
+  and the hook writes nothing.
+- Kept: the round 13 list walk + cap, and the round 15 stack scan
+  (cross-check removed, rejection diagnostic added, validated line
+  now logs `slot=`/`bound=`/`counter=` — no Q, since Q is not on
+  the stack).
+
+### (d) Verification
+
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so`
+  contains the new `[57D0] entry hook` / `JUMP_SLOT` /
+  `no valid frame ... reason=` strings; zero undefined
+  `xbox_`/`recomp_`/`ohci`/`apu_` symbols.
+  (Host suites not re-run: no CS/heap-audit/bridge code touched;
+  the change is Android-only heartbeat diagnostics + one bounded
+  guest-memory write + one GOT-slot write before `entry()`.)
+- No CS/heap-lock code touched; Windows untouched (the
+  `recomp_manual.c` hook writes nothing on Windows because the
+  bound is sane there); no XBE/assets/generated code; no
+  force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-16 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[57D0] entry hook installed: GOT slot 0x... (was 0x...)
+   -> wrapper 0x...`** — the hook installed before `entry()`.
+   (Or `[57D0] entry hook NOT installed: <reason>` — then the
+   fallbacks below are the only caps, and the reason names the fix.)
+2. **`[57D0] entry hook capped next=0x... bound 0x... ->
+   0x00010000 (Q=0x...)`** — the cap fired on the live call, with
+   the validated container/next pair and the garbage bound. This
+   is the evidence for the root cause: it names the next container
+   whose `+0x10` (set in `sub_001C4C40`, `loc_001C4D9A`, as
+   `ceil(MEM32(record-4)/16)`) is garbage, and the next step is
+   tracing which record/file supplied that size — no read-path
+   change is made on a guess.
+3. **`[SAMPLE]` frameLR leaves `sub_001C57D0`/`sub_001C5360`**,
+   `icall_count` past 2810, `[FILE] D:\data\game.cfg ...
+   0x00000000` — the `data\` case fix proven once the spin is
+   past. `game_frames > 0` if the boot advances.
+4. If the freeze persists with the hook installed and the cap
+   logged, the spin is NOT the loop-2 bound — the next log's
+   `[SAMPLE]` frameLR names where it actually is, and the
+   `[57D0] in-flight ... reason=` line (if the stack scan runs)
+   says why no frame validated.

@@ -17,6 +17,11 @@
 #include "kernel/kernel.h"
 #include "kernel/xbox_memory_layout.h"
 
+/* The guest registers are thread-local globals in the runtime
+ * (recomp_types.h); the _enter hooks below read the call argument
+ * from g_ecx. */
+extern __thread uint32_t g_ecx;
+
 void game_patch_000137C0(void);
 void game_patch_0017B210(void);
 void game_patch_001149E0(void);
@@ -184,6 +189,48 @@ static void moh_d3d_swmethod(uint32_t param)
         return;
 
     xbox_KeSetEventGuest((uint32_t)event_va);
+}
+
+static void moh_guest_write32(uint32_t va, uint32_t value)
+{
+    if (!moh_guest_dword_readable(va)) return;
+    *(volatile uint32_t *)((uintptr_t)va + xbox_GetMemoryOffset()) =
+        value;
+}
+
+/* Round 16 (Android port): cap the sub_001C57D0 loop bound at entry.
+ * The loop grinds over a garbage count at MEM32(next+0x10), where
+ * next = MEM32(Q) and Q is the call argument in ecx
+ * (recomp_0013.c:6084-6085). The recompiler emits the _enter call
+ * only for functions the manual file defines a hook for at
+ * GENERATION time (tools/recomp/manual_scan.py), so this takes
+ * effect on the next recompilation; until then the Android runtime
+ * redirects the call through the PLT/GOT (native_entry.cpp,
+ * moh_57d0_hook_install). The cap (RECOMP_57D0_MAX_COUNT, default
+ * 65536, 0 = diagnostic-only) is far above any sane resource
+ * container, so a bound above it can only be a garbage count from
+ * a mis-parsed record. */
+void sub_001C57D0_enter(void)
+{
+    static int logged;
+    const char *v = getenv("RECOMP_57D0_MAX_COUNT");
+    uint32_t cap = (v && *v) ? (uint32_t)atoi(v) : 65536u;
+    uint32_t q, next, bound;
+    if (cap == 0) return;
+    q = g_ecx;
+    if (q == 0 || (q & 3u) != 0 || !moh_guest_dword_readable(q))
+        return;
+    next = moh_guest_read32(q);
+    if (next == 0 || !moh_guest_dword_readable(next + 0x10u)) return;
+    bound = moh_guest_read32(next + 0x10u);
+    if (bound <= cap) return;
+    moh_guest_write32(next + 0x10u, cap);
+    if (!logged) {
+        logged = 1;
+        moh_hook_logf("[57D0] enter hook capped next=0x%08X bound"
+                      " 0x%08X -> 0x%08X (Q=0x%08X)",
+                      next, bound, cap, q);
+    }
 }
 
 void sub_002DE0C0_enter(void)

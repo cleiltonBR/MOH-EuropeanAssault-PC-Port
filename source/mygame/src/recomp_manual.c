@@ -51,8 +51,9 @@ typedef void (*recomp_func_t)(void);
 
 /* Thread-local in the runtime: a plain extern would name the TLS template,
  * not the calling thread's copy (see main.c). */
-extern __declspec(thread) uint32_t g_eax, g_esp;
+extern __declspec(thread) uint32_t g_eax, g_ecx, g_esp;
 extern ptrdiff_t g_xbox_mem_offset;
+extern size_t xbox_GetMappedSize(void);
 
 /* ── Manual function overrides ─────────────────────────────── */
 
@@ -1227,6 +1228,46 @@ void sub_001C68C0_enter(void)
         }
         if (s_far_mult != 1.0f)
             guest_set_f(g_esp + 16, a4 * s_far_mult);
+    }
+}
+
+/* Round 16 (Android port): cap the sub_001C57D0 loop bound at entry.
+ * The loop grinds over a garbage count at MEM32(next+0x10), where
+ * next = MEM32(Q) and Q is the call argument in ecx
+ * (recomp_0013.c:6084-6085). The recompiler emits the _enter call
+ * because this file defines the hook (tools/recomp/manual_scan.py),
+ * so this takes effect on the next recompilation; until then the
+ * Android runtime redirects the call through the PLT/GOT
+ * (native_entry.cpp, moh_57d0_hook_install). The cap
+ * (RECOMP_57D0_MAX_COUNT, default 65536, 0 = diagnostic-only) is far
+ * above any sane resource container, so a bound above it can only be
+ * a garbage count from a mis-parsed record. On Windows the game
+ * boots, so the bound is sane there and nothing is written. */
+void sub_001C57D0_enter(void)
+{
+    static int logged;
+    const char *v = getenv("RECOMP_57D0_MAX_COUNT");
+    uint32_t cap = (v && *v) ? (uint32_t)atoi(v) : 65536u;
+    uint32_t q, next, bound;
+    size_t mapped;
+    if (cap == 0)
+        return;
+    q = g_ecx;
+    mapped = xbox_GetMappedSize();
+    if (q < 4 || (size_t)q + 4 > mapped)
+        return;
+    next = GUEST32(q);
+    if (next < 4 || (size_t)next + 0x10u + 4 > mapped)
+        return;
+    bound = GUEST32(next + 0x10u);
+    if (bound <= cap)
+        return;
+    GUEST32(next + 0x10u) = cap;
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "[57D0] enter hook capped next=0x%08X bound"
+                " 0x%08X -> 0x%08X (Q=0x%08X)\n",
+                next, bound, cap, q);
     }
 }
 
