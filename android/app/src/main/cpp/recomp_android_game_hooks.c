@@ -19,8 +19,10 @@
 
 /* The guest registers are thread-local globals in the runtime
  * (recomp_types.h); the _enter hooks below read the call argument
- * from g_ecx. */
+ * from g_ecx, and the sub_000BF900_enter hook reads its stack
+ * argument through g_esp. */
 extern __thread uint32_t g_ecx;
+extern __thread uint32_t g_esp;
 
 void game_patch_000137C0(void);
 void game_patch_0017B210(void);
@@ -230,6 +232,34 @@ void sub_001C57D0_enter(void)
         moh_hook_logf("[57D0] enter hook capped next=0x%08X bound"
                       " 0x%08X -> 0x%08X (Q=0x%08X)",
                       next, bound, cap, q);
+    }
+}
+
+/* Round 19 (Android port): cap the sub_000BF900 vertex count at entry.
+ * The loop grinds over a garbage count in arg2 = MEM32(ebp+0xC)
+ * (recomp_0005.c:64404-64408); at _enter time g_esp points at the
+ * guest return address, so arg2 is the stack slot [g_esp+8]. Same
+ * pattern as sub_001C57D0_enter above: takes effect on the next
+ * recompilation; until then the Android runtime redirects the call
+ * through the PLT/GOT (native_entry.cpp, moh_bf900_hook_install).
+ * The cap (RECOMP_BF900_MAX_COUNT, default 65536, 0 = diagnostic-only)
+ * is far above any sane draw batch. */
+void sub_000BF900_enter(void)
+{
+    static int logged;
+    const char *v = getenv("RECOMP_BF900_MAX_COUNT");
+    uint32_t cap = (v && *v) ? (uint32_t)atoi(v) : 65536u;
+    uint32_t count;
+    if (cap == 0) return;
+    if (!moh_guest_dword_readable(g_esp + 8u)) return;
+    count = moh_guest_read32(g_esp + 8u);
+    if (count <= cap) return;
+    moh_guest_write32(g_esp + 8u, cap);
+    if (!logged) {
+        logged = 1;
+        moh_hook_logf("[BF900] enter hook capped count 0x%08X"
+                      " -> 0x%08X",
+                      count, cap);
     }
 }
 

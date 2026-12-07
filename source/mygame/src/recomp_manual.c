@@ -1271,6 +1271,40 @@ void sub_001C57D0_enter(void)
     }
 }
 
+/* Round 19 (Android port): cap the sub_000BF900 vertex count at entry.
+ * The loop grinds over a garbage count in arg2 = MEM32(ebp+0xC)
+ * (recomp_0005.c:64404-64408); at _enter time g_esp points at the
+ * guest return address, so arg2 is the stack slot [g_esp+8]. Same
+ * pattern as sub_001C57D0_enter above: takes effect on the next
+ * recompilation; until then the Android runtime redirects the call
+ * through the PLT/GOT (native_entry.cpp, moh_bf900_hook_install).
+ * The cap (RECOMP_BF900_MAX_COUNT, default 65536, 0 = diagnostic-only)
+ * is far above any sane draw batch. On Windows the game boots, so the
+ * count is sane there and nothing is written. */
+void sub_000BF900_enter(void)
+{
+    static int logged;
+    const char *v = getenv("RECOMP_BF900_MAX_COUNT");
+    uint32_t cap = (v && *v) ? (uint32_t)atoi(v) : 65536u;
+    uint32_t count;
+    size_t mapped;
+    if (cap == 0)
+        return;
+    mapped = xbox_GetMappedSize();
+    if (g_esp < 4 || (size_t)g_esp + 0xCu + 4 > mapped)
+        return;
+    count = GUEST32(g_esp + 8u);
+    if (count <= cap)
+        return;
+    GUEST32(g_esp + 8u) = cap;
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "[BF900] enter hook capped count 0x%08X"
+                " -> 0x%08X\n",
+                count, cap);
+    }
+}
+
 /* FlushEx(iface, rt, flags) */
 void sub_002ECCBF_enter(void)
 {

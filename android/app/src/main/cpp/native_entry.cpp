@@ -388,9 +388,34 @@ void appendMapsSummary(const char* title) {
  * region-descriptor list auditor lives there too
  * (moh_heap_audit_slist). This adapter lets both read guest memory
  * through the local heapMem32 below. */
+/* Round 19: a guest VA is readable/writable through va + offset when it
+ * lands in base RAM (va < xbox_GetMappedSize()) OR in the contiguous
+ * window (0x80000000-0x83FFFFFF, MmAllocateContiguousMemory blocks).
+ * The old check only allowed base RAM, so heapMem32 failed on every
+ * contig pointer -- the 14:44 log's "[57D0] entry hook call #1
+ * Q=0x83978900 next=0 ... (read-failed)": Q is a render object in the
+ * contig window (same 0x839xxxxx family as the heap CS lock 0x83912EF0
+ * and the old alloc_heap 0x839EC6C0), and the contig window is mapped
+ * at the SAME host offset (xbox_memory_layout.c:
+ * contig_native = XBOX_CONTIG_BASE + g_memory_offset), so va + offset
+ * already reaches it -- only the range check was wrong. Same
+ * contig-aware check as fence_readable() in xbox_memory_layout.c and
+ * moh_guest_dword_readable() in recomp_android_game_hooks.c. The RAM
+ * mirrors (0x04000000-0x73FFFFFF) are still rejected: a mirror view
+ * that failed to map would fault the calling thread, and no hook
+ * needs one yet -- a mirror Q still logs read-failed honestly. */
+static bool heapMemInContig(uint32_t va, uint32_t bytes)
+{
+    return va >= XBOX_CONTIG_BASE &&
+           (uint64_t)va + bytes <=
+               (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE;
+}
+
 static bool heapMem32(uint32_t va, uint32_t* out)
 {
-    if (va < 4 || (size_t)va + 4 > xbox_GetMappedSize())
+    if (va < 4 ||
+        ((size_t)va + 4 > xbox_GetMappedSize() &&
+         !heapMemInContig(va, 4)))
         return false;
     memcpy(out, reinterpret_cast<const void*>(
                     static_cast<uintptr_t>(va) + xbox_GetMemoryOffset()),
@@ -404,7 +429,9 @@ static bool heapMem32(uint32_t va, uint32_t* out)
  * address fails instead of faulting the heartbeat thread. */
 static bool heapMem8(uint32_t va, uint8_t* out)
 {
-    if (va < 1 || (size_t)va + 1 > xbox_GetMappedSize())
+    if (va < 1 ||
+        ((size_t)va + 1 > xbox_GetMappedSize() &&
+         !heapMemInContig(va, 1)))
         return false;
     memcpy(out, reinterpret_cast<const void*>(
                     static_cast<uintptr_t>(va) + xbox_GetMemoryOffset()),
@@ -414,7 +441,9 @@ static bool heapMem8(uint32_t va, uint8_t* out)
 
 static bool heapMem32Write(uint32_t va, uint32_t value)
 {
-    if (va < 4 || (size_t)va + 4 > xbox_GetMappedSize())
+    if (va < 4 ||
+        ((size_t)va + 4 > xbox_GetMappedSize() &&
+         !heapMemInContig(va, 4)))
         return false;
     *reinterpret_cast<volatile uint32_t*>(
          static_cast<uintptr_t>(va) + xbox_GetMemoryOffset()) = value;
@@ -763,9 +792,14 @@ static void (*g_1d0ea0_real_fn)(void) = nullptr;
 static unsigned g_1d0ea0_calls_logged = 0;
 static unsigned g_1d0ea0_skips_logged = 0;
 static unsigned g_1d0ea0_skips_total = 0;
+/* Round 19: total calls (not just the first 8 logged) -- the
+ * heartbeat's [BF900] diagnostic reports the call/skip totals as an
+ * iteration-rate proxy for the sub_000BF900 loop. */
+static unsigned g_1d0ea0_calls_total = 0;
 
 extern "C" void moh_1d0ea0_entry_hook(void)
 {
+    ++g_1d0ea0_calls_total;
     const uint32_t esp = g_esp;
     uint32_t a3 = 0, a2 = 0, a1 = 0, ret = 0;
     const bool argsOk = heapMem32(esp + 4u, &a3) &&
@@ -978,6 +1012,310 @@ static bool moh_1d0ea0_hook_install(void)
     return true;
 }
 
+/* Round 19: shared PLT/GOT installer, factored out of the round 16/18
+ * installers (which stay untouched -- proven code). Installs `hookAddr`
+ * as the JUMP_SLOT target for `symbol` in the loaded .so and returns
+ * the real function pointer, or nullptr (logging the reason with the
+ * tag). Same mechanics as moh_57d0_hook_install: parse PT_DYNAMIC
+ * (no section headers, works stripped), find the slot by symbol name,
+ * write it (mprotect only when the page is read-only), verify the
+ * write stuck. */
+static void* moh_install_got_hook(const char* tag, const char* symbol,
+                                  uintptr_t hookAddr)
+{
+    dlerror();
+    void* real = dlsym(RTLD_DEFAULT, symbol);
+    if (!real) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: dlsym(%s) failed",
+                 tag, symbol);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    Dl_info info{};
+    if (!dladdr(real, &info) || !info.dli_fbase) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: dladdr failed", tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const uintptr_t base = (uintptr_t)info.dli_fbase;
+    const Elf64_Ehdr* ehdr =
+        reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: not a 64-bit LE ELF",
+                 tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const Elf64_Phdr* phdrs =
+        reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+    const Elf64_Phdr* dynPh = nullptr;
+    const Elf64_Phdr* firstLoad = nullptr;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && !firstLoad)
+            firstLoad = &phdrs[i];
+        if (phdrs[i].p_type == PT_DYNAMIC) dynPh = &phdrs[i];
+    }
+    if (!dynPh || !firstLoad || firstLoad->p_vaddr != 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: no PT_DYNAMIC or"
+                 " first LOAD vaddr != 0",
+                 tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const Elf64_Dyn* dyn =
+        reinterpret_cast<const Elf64_Dyn*>(base + dynPh->p_vaddr);
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, pltrelsz = 0,
+              pltrel = 0;
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_STRTAB: strtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_JMPREL: jmprel = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_PLTRELSZ:
+                pltrelsz = (uintptr_t)d->d_un.d_val; break;
+            case DT_PLTREL: pltrel = (uintptr_t)d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || !pltrelsz ||
+        pltrel != DT_RELA) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: missing"
+                 " DT_JMPREL/DT_SYMTAB/DT_STRTAB or PLTREL != RELA",
+                 tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const Elf64_Sym* syms =
+        reinterpret_cast<const Elf64_Sym*>(base + symtab);
+    const char* strs = reinterpret_cast<const char*>(base + strtab);
+    const Elf64_Rela* rels =
+        reinterpret_cast<const Elf64_Rela*>(base + jmprel);
+    const size_t nrel = pltrelsz / sizeof(Elf64_Rela);
+    uintptr_t gotSlot = 0;
+    for (size_t i = 0; i < nrel; ++i) {
+        if (ELF64_R_TYPE(rels[i].r_info) != R_AARCH64_JUMP_SLOT)
+            continue;
+        const uint32_t si = ELF64_R_SYM(rels[i].r_info);
+        if (strcmp(strs + syms[si].st_name, symbol) == 0) {
+            gotSlot = base + rels[i].r_offset;
+            break;
+        }
+    }
+    if (!gotSlot) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: no JUMP_SLOT for %s",
+                 tag, symbol);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const uintptr_t oldVal =
+        *reinterpret_cast<volatile uintptr_t*>(gotSlot);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: bad page size", tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    const uintptr_t ps = (uintptr_t)pageSize;
+    const uintptr_t firstPage = gotSlot & ~(ps - 1);
+    const uintptr_t lastPage =
+        (gotSlot + sizeof(uintptr_t) - 1) & ~(ps - 1);
+    bool needMprotect = true;
+    int origProt = PROT_READ;
+    {
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps) {
+            char mline[512];
+            while (fgets(mline, sizeof(mline), maps)) {
+                unsigned long lo = 0, hi = 0;
+                char perms[8] = {0};
+                if (sscanf(mline, "%lx-%lx %7s", &lo, &hi,
+                           perms) == 3 &&
+                    gotSlot >= (uintptr_t)lo &&
+                    gotSlot < (uintptr_t)hi) {
+                    needMprotect = (strchr(perms, 'w') == nullptr);
+                    origProt = 0;
+                    if (strchr(perms, 'r')) origProt |= PROT_READ;
+                    if (strchr(perms, 'w')) origProt |= PROT_WRITE;
+                    if (strchr(perms, 'x')) origProt |= PROT_EXEC;
+                    break;
+                }
+            }
+            fclose(maps);
+        }
+    }
+    uintptr_t changedUpTo = firstPage;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= lastPage; p += ps) {
+            if (mprotect(reinterpret_cast<void*>(p), ps,
+                         PROT_READ | PROT_WRITE) != 0) {
+                for (uintptr_t q = firstPage; q < p; q += ps)
+                    (void)mprotect(reinterpret_cast<void*>(q), ps,
+                                   origProt);
+                char line[192];
+                snprintf(line, sizeof(line),
+                         "[%s] entry hook NOT installed:"
+                         " mprotect RW failed",
+                         tag);
+                appendRuntimeLog(line);
+                return nullptr;
+            }
+            changedUpTo = p;
+        }
+    }
+    *reinterpret_cast<volatile uintptr_t*>(gotSlot) = hookAddr;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= changedUpTo; p += ps)
+            (void)mprotect(reinterpret_cast<void*>(p), ps, origProt);
+    }
+    if (*reinterpret_cast<volatile uintptr_t*>(gotSlot) != hookAddr) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed:"
+                 " GOT write did not stick",
+                 tag);
+        appendRuntimeLog(line);
+        return nullptr;
+    }
+    char line[256];
+    snprintf(line, sizeof(line),
+             "[%s] entry hook installed: GOT slot 0x%08lX"
+             " (was 0x%016lX) -> wrapper 0x%016lX",
+             tag, (unsigned long)(gotSlot - base),
+             (unsigned long)oldVal, (unsigned long)hookAddr);
+    appendRuntimeLog(line);
+    return real;
+}
+
+/* Round 19: cap for the sub_000BF900 vertex count (arg2, see the
+ * heartbeat). Default 65536 vertices -- far above any sane draw
+ * batch, so a count above it can only be a garbage count. 0 disables
+ * both the entry cap and the in-flight exit-write (diagnostic-only). */
+static uint32_t moh_bf900_max_count(void)
+{
+    static int cap = -1;
+    if (cap < 0) {
+        const char* v = getenv("RECOMP_BF900_MAX_COUNT");
+        cap = (v && *v) ? atoi(v) : 65536;
+        if (cap < 0) cap = 0;
+    }
+    return (uint32_t)cap;
+}
+
+extern "C" void sub_000BF900(void);
+
+/* Round 19: entry hook for sub_000BF900 (game_render) through the
+ * PLT/GOT, same mechanism as rounds 16/18 -- the generated code has
+ * no sub_000BF900_enter call site (no regeneration without the XBE),
+ * but every call reaches it through its R_AARCH64_JUMP_SLOT
+ * (verified in the local .so: GOT 0x3939768).
+ *
+ * WHY: the 14:44 log's new freeze (icall stuck at 13802 for 980 s,
+ * render_frames 641, game_frames 0) is a grind in this function's
+ * vertex loop (recomp_0005.c:64424-64541, loc_000BF970-000BFACB).
+ * The loop is counted: ebx = MEM32(ebp+0xC) (arg2, the vertex
+ * count), checked signed-<= 0 at entry (64404-64408, loc_000BF93B),
+ * then `esi += 0x18; ebx--; if (ebx != 0) goto loc_000BF970` at the
+ * back-edge (64541-64548). ebx is the TLS global g_ebx
+ * (recomp_types.h:1365: #define ebx g_ebx), loaded once before the
+ * loop; the body never uses ebx except the decrement, and neither
+ * callee clobbers it -- sub_001D0EA0 never touches ebx (verified
+ * recomp_0013.c:33727-33845) and sub_002BEC1D PUSHes/POPs it
+ * (recomp_0017.c:144784/144933). So the loop runs exactly arg2 times
+ * and a garbage arg2 in the billions grinds for thousands of seconds
+ * -- the same family as the round 13 garbage container count. The
+ * thread is proven to be cycling, not stuck in a callee: direct PC
+ * hits at the loop head (recomp_0005.c:64428) and the back-edge
+ * (64543), frameLRs inside the loop region, and the [1D0EA0] hook
+ * logging 8 ok calls with ret=0x000BFACB (the call site after the
+ * vertex append). icall_count is frozen because the loop makes only
+ * direct calls (RECOMP_ABI_CALL); the last icall attempts
+ * (0x00000000, then 0x6C000000) each failed RECOMP_ICALL_IS_CODE and
+ * were safely rejected once by RECOMP_ICALL_SAFE_AT (which records
+ * the target and increments icall_count per attempt -- so the frozen
+ * count proves no icall has been attempted since, and 0x6C000000 is
+ * a stale garbage vtable target from the pre-freeze phase, not the
+ * spin mechanism).
+ *
+ * THE CAP: at entry (guest esp = E, pointing at the guest return
+ * address) arg2 is [E+8] -- the prologue reads it as MEM32(ebp+0xC)
+ * with ebp = E-4 -- so the wrapper rewrites the stack slot before
+ * the prologue reads it, capping the CURRENT call's loop, not just
+ * the next one. A capped batch renders fewer vertices (missing
+ * triangles), never a corrupt stream. The in-flight exit-write in
+ * the heartbeat (below) unblocks a call already grinding.
+ * RECOMP_BF900_GUARD=0 skips the install. */
+static void (*g_bf900_real_fn)(void) = nullptr;
+static unsigned g_bf900_hook_calls_logged = 0;
+static bool g_bf900_hook_capped_logged = false;
+
+extern "C" void moh_bf900_entry_hook(void)
+{
+    const uint32_t cap = moh_bf900_max_count();
+    const uint32_t esp = g_esp;
+    uint32_t a1 = 0, a2 = 0, a3 = 0, ret = 0;
+    const bool argsOk = heapMem32(esp + 4u, &a1) &&
+                        heapMem32(esp + 8u, &a2) &&
+                        heapMem32(esp + 0xCu, &a3);
+    (void)heapMem32(esp, &ret);
+    if (g_bf900_hook_calls_logged < 8) {
+        ++g_bf900_hook_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[BF900] entry hook call #%u a1=0x%08X a2=0x%08X"
+                 " a3=0x%08X ret=0x%08X (%s)",
+                 g_bf900_hook_calls_logged, a1, a2, a3, ret,
+                 !argsOk ? "args-unreadable"
+                         : (cap != 0 && a2 > cap ? "over-cap" : "ok"));
+        appendRuntimeLog(line);
+    }
+    if (cap != 0 && argsOk && a2 > cap &&
+        heapMem32Write(esp + 8u, cap) && !g_bf900_hook_capped_logged) {
+        g_bf900_hook_capped_logged = true;
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[BF900] entry hook capped count 0x%08X -> 0x%08X"
+                 " (a1=0x%08X a3=0x%08X)",
+                 a2, cap, a1, a3);
+        appendRuntimeLog(line);
+    }
+    if (g_bf900_real_fn) g_bf900_real_fn();
+}
+
+static bool moh_bf900_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_BF900_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[BF900] entry hook skipped"
+                         " (RECOMP_BF900_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "BF900", "sub_000BF900",
+        (uintptr_t)&moh_bf900_entry_hook);
+    if (!real) return false;
+    g_bf900_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -1023,6 +1361,11 @@ void heartbeatThreadMain() {
     bool inflightNoFrameLogged = false;
     bool inflightCapped = false;
     bool inflightExitLogged = false;
+    /* Round 19: same once-per-freeze log guards for the sub_000BF900
+     * exit-write below (the WRITE itself repeats every frozen beat,
+     * like round 17's -- only the log lines are once). */
+    bool bf900DiagLogged = false;
+    bool bf900ExitLogged = false;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
@@ -1914,6 +2257,85 @@ void heartbeatThreadMain() {
                     }
             }
         }
+        /* Round 19: sub_000BF900 vertex-loop exit-write. The 14:44
+         * log freezes at icall 13802 with the sampler naming
+         * sub_00137950+0x2A1C (the BF900 call site, recomp_0008.c:
+         * 90825-90830) in 86/100 samples and sub_000BF900's loop
+         * region in the rest -- the thread cycles BF900's counted
+         * loop (recomp_0005.c:64424-64541) over a garbage arg2. The
+         * loop counter is the TLS global g_ebx (loaded once from
+         * arg2 = MEM32(ebp+0xC); the body never uses ebx except the
+         * back-edge `ebx--; if (ebx != 0) goto loop`), so writing 1
+         * to the render thread's g_ebx (through the captured
+         * g_hb_ebx pointer, same hand-over as the heartbeat's esp
+         * reads) lets the current iteration finish and exits at the
+         * back-edge (1-- -> 0). Safe: ebx is not read anywhere else
+         * in the loop body, and the epilogue restores esp from ebp
+         * (`esp = ebp`, line 64562), so the trashed guest esp the
+         * 14:44 log shows (0x00000004/0x00000008/0xFFFFFFF8) -- the
+         * same trash the 8 all-zero [1D0EA0] SKIP calls read their
+         * args from -- self-heals on return; the skip path's
+         * g_esp += 16 only ever touches g_esp, never ebx, and is
+         * discarded by that same epilogue. RACE: the render thread's
+         * ebx-- is a load/modify/store, so a write landing between
+         * its load and store is lost -- the write therefore repeats
+         * on EVERY frozen beat while the sampler names the BF900
+         * subtree (only the log line is once). If the thread is
+         * inside sub_002BEC1D when a beat fires, that callee's POP
+         * restores the old ebx on return and the write is undone --
+         * retried next beat. If the thread is in sub_00137950's tail
+         * (a few instructions after BF900 returns), ebx is only a
+         * flag byte there (LO8(ebx) != 0 skips two vtable icalls) --
+         * setting it to 1 skips those two calls once, a bounded
+         * side effect against an infinite freeze; the tail is a
+         * negligible fraction of the samples. Same double gate as
+         * the 57D0 exit-write (frozen 6 s + sampler names the
+         * subtree); RECOMP_BF900_MAX_COUNT=0 disables the write
+         * (diagnostic-only). The [BF900] diagnostic line names the
+         * live counter, the original arg2 and the 1D0EA0 call/skip
+         * totals, so the next log discriminates a huge count (grind)
+         * from a stuck callee (ebx small and not advancing). */
+        if (frozenSamples >= 3 &&
+            (strcmp(sampleFunc, "sub_000BF900") == 0 ||
+             strcmp(sampleFunc, "sub_00137950") == 0 ||
+             strcmp(sampleFunc, "sub_001D0EA0") == 0)) {
+            const uint32_t cap = moh_bf900_max_count();
+            if (cap != 0 && g_hb_ebx) {
+                const uint32_t ebx = *g_hb_ebx;
+                if (!bf900DiagLogged) {
+                    uint32_t arg2 = 0;
+                    bool arg2Ok = false;
+                    if (g_hb_ebp) {
+                        const uint32_t ebp = *g_hb_ebp;
+                        const uint32_t stackLo = g_xbox_stack_base;
+                        const uint32_t stackHi =
+                            g_xbox_stack_base + g_xbox_stack_size;
+                        if (ebp >= stackLo + 8 &&
+                            ebp + 0x14 <= stackHi)
+                            arg2Ok = heapMem32(ebp + 0xCu, &arg2);
+                    }
+                    char dline[256];
+                    snprintf(dline, sizeof(dline),
+                             "[BF900] frozen ebx=0x%08X arg2=%s0x%08X"
+                             " (1D0EA0 calls=%u skips=%u)",
+                             ebx, arg2Ok ? "" : "?",
+                             arg2, g_1d0ea0_calls_total,
+                             g_1d0ea0_skips_total);
+                    appendRuntimeLog(dline);
+                    bf900DiagLogged = true;
+                }
+                *g_hb_ebx = 1;
+                if (!bf900ExitLogged) {
+                    char wline[192];
+                    snprintf(wline, sizeof(wline),
+                             "[BF900] in-flight exit written"
+                             " ebx=0x%08X -> 1",
+                             ebx);
+                    appendRuntimeLog(wline);
+                    bf900ExitLogged = true;
+                }
+            }
+        }
         /* Round 8: audit the heap on EVERY heartbeat beat, not only
          * while frozen -- the 16:57 log's bin-26 corruption was only
          * found after the freeze, so nothing bracketed WHEN it
@@ -1940,11 +2362,39 @@ void heartbeatThreadMain() {
          * (header words zero), zeroed after init (valid signature,
          * zeroed lists), or wrong heap base (garbage throughout).
          * heapBase is the blocked CS minus 0x580 (the heap lock lives
-         * at heap+0x580); audits only run once a block has named it. */
+         * at heap+0x580); audits only run once a block has named it.
+         * Round 19: heapBase is only a heap when blocked_cs IS the
+         * heap lock. The 14:44 log's "[HEAP] bin 0 first flink out
+         * of range ... (+127 more corrupt bins)" is a FALSE positive:
+         * blocked_cs had moved to 0x00382804 (a
+         * KeWaitForMultipleObjects lock, not the heap lock), so
+         * heapBase 0x00382284 is not a heap at all and its "bins"
+         * are whatever bytes happen to be there. Only audit a base
+         * whose bin-0 head is self-consistent (empty bin points at
+         * itself, or a node inside the heap); cache the first
+         * accepted base and audit only it afterwards, so a later
+         * blocked_cs on a different lock cannot re-point the
+         * auditor at a random object. (Trade-off: a genuine second
+         * CRT heap later in the boot would be skipped -- none has
+         * ever been observed; the CRT heap is 0x00F81090 in every
+         * log so far.) */
+        auto heapBasePlausible = [](uint32_t heapBase) -> bool {
+            static uint32_t knownHeapBase = 0;
+            if (knownHeapBase != 0)
+                return heapBase == knownHeapBase;
+            uint32_t bin0 = 0;
+            if (!heapMem32(heapBase + 0x180u, &bin0))
+                return false;
+            if (bin0 != heapBase + 0x180u &&
+                !(bin0 >= heapBase && bin0 < heapBase + 0x10000u))
+                return false;
+            knownHeapBase = heapBase;
+            return true;
+        };
         {
             const uint32_t heapBase = g_moh_blocked_cs_va
                 ? g_moh_blocked_cs_va - 0x580u : 0;
-            if (heapBase) {
+            if (heapBase && heapBasePlausible(heapBase)) {
                 const uint32_t mapped =
                     (uint32_t)xbox_GetMappedSize();
                 /* One confirmed-change logger shared by both audits. */
@@ -2842,6 +3292,11 @@ void initializeXboxRuntimeLocked() {
      * install only logs; the game then crashes as before on the bad
      * pointer. */
     moh_1d0ea0_hook_install();
+    /* Round 19: install the sub_000BF900 entry hook (PLT/GOT
+     * redirect) -- see moh_bf900_hook_install above. A failed
+     * install only logs; the in-flight exit-write in the heartbeat
+     * remains as the fallback for a call already grinding. */
+    moh_bf900_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

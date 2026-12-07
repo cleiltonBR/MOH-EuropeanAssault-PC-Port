@@ -3056,3 +3056,163 @@ digs there. The exit-write fixed the symptom regardless.
    faulting function if it crashes again.
 5. `[57D0] entry hook call #N ... ret=0x...` — the ret address
    resolves the hook-Q mystery (see above).
+
+## Round 19 — new freeze in sub_000BF900's vertex loop (14:44 log, 1013 s in background)
+
+### What the log proves
+
+- **Background mode works.** 1013 s run, surface loss at ~t=620 s
+  ("Renderer: surface loss reported; detach queued") with reattaches
+  queued, NO "Runtime: shutdown requested", NO crash, NO exit records.
+  The game kept its state across backgrounding (icall_count preserved
+  at 13802). First 1000 s+ run.
+- **The round 17 exit-write fired again** (`[57D0] in-flight exit
+  written ... counter=0x84C13E41 -> 0xFFFFFFFF`), worker #5 spawned,
+  `D:\data\game.xml` / `version.xml` / `game.cfg` / `START.XSH`
+  opened, then icall went 2785 -> 13800 -> 13802 and FROZE there
+  from t≈+33 s to t=+1013 s (101 heartbeats at 13802).
+  `render_frames` stayed 641 the whole run; `game_frames=0`.
+- **57D0 hook-Q mystery — RESOLVED.** `[57D0] entry hook call #1
+  Q=0x83978900 next=0x00000000 bound=0x00000000 ret=0x001C5D4D
+  (read-failed)` — ret=0x001C5D4D IS the real call site in
+  `sub_001C58E0`, so the hook saw the real Q; "read-failed" means
+  `heapMem32` could not read `MEM32(Q)` at 0x83978900. That address
+  is in the **contiguous window** (0x80000000-0x83FFFFFF,
+  `MmAllocateContiguousMemory` blocks — same 0x839xxxxx family as
+  the heap CS lock 0x83912EF0 and the old `alloc_heap` 0x839EC6C0),
+  and `heapMem32`'s range check only allowed base RAM
+  (`va < xbox_GetMappedSize()` = 64 MB). The window is mapped at
+  the SAME host offset (`xbox_memory_layout.c`: `contig_native =
+  XBOX_CONTIG_BASE + g_memory_offset`), so `va + offset` already
+  reaches it — only the check was wrong. Fixed in round 19 (see
+  below); the hook will now log the real next/bound.
+- **The 1D0EA0 -1 poison did NOT recur.** 8 ok calls (valid stack
+  args a3=0x00F7F660...0x00F7F530, ret=0x000BFACB), then exactly 8
+  SKIP lines with a3=a2=a1=0x00000000 ret=0x00000000, then no more
+  `[1D0EA0]` lines (both log caps reached at 8). The all-zero SKIPs
+  are the guard firing on the render thread with a trashed guest
+  esp (see below): with g_esp ≈ 0, the hook reads args from guest
+  addresses 0/4/8/12, which are zero. The skip path's `g_esp += 16`
+  is safe here: it only ever touches g_esp, and BF900's epilogue
+  restores esp from ebp (`esp = ebp`, recomp_0005.c:64562), so any
+  drift is discarded on return; the epilogue also self-heals the
+  trashed esp itself.
+- **Heartbeat esp is the live render-thread g_esp** (read through
+  the captured `g_hb_esp` pointer, `native_entry.cpp`), not a stale
+  value: esp=0x00000004 / 0x00000008 / 0xFFFFFFF8 during the freeze
+  are push/pop steps around zero (PUSH32 = esp-4, POP32 = esp+4),
+  i.e. the guest stack pointer really is trashed to ≈ 0 and the
+  thread keeps pushing/popping at guest addresses 0-0x100 (mapped
+  zero page). The writer of the trash is **not proven statically**
+  (candidates examined: the 1D0EA0 skip path is balanced on a genuine
+  call; the 57D0 exit-write wrote once to a dead stack slot before
+  the unblock, while esp was healthy afterwards; the surface detach
+  is only queued, never processed, while the guest never presents).
+  The trash does not need its own fix: BF900's epilogue restores esp
+  from ebp, so exiting the loop fixes it.
+- **The heap auditor's "+127 corrupt bins" is a FALSE positive.**
+  `blocked_cs` had moved to 0x00382804 (a
+  `KeWaitForMultipleObjects` lock), so the derived heap base
+  0x00382284 is not a heap. Gated in round 19 (see below).
+
+### The spin: sub_000BF900's vertex loop over a garbage count
+
+86 of 100 `[SAMPLE]` lines name `sub_00137950+0x2A1C` (file offset
+0x19D8E34; .so shift measured via `sub_001C57D0` is +0x20, so
+shift-corrected it is recomp_0008.c:90825, the return site just
+after `PUSH32(esp, 0x00137EE8); RECOMP_ABI_CALL(0x000BF900,
+sub_000BF900)` at lines 90827-90830). The rest name
+`sub_000BF900` at host offsets 0x6E0-0x1C38, with direct PC hits
+at the loop head (recomp_0005.c:64428) and the back-edge (64543).
+The thread cycles BF900's loop (loc_000BF970-000BFACB,
+recomp_0005.c:64424-64541):
+
+- `ebx = MEM32(ebp+0xC)` (arg2, the vertex count), checked
+  signed-<= 0 at entry (64404-64408, loc_000BF93B);
+- body builds one vertex on the stack, calls `sub_002BEC1D`
+  (conditionally, twice) and `sub_001D0EA0` (the vertex append);
+- back-edge `esi += 0x18; ebx--; if (ebx != 0) goto loc_000BF970`
+  (64541-64548).
+
+`ebx` is the TLS global `g_ebx` (recomp_types.h:1365), loaded once
+before the loop; the body never uses it except the decrement, and
+neither callee clobbers it (`sub_001D0EA0` never touches ebx,
+recomp_0013.c:33727-33845; `sub_002BEC1D` PUSHes/POPs it,
+recomp_0017.c:144784/144933). So the loop runs exactly arg2 times
+and a garbage arg2 in the billions grinds for thousands of seconds
+— the same family as the round 13 garbage container count.
+`icall_count` is frozen because the loop makes only direct calls
+(`RECOMP_ABI_CALL`); the heartbeat's `blocked_caller=0x001EFE55` /
+ord 158 is STALE (pre-freeze kernel call) — trust the sampler.
+
+`last_icall=0x6C000000` is a stale garbage vtable target, not the
+spin: `RECOMP_ICALL_SAFE_AT` records the target and increments
+`icall_count` per attempt even when the target fails
+`RECOMP_ICALL_IS_CODE` (then it restores esp and sets eax=0), and
+the count went 13800 -> 13802 across the two failing attempts
+(target 0, then 0x6C000000) and never moved again — so no icall has
+been attempted since, and the thread is in pure guest code. The
+two failures are consistent with `sub_00137950`'s tail icalls
+(`_icall_target = MEM32(edx + 0x28)` / `MEM32(edx + 8)`,
+recomp_0008.c:90837-90844) reading a garbage vtable; the exact slot
+is not needed for the fix.
+
+### Fix
+
+- **Entry hook** `moh_bf900_entry_hook` (PLT/GOT redirect via the
+  new shared installer `moh_install_got_hook`, factored from the
+  round 16/18 installers which stay untouched; JUMP_SLOT for
+  `sub_000BF900` verified in the local `.so`, GOT 0x3939768). At
+  entry (guest esp = E) arg2 is `[E+8]` — the prologue reads it as
+  `MEM32(ebp+0xC)` with ebp = E-4 — so the wrapper rewrites the
+  stack slot before the prologue reads it, capping the CURRENT
+  call's loop. Cap `RECOMP_BF900_MAX_COUNT` (default 65536, 0
+  disables both the cap and the exit-write). First 8 calls log
+  a1/a2/a3/ret. `RECOMP_BF900_GUARD=0` skips the install.
+- **In-flight exit-write** in the heartbeat: when frozen and the
+  sampler names `sub_000BF900` / `sub_00137950` /
+  `sub_001D0EA0`, write 1 to the render thread's `g_ebx` through
+  the captured `g_hb_ebx` pointer, so the loop exits at the next
+  back-edge (1-- -> 0). Repeated every frozen beat (the render
+  thread's `ebx--` can race the write; a beat inside
+  `sub_002BEC1D` is undone by its POP and retried). If the thread
+  is in `sub_00137950`'s tail when a beat fires, ebx is only a
+  flag byte there (LO8(ebx) != 0 skips two vtable icalls) — setting
+  it to 1 skips those two calls once, a bounded side effect
+  against an infinite freeze. A `[BF900] frozen ebx=... arg2=...
+  (1D0EA0 calls=N skips=M)` line (once per freeze) names the live
+  counter, the original arg2 and the hook totals.
+- **`sub_000BF900_enter`** added to `source/mygame/src/
+  recomp_manual.c` and `android/app/src/main/cpp/
+  recomp_android_game_hooks.c` (same cap) for the next
+  regeneration.
+- **Contig-aware `heapMem32`/`heapMem8`/`heapMem32Write`**: the
+  range check now also accepts the contiguous window
+  (0x80000000-0x83FFFFFF), same check as `fence_readable()` and
+  `moh_guest_dword_readable()`. This repairs the 57D0 hook's Q
+  read and the 1D0EA0 guard's validation for contig pointers.
+  RAM mirrors (0x04000000-0x73FFFFFF) are still rejected: a
+  mirror view that failed to map would fault the calling thread.
+- **Heap-audit gate**: a derived heap base is audited only if its
+  bin-0 head is self-consistent (empty bin points at itself, or a
+  node inside the heap); the first accepted base is cached and
+  only it is audited afterwards.
+
+### What the next log should show
+
+1. `[BF900] entry hook installed: GOT slot 0x... (was ...) ->
+   wrapper ...` — the hook is in.
+2. `[BF900] entry hook call #1 a1=0x... a2=0x... a3=0x...
+   ret=0x... (ok|over-cap)` — the live vertex counts; an
+   `over-cap` line names the garbage count.
+3. `[BF900] frozen ebx=0x... arg2=0x... (1D0EA0 calls=N skips=M)`
+   and `[BF900] in-flight exit written ebx=0x... -> 1` — the
+   exit-write firing on the grinding call.
+4. `[57D0] entry hook call #1 Q=0x83978900 next=0x... bound=0x...
+   ret=0x001C5D4D (ok|over-cap)` — the Q read now succeeds through
+   the contig window; no more `read-failed`.
+5. `icall_count` past 13802, `D3D/NV2A synchronization installed`,
+   `game_frames > 0` if the boot advances; or the next spinning
+   function if it freezes again.
+6. No `[HEAP] ... (+127 more corrupt bins)` line for a non-heap
+   base.
