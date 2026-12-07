@@ -388,6 +388,45 @@ static bool heapMem32(uint32_t va, uint32_t* out)
     return true;
 }
 
+/* Round 13: byte read (the container flag at Q+0xC) and the single
+ * aligned 32-bit write used to cap a container's loop bound (Q+0x10).
+ * Both go through the same mapped-range check as heapMem32; a bad
+ * address fails instead of faulting the heartbeat thread. */
+static bool heapMem8(uint32_t va, uint8_t* out)
+{
+    if (va < 1 || (size_t)va + 1 > xbox_GetMappedSize())
+        return false;
+    memcpy(out, reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(va) + xbox_GetMemoryOffset()),
+           sizeof(*out));
+    return true;
+}
+
+static bool heapMem32Write(uint32_t va, uint32_t value)
+{
+    if (va < 4 || (size_t)va + 4 > xbox_GetMappedSize())
+        return false;
+    *reinterpret_cast<volatile uint32_t*>(
+         static_cast<uintptr_t>(va) + xbox_GetMemoryOffset()) = value;
+    return true;
+}
+
+/* Round 13: cap for the sub_001C57D0 container count (Q+0x10, see the
+ * heartbeat). Default 65536 entries -- far above any sane resource
+ * container (the game indexes a string table of a few hundred entries
+ * at most), so a bound above it can only be a garbage count from a
+ * mis-parsed record. 0 disables the cap (diagnostic-only mode). */
+static uint32_t moh_57d0_max_count(void)
+{
+    static int cap = -1;
+    if (cap < 0) {
+        const char* v = getenv("RECOMP_57D0_MAX_COUNT");
+        cap = (v && *v) ? atoi(v) : 65536;
+        if (cap < 0) cap = 0;
+    }
+    return (uint32_t)cap;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -407,6 +446,17 @@ void heartbeatThreadMain() {
     uint32_t lastSeenIcall = 0;
     uint32_t lastSeenCaller = 0;
     uint32_t lastSeenCs = 0;
+    /* Round 13: name of the guest function the PC sampler last resolved
+     * the render thread to be spinning in (frameLR first, x30 fallback),
+     * written by logSample below. The heartbeat uses it as ground truth
+     * for WHERE the thread is -- the stale blocked_caller/alloc_* fields
+     * are no longer trusted for that (09:38 log: blocked_caller still
+     * named the allocator while the thread was spinning in
+     * sub_001C57D0). Empty until the first sample lands. */
+    char sampleFunc[64] = {0};
+    /* Round 13: whether the container list walk below has logged its
+     * first snapshot. */
+    bool reported57d0 = false;
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
@@ -480,10 +530,20 @@ void heartbeatThreadMain() {
          * heap (0x00F81090) and what this malloc asked for -- the
          * zero-fill hypothesis stands or falls on alloc_flags bit 8.
          * EBP is trusted only inside the guest stack; anything else
-         * leaves the suffix empty. */
+         * leaves the suffix empty.
+         * Round 13 CORRECTS round 12: the 09:38 log proved this gate
+         * was wrong -- blocked_caller is STALE (it still named
+         * 0x001F32CB inside the allocator while the sampler proved
+         * the thread had left it and was spinning in sub_001C57D0),
+         * so the gate published caller-loop garbage as alloc_heap
+         * (alternating 0x839EC6C0/0x00000000). The gate is now the
+         * sampler's last resolved function: the fields are published
+         * only while a sample actually names sub_001F2CC5. Before the
+         * first sample (or with RECOMP_PC_SAMPLE=0) the suffix is
+         * omitted -- honest, because the location is unknowable
+         * then. */
         char allocInfo[128] = {0};
-        if (g_moh_blocked_caller >= 0x001F2CC5u &&
-            g_moh_blocked_caller < 0x001F342Du && g_hb_ebp && g_hb_ebx) {
+        if (strcmp(sampleFunc, "sub_001F2CC5") == 0 && g_hb_ebp && g_hb_ebx) {
             const uint32_t ebp = *g_hb_ebp;
             const uint32_t stackLo = g_xbox_stack_base;
             const uint32_t stackHi = g_xbox_stack_base + g_xbox_stack_size;
@@ -637,7 +697,7 @@ void heartbeatThreadMain() {
                  * names the spinning guest function. Both addresses
                  * carry their file offset so they resolve offline with
                  * llvm-addr2line to a recomp_*.c line and x86 loc_. */
-                auto logSample = [](uintptr_t pc, uintptr_t sp,
+                auto logSample = [&sampleFunc](uintptr_t pc, uintptr_t sp,
                                     uintptr_t lr, uintptr_t fp,
                                     uintptr_t frameLr, const char* via) {
                     Dl_info info{};
@@ -666,6 +726,21 @@ void heartbeatThreadMain() {
                     const bool lrResolves =
                         lr != 0 && dladdr((const void*)lr, &lrInfo);
                     const bool hasLr = lrResolves && lrInfo.dli_sname;
+                    /* Round 13: remember the resolved caller so the
+                     * heartbeat can gate on the thread's real
+                     * location (alloc_* fields, container walk below)
+                     * instead of the stale blocked_caller. Only a
+                     * resolved symbol overwrites it; an INVALID sample
+                     * keeps the last known function. */
+                    if (hasFrameLr) {
+                        strncpy(sampleFunc, flInfo.dli_sname,
+                                sizeof(sampleFunc) - 1);
+                        sampleFunc[sizeof(sampleFunc) - 1] = '\0';
+                    } else if (hasLr) {
+                        strncpy(sampleFunc, lrInfo.dli_sname,
+                                sizeof(sampleFunc) - 1);
+                        sampleFunc[sizeof(sampleFunc) - 1] = '\0';
+                    }
                     char sample[1024];
                     char caller[384];
                     if (hasFrameLr) {
@@ -843,6 +918,97 @@ void heartbeatThreadMain() {
                     appendRuntimeLog("[SAMPLE] render thread PC sample"
                                      " missed (no signal delivery, no"
                                      " TID for ptrace fallback)");
+                }
+            }
+        }
+        /* Round 13: walk and cap the sub_001C57D0 container list while
+         * the sampler proves the thread spins there. THE SPIN (09:38
+         * log, round 12 sampler): frameLR names sub_001C58E0
+         * (recomp_0013.c:6089, return after its call to sub_001C57D0)
+         * and sub_001C57D0 (recomp_0013.c:5306, return after its call
+         * to sub_001C5360) -- the thread oscillates between
+         * sub_001C57D0 and sub_001C5360. sub_001C57D0's loop 1
+         * (loc_001C5800, recomp_0013.c:5274) is bounded by ebp =
+         * MEM32(Q+0x10) of a 0x430-byte container Q (list head global
+         * 0x5286A8, [0]=next, [4]=prev, [0xC]=done flag, [0x10]=entry
+         * count); loop 2 (loc_001C5857, line 5353) re-reads the same
+         * count. Q+0x10 is set in sub_001C4C40 (loc_001C4D9A, line
+         * 3210) as (MEM32(record-4)+15)>>4 -- ceil(record_size/16)
+         * from a size field of the parsed resource record -- so a
+         * mis-parsed record hands the loop a garbage count in the
+         * millions and the loop grinds for minutes in recompiled
+         * code (it does terminate: edi++ toward the bound; this is a
+         * grind, not a deadlock). The count's provenance (which
+         * record, which file) is still unknown -- this walk logs the
+         * live bounds so the next log names them.
+         * THE CAP: every listed container's bound above
+         * RECOMP_57D0_MAX_COUNT (default 65536) is rewritten to the
+         * cap in place. Safe by construction: (1) a container is
+         * linked only at the END of sub_001C4C40 (loc_001C509D), so
+         * its parse is complete and +0x10 is never read as a pointer
+         * afterwards -- its only later readers are the loop bound
+         * (57D0) and the per-call bounds check (5360); (2) the
+         * allocations sized by the count (Q+0x420 = count*4,
+         * Q+0x424 = count, loc_001C4FA9) already happened inside
+         * sub_001C4C40, before listing, so the cap cannot shrink a
+         * live allocation; (3) the CURRENT call's loops use
+         * register/stack copies of the bound (ebp for loop 1,
+         * [esp+0x10] for loop 2), so the patch does not disturb the
+         * in-flight iteration -- it takes effect on the NEXT
+         * container (read at entry) and makes out-of-range
+         * sub_001C5360 calls early-return for the current one; the
+         * current call still finishes on its own. A single aligned
+         * 32-bit store is atomic on AArch64 and the list is stable
+         * while the render thread spins (no mutation mid-spin), so
+         * the walk cannot race the game. Gated twice: only while
+         * frozen (6 s no progress) AND only while the sampler names
+         * 57D0/5360 -- a normal fast pass never reaches here, and a
+         * sane bound (< cap) is never rewritten. */
+        if (frozenSamples >= 3 &&
+            (strcmp(sampleFunc, "sub_001C57D0") == 0 ||
+             strcmp(sampleFunc, "sub_001C5360") == 0)) {
+            const uint32_t k57d0ListHead = 0x005286A8u;
+            const uint32_t cap = moh_57d0_max_count();
+            uint32_t head = 0;
+            if (heapMem32(k57d0ListHead, &head) && head != 0) {
+                const bool logThis = !reported57d0;
+                char line[512];
+                int off = 0;
+                int n = 0;
+                uint32_t node = head;
+                if (logThis)
+                    off += snprintf(line + off, sizeof(line) - (size_t)off,
+                                    "[57D0] containers:");
+                for (int step = 0; step < 64 && node != 0; ++step) {
+                    uint32_t next = 0, bound = 0;
+                    uint8_t flag = 0;
+                    if (!heapMem32(node, &next) ||
+                        !heapMem32(node + 0x10u, &bound) ||
+                        !heapMem8(node + 0xCu, &flag))
+                        break;
+                    if (logThis)
+                        off += snprintf(
+                            line + off, sizeof(line) - (size_t)off,
+                            " [node=0x%08X bound=0x%08X flag=%u]",
+                            node, bound, (unsigned)flag);
+                    if (cap != 0 && bound > cap &&
+                        heapMem32Write(node + 0x10u, cap)) {
+                        char capLine[192];
+                        snprintf(capLine, sizeof(capLine),
+                                 "[57D0] bound capped node=0x%08X"
+                                 " 0x%08X -> 0x%08X"
+                                 " (RECOMP_57D0_MAX_COUNT=%u)",
+                                 node, bound, cap, cap);
+                        appendRuntimeLog(capLine);
+                    }
+                    ++n;
+                    node = next;
+                }
+                if (logThis) {
+                    snprintf(line + off, sizeof(line) - (size_t)off,
+                             " (n=%d)", n);
+                    appendRuntimeLog(line);
+                    reported57d0 = true;
                 }
             }
         }

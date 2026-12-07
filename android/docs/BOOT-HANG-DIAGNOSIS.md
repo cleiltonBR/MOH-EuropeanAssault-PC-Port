@@ -2168,3 +2168,166 @@ Install the APK from the round-12 CI run, INICIAR JOGO, share via ZIP:
    this round alone**: round 12 repairs the sampler and adds the
    allocator evidence; the caller loop itself is named by the new
    `[SAMPLE]`, and its fix is the next round.
+
+## Round 13 (2026-12-07) — spin named: sub_001C57D0 loop over a garbage container count; bound capped
+
+### The 09:38 log (round-12 APK, run #283 attempt 4) — the sampler worked
+
+Freeze at the same post-Leave point as the 08:32 log, slightly further:
+`icall_count=2815` (was 2785), `cs_enters=455/cs_leaves=455` (balanced),
+`blocked_caller=0x001F32CB`, `blocked_ord=294` (RtlLeaveCriticalSection),
+`game_frames=0`, `render_frames=424`, no crash. `D:\eaglrm.o` opens again
+(`0x00000000`); still no `D:\data\game.cfg`/`version.xml`/`game.xml` —
+the game freezes before attempting them. `t:\$u\contentmeta.xbx` still
+`PATH_NOT_FOUND` (benign). Only 4 workers; tid=1009 now at
+`caller=0x001EFF94 ord=294` (Leave) with no wait.
+
+**`[SAMPLE]` frameLR names the spin (7 samples, 5 identical + 2 identical):**
+
+- `caller frameLR=0x0000007645DBB24C sub_001C58E0+0x4AFC (file offset
+  0x230F24C)` — addr2line vs the round-12 `.so`:
+  **recomp_0013.c:6089**, `loc_001C5D4D: MEM8(edi+0x2C)=1; POP32(esp,esi)`,
+  the return address just after `sub_001C58E0`'s call to `sub_001C57D0`
+  (line 6085). So at those samples the thread executes **inside
+  sub_001C57D0**, called from sub_001C58E0.
+- `caller frameLR=0x0000007645DB563C sub_001C57D0+0xC7C (file offset
+  0x230963C)` — addr2line: **recomp_0013.c:5306**, `loc_001C5864`, the
+  return address just after `sub_001C57D0`'s call to **sub_001C5360**
+  (line 5303). So at those samples the thread executes **inside
+  sub_001C5360**, called from sub_001C57D0.
+- `+0x4AFC`/`+0xC7C` are **host offsets inside the compiled `.so`
+  functions, NOT guest addresses** — do not treat them as guest
+  `0x001CA3DC`/`0x001C644C`. One last sample had PC file offset
+  `0x38A47EC` with no symbol (addr2line: `?? ??:0`); noted, not chased
+  unless it recurs.
+
+### (a) Which loop spins, and the exit condition that never fires
+
+The thread oscillates between `sub_001C57D0` and `sub_001C5360` — i.e.
+`sub_001C57D0` keeps calling `sub_001C5360` in a loop that never exits,
+OR `sub_001C5360` itself loops forever. Reading the generated code
+decides it: **`sub_001C5360` has no unbounded loop** (only a byte-scan
+`loc_001C53C0` that stops at a NUL, and a `0x7F` adjust); the spin is
+**`sub_001C57D0`'s loop 1**.
+
+- `sub_001C57D0` (`recomp_0013.c:5192`): `esi=ecx` (container O);
+  `eax=MEM32(esi)` (Q object, `O[0]`); `ebp=[esp+0x10]=MEM32(Q+0x10)`
+  (line 5225); **loop 1** `loc_001C5800` (line 5274): `edi=0..ebp-1`,
+  each iteration calls `sub_001C5360` (out at `esp+0x1C`), if the flag
+  byte `[esp+0x24]!=0` calls `sub_001D2C90` (hash lookup), if it returns
+  nonzero then `ebx++`; `edi++`, `cmp edi,ebp; jl loc_001C5800`
+  (lines 5320-5329). Exit: `edi == ebp`.
+- **Loop 2** `loc_001C5857` (line 5353) re-reads the same count
+  (`ecx=[esp+0x10]`, same `Q+0x10`) and repeats the same per-iteration
+  work, then stores `MEM32(esi+4)=edi` (line 5391).
+- `sub_001C5360` (`recomp_0013.c:4269`): if `Q==0` returns a zeroed
+  struct; else bounds-checks the index (`<0` or `>= MEM32(Q+0x10)` →
+  zeroed return, line 4379); else reads the entry (index*16 into the
+  table at `MEM32(Q+0x14)`), scans the name to its NUL (`loc_001C53C0`),
+  reads the type byte. No loop that can hang — **unless the NUL scan
+  runs off an unterminated string, which is a secondary candidate**.
+- `sub_001C58E0` (`recomp_0013.c:5394`, category `game_camera`) calls
+  `sub_001C57D0` once at its end (line 6085), after its own counted
+  outer loop over 0x28-byte entries (`loc_001C5940–5D06`, bound
+  `ZX16(MEM16(esi+0x30))`). It is called only from `sub_001C60A0`
+  (line 6661) and `sub_001C60F0` (line 6716) — constructors that zero
+  the object, set `[O+0x10]`/`[O+0x1C]`/`[O+0x14]`, call
+  `sub_001C4C40`, then call `sub_001C58E0`.
+
+**The exit condition that never fires is `edi == ebp` in loop 1 (and
+`eax == ecx` in loop 2), because `ebp = MEM32(Q+0x10)` — the container's
+entry count — is garbage-huge (millions).** The loop does terminate
+(`edi++` toward the bound); it is a grind, not a deadlock — which is
+why the registers change between beats while `icall_count` stays frozen
+(only one icall per container, after the loops).
+
+### (b) What supplies the bad count
+
+`Q+0x10` is set in `sub_001C4C40` at `loc_001C4D9A`
+(`recomp_0013.c:3210`) as `(MEM32(record-4)+15)>>4` — ceil(record_size/16)
+from a size field of the resource record being parsed (the jump table
+at `loc_001C4D50` dispatches on `MEM32(record-20)`, a record type, with
+a string-match case). So a mis-parsed record hands the loop a garbage
+count. Which record/file, and whether the size field is a garbage value
+or a legitimately huge one, is **not yet proven statically** — the
+round-13 walk logs the live bounds so the next log names them. Heap
+corruption (bins 110-114, bin 113 flink → `0x000FD000`) remains a
+candidate source for the bad size field, but the count's provenance is
+a parse problem, not the allocator: the thread already left the
+allocator (CS balanced 455/455) when it spins here.
+
+**Round 12 correction:** the spin is in `sub_001C57D0`/`sub_001C5360`,
+NOT in the allocator tail — the round-12 hypothesis about
+`sub_001EE87E`'s enumerate loop is discarded. And `alloc_heap` in the
+09:38 log (alternating `0x839EC6C0`/`0x00000000`) is **stale**: the
+`blocked_caller` gate was wrong (it still named the allocator after
+the thread left it), so the heartbeat published caller-loop garbage
+as `alloc_heap`. `0x839EC6C0` is not a second heap.
+
+### (c) The fix (this round)
+
+All in `android/app/src/main/cpp/native_entry.cpp` (diagnostics +
+bounded repair; Windows untouched; no generated code):
+
+1. **Container walk + bound cap.** While frozen AND the sampler names
+   `sub_001C57D0`/`sub_001C5360`, the heartbeat walks the container
+   list (head global `0x5286A8`, nodes 0x430 bytes: `[0]=next`,
+   `[4]=prev`, `[0xC]=done flag`, `[0x10]=entry count`, ≤64 nodes,
+   range-checked reads) and logs `[57D0] containers: [node=... bound=...
+   flag=...] (n=...)` once. Every listed bound above
+   `RECOMP_57D0_MAX_COUNT` (default 65536, `=0` disables) is rewritten
+   in place to the cap, logged as `[57D0] bound capped node=...
+   0x... -> 0x...`. Safe by construction: a container is linked only
+   at the END of `sub_001C4C40` (`loc_001C509D`), so its parse is
+   complete and `+0x10` is never read as a pointer afterwards (only
+   the loop bound and the per-call check); the allocations sized by
+   the count (`Q+0x420 = count*4`, `Q+0x424 = count`, `loc_001C4FA9`)
+   already happened before listing; the in-flight call's loops use
+   register/stack copies of the bound (ebp for loop 1, [esp+0x10] for
+   loop 2), so the patch does not disturb it — it
+   takes effect on the NEXT container (read at entry) and makes
+   out-of-range `sub_001C5360` calls early-return for the current one.
+   A single aligned 32-bit store is atomic on AArch64; the list is
+   stable while the render thread spins.
+2. **Sampler function remembered.** `logSample` records the resolved
+   caller name (`sampleFunc`); the heartbeat gates on it as ground
+   truth for the thread's location.
+3. **`alloc_*` gate fixed.** The heartbeat publishes
+   `alloc_heap`/`alloc_size`/`alloc_flags` only while a sample actually
+   names `sub_001F2CC5`; before the first sample (or with
+   `RECOMP_PC_SAMPLE=0`) the suffix is omitted instead of publishing
+   stale garbage.
+
+### (d) Verification
+
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so` contains
+  `moh_57d0_max_count` / `heapMem8` / `heapMem32Write` and the new
+  `[57D0]` strings; zero undefined `xbox_`/`recomp_`/`ohci`/`apu_`
+  symbols. (Host suites not re-run: no CS/heap-audit/bridge code
+  touched; the change is Android-only heartbeat diagnostics + one
+  bounded guest-memory write.)
+- No CS/heap-lock code touched; Windows untouched; no XBE/assets/
+  generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-13 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[57D0] containers: [node=0x... bound=0x... flag=...] (n=...)`** —
+   the live bounds. A bound in the millions (e.g. `0x1000000`+)
+   proves the garbage-count mechanism and names the offending
+   container; a sane bound (< 1000) would refute it and point at the
+   `sub_001C5360` NUL scan instead.
+2. **`[57D0] bound capped node=0x... 0x... -> 0x00010000`** — the cap
+   fired (unless the bound was already sane).
+3. **`[SAMPLE]` frameLR moves** — the spin leaves `sub_001C57D0` (or
+   the samples stop because the thread progresses), `icall_count`
+   past 2815, `[FILE] D:\data\game.cfg ... 0x00000000` — the `data\`
+   case fix proven once the spin is past.
+4. `game_frames > 0` — **not guaranteed from this round alone**: the
+   cap unblocks the NEXT container, but the CURRENT call's loops still
+   grind on their register/stack copies of the bound. If the log still
+   freezes in `sub_001C57D0` with the cap logged, the next round must
+   bound the in-flight loops too (e.g. cap the stack copy via the
+   sampled frame, or bound the loop at the `sub_001C5360` call site).
