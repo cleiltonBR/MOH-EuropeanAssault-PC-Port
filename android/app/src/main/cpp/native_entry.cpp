@@ -1202,6 +1202,108 @@ static void* moh_install_got_hook(const char* tag, const char* symbol,
     return real;
 }
 
+/* Round 20: esp-restoring wrapper for sub_002DDEB0 (the vertex-buffer
+ * realloc helper, called from sub_001D0EA0's counter==0 path at
+ * recomp_0013.c:33760 and three sibling sites). WHY: the round 17/20
+ * crash is deterministic on the FIRST realloc-path call (4th BF900
+ * loop call, counter+1 > limit, flush sets counter=0). The 1D0EA0
+ * entry hook validates the three source pointers at entry ([E+4]/
+ * [E+8]/[E+12]), yet the fault reads edx=-1 from [esp+0xC] at
+ * loc_001D0F19 (recomp_0013.c:33786-33787) -- because the 2DDEB0 call
+ * in between does NOT restore guest esp. sub_002DDEB0 pushes 0 +
+ * retaddr and calls sub_002E4780, whose epilogues return esp 4-20
+ * bytes below entry (fall-through leaks 4; its three tail-call exits
+ * 0x002E4909/0x002E4908/0x002E4898 are UNRESOLVED STUBS doing a bare
+ * `g_esp += 8` without restoring the frame), then tail-calls
+ * sub_002DE380 (`ret 4`, pops only 8). So sub_001D0EA0 resumes at
+ * loc_001D0ED2 with esp below E-8 and the loc_001D0F19 block reads
+ * SHIFTED slots -- not the hook-validated [E+4]/[E+8]/[E+12]. The
+ * entry hook cannot see this: it runs before the realloc call.
+ *
+ * FIX (two halves, both only corrective):
+ *  1. esp: every caller pushes 1 arg + retaddr (8 bytes) and does no
+ *     post-call cleanup (recomp_0013.c:33760-33762), so a balanced
+ *     callee returns esp = entry+8. If the real call returns lower
+ *     (a leak), force g_esp back to entry+8; never reduce esp.
+ *  2. arg slots: the callee chain's shifted esp can also OVERWRITE
+ *     the caller's [E+4]/[E+8]/[E+12] (the pointers loc_001D0F19
+ *     will read: [entry+20]/[entry+24]/[entry+28]). Save them at
+ *     entry and restore any that changed during the call -- they are
+ *     the caller's own read-only inputs (the entry hook already
+ *     validated them) and the callee has no business writing them.
+ * The first 8 calls log entry/exit esp and any slot restore, which
+ * proves in the next device log whether the leak/overwrite is real
+ * and how big it is. Gated on RECOMP_1D0EA0_GUARD (same switch as
+ * the 1D0EA0 guard): =0 skips the install. */
+static void (*g_2ddeb0_real_fn)(void) = nullptr;
+static unsigned g_2ddeb0_calls_logged = 0;
+
+extern "C" void moh_2ddeb0_entry_hook(void)
+{
+    const uint32_t e2 = g_esp;
+    uint32_t saved[3] = {0, 0, 0};
+    bool savedOk[3] = {false, false, false};
+    const uint32_t slotOff[3] = {20u, 24u, 28u};
+    for (int i = 0; i < 3; ++i)
+        savedOk[i] = heapMem32(e2 + slotOff[i], &saved[i]);
+    if (g_2ddeb0_real_fn) g_2ddeb0_real_fn();
+    const uint32_t exitEsp = g_esp;
+    uint32_t espFixed = 0;
+    if (exitEsp < e2 + 8u) {
+        espFixed = (e2 + 8u) - exitEsp;
+        g_esp = e2 + 8u;
+    }
+    unsigned restored = 0;
+    uint32_t restoredOff = 0, restoredOld = 0, restoredNew = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (!savedOk[i]) continue;
+        uint32_t cur = 0;
+        if (!heapMem32(e2 + slotOff[i], &cur)) continue;
+        if (cur != saved[i]) {
+            if (heapMem32Write(e2 + slotOff[i], saved[i])) {
+                ++restored;
+                restoredOff = slotOff[i];
+                restoredOld = cur;
+                restoredNew = saved[i];
+            }
+        }
+    }
+    if (g_2ddeb0_calls_logged < 8) {
+        ++g_2ddeb0_calls_logged;
+        char line[384];
+        int n = snprintf(line, sizeof(line),
+                 "[2DDEB0] call #%u entry=0x%08X exit=0x%08X"
+                 " espFix=+%u slotsRestored=%u",
+                 g_2ddeb0_calls_logged, e2, exitEsp, espFixed,
+                 restored);
+        if (restored && n > 0 && (size_t)n < sizeof(line)) {
+            snprintf(line + n, sizeof(line) - (size_t)n,
+                     " slot+0x%X 0x%08X->0x%08X",
+                     restoredOff, restoredOld, restoredNew);
+        }
+        appendRuntimeLog(line);
+    }
+}
+
+static bool moh_2ddeb0_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_1D0EA0_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[2DDEB0] entry hook skipped"
+                         " (RECOMP_1D0EA0_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "2DDEB0", "sub_002DDEB0",
+        (uintptr_t)&moh_2ddeb0_entry_hook);
+    if (!real) return false;
+    g_2ddeb0_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Round 19: cap for the sub_000BF900 vertex count (arg2, see the
  * heartbeat). Default 65536 vertices -- far above any sane draw
  * batch, so a count above it can only be a garbage count. 0 disables
@@ -3292,6 +3394,11 @@ void initializeXboxRuntimeLocked() {
      * install only logs; the game then crashes as before on the bad
      * pointer. */
     moh_1d0ea0_hook_install();
+    /* Round 20: install the sub_002DDEB0 esp-restoring wrapper
+     * (PLT/GOT redirect) -- see moh_2ddeb0_hook_install above. A
+     * failed install only logs; the 1D0EA0 entry guard stays as the
+     * only protection and the realloc-path crash may recur. */
+    moh_2ddeb0_hook_install();
     /* Round 19: install the sub_000BF900 entry hook (PLT/GOT
      * redirect) -- see moh_bf900_hook_install above. A failed
      * install only logs; the in-flight exit-write in the heartbeat

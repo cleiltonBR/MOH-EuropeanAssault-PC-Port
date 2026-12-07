@@ -3216,3 +3216,115 @@ is not needed for the fix.
    function if it freezes again.
 6. No `[HEAP] ... (+127 more corrupt bins)` line for a non-heap
    base.
+
+## Round 20 (2026-12-07) — the round 17 crash is BACK, deterministically, through the round 18 guard
+
+### What the 15:44 log proves
+
+- The crash is a deterministic repeat of the round 17 crash:
+  `icall_count=0x3627` (13863), eax=`0x743BD0` ecx=`0x743BCC`
+  edx=`0xFFFFFFFF` ebx=`0x0` esi=`0x1D0E70` edi=`0x0`
+  esp=`0xF7F5B8`, same icall ring. The game reaches exactly the same
+  point and crashes the same way; the -1 poison is reproducible.
+- The call went THROUGH the guard and the guard passed it:
+  shift-corrected backtrace (+0x30) is `sub_001D0EA0`
+  (`recomp_0013.c:33787`) <- `sub_000BF900`
+  (`recomp_0005.c:64539`) <- `sub_00137950`
+  (`recomp_0008.c:90825`) <- `moh_1d0ea0_entry_hook`
+  (`native_entry.cpp:846`) <- `moh_bf900_entry_hook`
+  (`native_entry.cpp:1298`). No `[1D0EA0]` SKIP line; only 3 ok calls
+  (a3=`0x00F7F660`/`0x00F7F638`/`0x00F7F60C`, ret=`0x000BFACB`).
+  The missing 4th call line is most plausibly lost to stdio
+  buffering on crash (the hook logs the first 8 calls before
+  validation; the FATAL line is written through a path that bypasses
+  the stdio buffer).
+- The BF900 hook saw a sane count: a2=`0x00000004`. The BF900 loop
+  is fine; the crash is inside 1D0EA0's vertex copy.
+- The 57D0 hook now reads real values (round 19 `heapMem32` fix
+  proven): Q=`0x83978900` next=`0x838D4A00` bound=`0x00000230`
+  (560, sane), list no longer empty (n=1). `render_frames` 1769.
+
+### What `[esp+0xC]` at line 33786 really is
+
+- Round 18 claimed the prologue is frameless and the args are
+  `[esp+0xC]`/`[esp+0x10]`/`[esp+0x14]`. That is REFUTED: the
+  prologue pushes `esi` (line 33736) then `edi` (line 33745), so at
+  `loc_001D0F19` esp = E-8 (E = entry esp) and `[esp+0xC]` =
+  `[E+4]` = the FIRST stack argument (cdecl arg1, the 16-byte source
+  pointer = S+0x10 in BF900's frame). The hook's labels are swapped
+  relative to cdecl (it calls `[E+4]` "a3"), but its per-slot
+  validation is correct: it DOES validate the faulting slot's
+  pointee (`heapMem32(a3)` and `heapMem32(a3+12)`). `#define esp
+  g_esp` (`recomp_types.h:1364`), so the hook reads the true guest
+  esp; "hook reads a different esp" is refuted.
+- The crashing call is the 4th BF900-loop call, the FIRST to take
+  the counter==0 (buffer realloc) path. PROVEN by the crash
+  registers: eax=`0x743BD0` = new buffer `0x743BC4` + 0xC (cursor)
+  and ecx=`0x743BCC` = buffer + 8 (`[esi+0xA4]`), both computed in
+  the realloc path (`loc_001D0EC6`-`loc_001D0ED2`). In the
+  counter!=0 path ecx would be the limit `MEM32(0x37EDC0)` or esi
+  (`0x1D0E70`). Calls #1-3 (counter!=0 path, no realloc) succeeded.
+
+### Why the guard passed the call
+
+- Between the hook's entry validation and the faulting load, the
+  function calls `sub_002DDEB0` (realloc, `recomp_0013.c:33760`),
+  and that call does NOT restore guest esp. `sub_002DDEB0` pushes 0
+  + retaddr and calls `sub_002E4780`, whose epilogues return esp
+  4-20 bytes below entry (fall-through leaks 4; its three
+  tail-call exits `0x002E4909`/`0x002E4908`/`0x002E4898` are
+  UNRESOLVED STUBS in `recomp_stubs_unresolved.c` doing a bare
+  `g_esp += 8` without restoring the frame), then tail-calls
+  `sub_002DE380` (`ret 4`, pops only 8). `sub_001D0EA0` resumes at
+  `loc_001D0ED2` with esp below E-8 -- and there is NO esp
+  correction between the call and `loc_001D0F19`
+  (`recomp_0013.c:33760-33787`) -- so the block reads SHIFTED slots,
+  not the hook-validated `[E+4]`/`[E+8]`/`[E+12]`. The entry hook
+  cannot see this: it runs before the realloc call. The exact leak
+  is path-dependent through `sub_002E4780`, so the exact shifted
+  slot holding -1 is not pinned statically; the mechanism (esp shift
+  in the realloc path -> wrong slot -> -1) is the only one consistent
+  with the hook passing a correct entry validation, the crash
+  occurring only on the first realloc-path call, and the proven esp
+  imbalance in the 2DDEB0 chain.
+- The 8 all-zero `[1D0EA0]` SKIP calls in the 14:44 log are the same
+  family: the guard firing with destroyed guest esp (~0).
+
+### Fix: `sub_002DDEB0` esp-restoring wrapper (not a wider skip)
+
+- New GOT wrapper `moh_2ddeb0_entry_hook` (via the shared
+  `moh_install_got_hook`; JUMP_SLOT verified in the local `.so`).
+  All four `sub_002DDEB0` call sites push 1 arg + retaddr and do no
+  post-call cleanup, so a balanced callee returns esp = entry+8.
+- Two halves, both only corrective:
+  1. **esp**: after the real call, if `g_esp < entry+8`, force it
+     back to `entry+8` (fix a leak; never reduce esp). This makes
+     `loc_001D0F19` read the correct, hook-validated slots.
+  2. **arg slots**: the callee chain's shifted esp can also
+     OVERWRITE the caller's `[E+4]`/`[E+8]`/`[E+12]` (=
+     `[entry+20]`/`[entry+24]`/`[entry+28]`). Save them at entry
+     and restore any that changed -- they are the caller's own
+     read-only inputs (already validated by the entry hook) and the
+     callee has no business writing them.
+- The first 8 calls log `[2DDEB0] call #N entry=... exit=...
+  espFix=+N slotsRestored=M [slot+0x.. old->new]`, which proves in
+  the next device log whether the leak/overwrite is real and how big
+  it is. Gated on `RECOMP_1D0EA0_GUARD` (same switch as the 1D0EA0
+  guard). No `sub_002DDEB0_enter` in `recomp_manual.c`: the wrapper
+  does not depend on regeneration, and an `_enter` hook cannot fix
+  esp after the call. Windows untouched; no XBE/assets/generated
+  code.
+
+### What the next log should show
+
+1. `[2DDEB0] entry hook installed: GOT slot 0x... (was ...) ->
+   wrapper ...` — the wrapper is in.
+2. `[2DDEB0] call #N entry=0x... exit=0x... espFix=+N
+   slotsRestored=M ...` — the leak/overwrite, measured live. An
+   `espFix=+0` with `slotsRestored=0` on the crashing call would
+   refute this mechanism and point at a pure overwrite outside the
+   2DDEB0 call.
+3. No `[1D0EA0] SKIP` needed for this poison (the wrapper prevents
+   it); if a SKIP does appear, it names a different bad pointer.
+4. `icall_count` past 13863, `D3D/NV2A synchronization installed`,
+   `game_frames > 0` if the boot advances.
