@@ -166,6 +166,21 @@ volatile uintptr_t g_sample_sp = 0;
  * turns out to be clobbered (nested call inside the TLS slow path). */
 volatile uintptr_t g_sample_lr = 0;
 volatile uintptr_t g_sample_fp = 0;
+/* Round 12: the return address from the render thread's own AArch64
+ * frame record ([FP+8]), captured by the SIGUSR1 handler alongside
+ * x30/x29. The 08:32 log proved x30 alone cannot name the spinning
+ * code: every sample had an INVALID LR (x30 held a guest value, not a
+ * return address, when the signal landed mid-helper), and the one
+ * in-module LR (0x7647BFF938 -> num_put) was a stale value from an
+ * earlier call, not the current caller. The frame record's saved LR
+ * is the true return address into the function that called the code
+ * the PC is in -- [FP] is the caller's FP, [FP+8] the address after
+ * the BL that entered the current frame -- so it names the spinning
+ * guest function even when x30 is clobbered. Read in the handler
+ * only when FP passes the guard below (aligned, inside the stack
+ * window above SP); otherwise left 0. */
+volatile uintptr_t g_sample_frame_lr = 0;
+volatile uintptr_t g_sample_frame_fp = 0;
 
 static int pc_sample_enabled(void)
 {
@@ -194,6 +209,25 @@ static void pcSampleHandler(int sig, siginfo_t* info, void* rawContext)
     g_sample_sp = (uintptr_t)uc->uc_mcontext.sp;
     g_sample_lr = (uintptr_t)uc->uc_mcontext.regs[30];
     g_sample_fp = (uintptr_t)uc->uc_mcontext.regs[29];
+    /* Round 12: also read the frame record's saved LR -- [FP+8] on
+     * AArch64. x30 is unreliable as the caller (see the globals above);
+     * the saved LR is the true return address into the caller of the
+     * frame the PC is in. Guard: FP must be 16-byte aligned and lie
+     * in the stack window just above SP (a frame record is always
+     * above the current SP and within the thread's stack); a garbage
+     * FP from a guest value essentially never satisfies all three,
+     * and a faulting load here would crash the render thread, so an
+     * implausible FP leaves the frame LR at 0 instead. */
+    g_sample_frame_lr = 0;
+    g_sample_frame_fp = 0;
+    {
+        const uintptr_t fp = (uintptr_t)uc->uc_mcontext.regs[29];
+        const uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+        if (fp != 0 && (fp & 15) == 0 && fp > sp && fp < sp + 0x100000) {
+            g_sample_frame_fp = *(const uintptr_t*)fp;
+            g_sample_frame_lr = *(const uintptr_t*)(fp + 8);
+        }
+    }
     g_sample_valid = 1;
 #else
     (void)rawContext;
@@ -210,6 +244,13 @@ uint32_t* g_hb_eax = nullptr;
 uint32_t* g_hb_ecx = nullptr;
 uint32_t* g_hb_edx = nullptr;
 uint32_t* g_hb_ebp = nullptr;
+/* Round 12: guest ebx -- the CRT allocator's heap pointer (sub_001F2CC5
+ * keeps the heap struct in ebx). The 08:32 log's heap picture changed
+ * (bin 26 empty, corruption in bins 110-114), so the next log must say
+ * whether the allocator is still operating on heap 0x00F81090 or on a
+ * different (second?) heap. Read through this pointer by the heartbeat
+ * only when frozen inside the allocator. */
+uint32_t* g_hb_ebx = nullptr;
 
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
@@ -429,6 +470,33 @@ void heartbeatThreadMain() {
                 }
             }
         }
+        /* Round 12: when frozen with the last kernel call inside the
+         * CRT allocator (sub_001F2CC5, 0x001F2CC5-0x001F342D), name the
+         * heap the allocator is working on (guest ebx), the requested
+         * size ([ebp+0x10]) and the flags ([ebp+0xC], bit 8 = zero the
+         * block). The 08:32 log froze after the allocator's Leave with
+         * the heap picture changed (bin 26 empty, bins 110-114
+         * corrupt), so the next log must say whether it is the same
+         * heap (0x00F81090) and what this malloc asked for -- the
+         * zero-fill hypothesis stands or falls on alloc_flags bit 8.
+         * EBP is trusted only inside the guest stack; anything else
+         * leaves the suffix empty. */
+        char allocInfo[128] = {0};
+        if (g_moh_blocked_caller >= 0x001F2CC5u &&
+            g_moh_blocked_caller < 0x001F342Du && g_hb_ebp && g_hb_ebx) {
+            const uint32_t ebp = *g_hb_ebp;
+            const uint32_t stackLo = g_xbox_stack_base;
+            const uint32_t stackHi = g_xbox_stack_base + g_xbox_stack_size;
+            uint32_t allocSize = 0, allocFlags = 0;
+            if (ebp >= stackLo + 8 && ebp + 0x14 <= stackHi &&
+                heapMem32(ebp + 0x10, &allocSize) &&
+                heapMem32(ebp + 0xC, &allocFlags)) {
+                snprintf(allocInfo, sizeof(allocInfo),
+                         " alloc_heap=0x%08X alloc_size=0x%08X"
+                         " alloc_flags=0x%08X",
+                         *g_hb_ebx, allocSize, allocFlags);
+            }
+        }
         /* Every guest thread's last kernel call (kernel_bridge.c), so a
          * worker holding a lock is visible even though the registers
          * above are the render thread's. Round 5: each thread also
@@ -473,7 +541,7 @@ void heartbeatThreadMain() {
                  " cs_enters=%d cs_leaves=%d"
                  " cpu_owner=%lu cpu_waiting=%d"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
-                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X",
+                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
                  g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx,
                  (unsigned long long)g_icall_count, lastIcall,
@@ -488,7 +556,8 @@ void heartbeatThreadMain() {
                  g_icall_trace[(g_icall_trace_idx - 1u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 3u) & 15u],
-                 g_icall_trace[(g_icall_trace_idx - 4u) & 15u]);
+                 g_icall_trace[(g_icall_trace_idx - 4u) & 15u],
+                 allocInfo);
         /* Round 7: rate-limit identical heartbeats while frozen. The
          * 16:20 shared log was 48 KiB of identical 2 s heartbeats and
          * the early lines (init, [WAIT] caps, [CS] RE-ENTRY) were cut
@@ -551,7 +620,14 @@ void heartbeatThreadMain() {
          * [SAMPLE] line also carries the caller's LR (x30) and FP --
          * the PC alone lands inside __emutls_get_address on every
          * sample (the 18:19 log), so only the LR names the spinning
-         * guest function and its call site. */
+         * guest function and its call site. Round 12: the frame
+         * record's saved LR ([FP+8]) is the primary caller -- x30
+         * proved unreliable (INVALID on every 08:32 sample, stale
+         * num_put on one) -- and the heartbeat prints the
+         * allocator's heap/size/flags (alloc_heap/alloc_size/
+         * alloc_flags) when frozen inside sub_001F2CC5, so the next
+         * log names the post-Leave spin loop and settles the
+         * zero-fill question. */
         if (frozenSamples >= 3 && (frozenSamples - 3) % 5 == 0) {
             if (pc_sample_enabled() && g_render_pthread_valid) {
                 /* Shared symbolication for both mechanisms. Round 10:
@@ -563,27 +639,46 @@ void heartbeatThreadMain() {
                  * llvm-addr2line to a recomp_*.c line and x86 loc_. */
                 auto logSample = [](uintptr_t pc, uintptr_t sp,
                                     uintptr_t lr, uintptr_t fp,
-                                    const char* via) {
+                                    uintptr_t frameLr, const char* via) {
                     Dl_info info{};
                     Dl_info lrInfo{};
                     const bool hasPc =
                         dladdr((const void*)pc, &info) && info.dli_sname;
-                    /* Round 11: x30 holds a guest value, not a return
-                     * address, whenever the signal lands mid-helper
-                     * (the 22:23 log's 0x003261F6469CC868 /
-                     * 0x00256176469CC8D0 are guest values with garbage
-                     * high bits). The LR is trustworthy only when it
-                     * resolves into the SAME module as the PC; an LR
-                     * outside it is reported as invalid, never
-                     * resolved as if it were code. */
-                    const bool lrInModule =
-                        lr != 0 && info.dli_fbase != nullptr &&
-                        dladdr((const void*)lr, &lrInfo) &&
-                        lrInfo.dli_fbase == info.dli_fbase;
-                    const bool hasLr = lrInModule && lrInfo.dli_sname;
-                    char sample[960];
+                    /* Round 12: the caller is the FRAME record's saved
+                     * LR first ([FP+8] -- the true return address into
+                     * the caller of the frame the PC is in). x30 is
+                     * only the fallback: the 08:32 log proved it holds
+                     * a guest value when the signal lands mid-helper,
+                     * and a stale in-module value (num_put) otherwise.
+                     * Round 11's same-module rule is dropped for x30:
+                     * it wrongly rejected a valid cross-module LR --
+                     * the 08:32 sample 0x7647BFF938 resolves to
+                     * num_put in libmoh_android.so while the PC was in
+                     * libc (pthread_getspecific). An LR is trusted
+                     * when dladdr resolves it to a symbol in ANY
+                     * loaded module; garbage guest values resolve to
+                     * nothing and are reported INVALID as before. */
+                    Dl_info flInfo{};
+                    const bool hasFrameLr =
+                        frameLr != 0 &&
+                        dladdr((const void*)frameLr, &flInfo) &&
+                        flInfo.dli_sname;
+                    const bool lrResolves =
+                        lr != 0 && dladdr((const void*)lr, &lrInfo);
+                    const bool hasLr = lrResolves && lrInfo.dli_sname;
+                    char sample[1024];
                     char caller[384];
-                    if (hasLr) {
+                    if (hasFrameLr) {
+                        snprintf(caller, sizeof(caller),
+                                 " caller frameLR=0x%016llX %s+0x%llX"
+                                 " (file offset 0x%llX)",
+                                 (unsigned long long)frameLr,
+                                 flInfo.dli_sname,
+                                 (unsigned long long)((uintptr_t)frameLr -
+                                     (uintptr_t)flInfo.dli_saddr),
+                                 (unsigned long long)((uintptr_t)frameLr -
+                                     (uintptr_t)flInfo.dli_fbase));
+                    } else if (hasLr) {
                         snprintf(caller, sizeof(caller),
                                  " caller LR=0x%016llX %s+0x%llX"
                                  " (file offset 0x%llX)",
@@ -594,11 +689,11 @@ void heartbeatThreadMain() {
                                  (unsigned long long)((uintptr_t)lr -
                                      (uintptr_t)lrInfo.dli_fbase));
                     } else if (lr != 0) {
-                        if (lrInModule) {
+                        if (lrResolves) {
                             snprintf(caller, sizeof(caller),
-                                     " caller LR=0x%016llX (in"
-                                     " libmoh_android.so but no symbol;"
-                                     " resolve with addr2line)"
+                                     " caller LR=0x%016llX (in a loaded"
+                                     " module but no symbol; resolve"
+                                     " with addr2line)"
                                      " (file offset 0x%llX)",
                                      (unsigned long long)lr,
                                      (unsigned long long)((uintptr_t)lr -
@@ -606,9 +701,9 @@ void heartbeatThreadMain() {
                         } else {
                             snprintf(caller, sizeof(caller),
                                      " caller LR=0x%016llX INVALID"
-                                     " (outside libmoh_android.so -- x30"
-                                     " held a guest value, not a return"
-                                     " address)",
+                                     " (no symbol in any loaded module"
+                                     " -- x30 held a guest value, not a"
+                                     " return address)",
                                      (unsigned long long)lr);
                         }
                     } else {
@@ -620,7 +715,7 @@ void heartbeatThreadMain() {
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX %s+0x%llX (so base"
                                  " 0x%016llX, file offset 0x%llX)%s"
-                                 " fp=0x%016llX via %s"
+                                 " fp=0x%016llX frameLR=0x%016llX via %s"
                                  " -- guest function spinning in pure"
                                  " guest code",
                                  (unsigned long long)pc,
@@ -633,16 +728,18 @@ void heartbeatThreadMain() {
                                                       (uintptr_t)info.dli_fbase),
                                  caller,
                                  (unsigned long long)fp,
+                                 (unsigned long long)frameLr,
                                  via);
                     } else {
                         snprintf(sample, sizeof(sample),
                                  "[SAMPLE] render thread host PC=0x%016llX"
                                  " sp=0x%016llX (no symbol; resolve with"
                                  " addr2line against libmoh_android.so)%s"
-                                 " fp=0x%016llX via %s",
+                                 " fp=0x%016llX frameLR=0x%016llX via %s",
                                  (unsigned long long)pc,
                                  (unsigned long long)sp, caller,
-                                 (unsigned long long)fp, via);
+                                 (unsigned long long)fp,
+                                 (unsigned long long)frameLr, via);
                     }
                     appendRuntimeLog(sample);
                 };
@@ -656,8 +753,9 @@ void heartbeatThreadMain() {
                     const uintptr_t sp = g_sample_sp;
                     const uintptr_t lr = g_sample_lr;
                     const uintptr_t fp = g_sample_fp;
+                    const uintptr_t frameLr = g_sample_frame_lr;
                     g_sample_valid = 0;
-                    logSample(pc, sp, lr, fp, "SIGUSR1");
+                    logSample(pc, sp, lr, fp, frameLr, "SIGUSR1");
                 } else if (killRc != 0) {
                     char missed[256];
                     snprintf(missed, sizeof(missed),
@@ -672,7 +770,7 @@ void heartbeatThreadMain() {
                      * beyond same-UID; every failure mode logs its
                      * errno so the next log says why it could not. */
                     bool traced = false;
-                    uintptr_t pc = 0, sp = 0, lr = 0, fp = 0;
+                    uintptr_t pc = 0, sp = 0, lr = 0, fp = 0, frameLr = 0;
                     if (ptrace(PTRACE_ATTACH, g_render_tid, nullptr,
                                nullptr) == 0) {
                         int status = 0;
@@ -699,6 +797,23 @@ void heartbeatThreadMain() {
                                 sp = (uintptr_t)regs.sp;
                                 lr = (uintptr_t)regs.regs[30];
                                 fp = (uintptr_t)regs.regs[29];
+                                /* Round 12: same frame-record LR as the
+                                 * SIGUSR1 handler. PTRACE_PEEKDATA
+                                 * reads the traced thread's stack from
+                                 * the heartbeat thread; a bad address
+                                 * returns -1 with errno instead of
+                                 * faulting the reader, so the same FP
+                                 * guard applies. */
+                                if (fp != 0 && (fp & 15) == 0 && fp > sp &&
+                                    fp < sp + 0x100000) {
+                                    errno = 0;
+                                    const long peek = ptrace(
+                                        PTRACE_PEEKDATA, g_render_tid,
+                                        reinterpret_cast<void*>(fp + 8),
+                                        nullptr);
+                                    if (peek != -1 || errno == 0)
+                                        frameLr = (uintptr_t)peek;
+                                }
                                 traced = true;
                             } else {
                                 char fail[256];
@@ -723,7 +838,7 @@ void heartbeatThreadMain() {
                                  " (errno=%d)", errno);
                         appendRuntimeLog(fail);
                     }
-                    if (traced) logSample(pc, sp, lr, fp, "ptrace");
+                    if (traced) logSample(pc, sp, lr, fp, frameLr, "ptrace");
                 } else {
                     appendRuntimeLog("[SAMPLE] render thread PC sample"
                                      " missed (no signal delivery, no"
@@ -1615,6 +1730,7 @@ void initializeXboxRuntimeLocked() {
     g_hb_ecx = &g_ecx;
     g_hb_edx = &g_edx;
     g_hb_ebp = &g_ebp;
+    g_hb_ebx = &g_ebx;
     /* Round 7: install the PC sampler on this (render) thread before
      * entry() runs, so the heartbeat can ask the thread for its actual
      * host PC when it spins in pure guest code. SIGUSR1 is unused by

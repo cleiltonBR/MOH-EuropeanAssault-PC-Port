@@ -2025,3 +2025,146 @@ Install the APK from the round-11 CI run, INICIAR JOGO, share via ZIP:
    from this round alone**: the D: fix unblocks the config load; the
    heap-corruption writer still has to be named from the new
    evidence.
+
+## Round 12 (2026-12-07) — freeze moved past the allocator's Leave; sampler repaired
+
+### The 08:32 log (round-11 APK, run #282) — what changed
+
+- **D: case fix PROVEN for `eaglrm.o`**: `[FILE] D:\eaglrm.o ... ->
+  0x00000000` (was FILE_NOT_FOUND). `D:\data\game.xml` / `version.xml` /
+  `game.cfg` do NOT appear — the game froze before attempting them (8
+  `[FILE]` lines total, cap is 64), so the `data\` fix is still unproven.
+  `t:\$u\contentmeta.xbx` still fails PATH_NOT_FOUND (benign so far —
+  the game continued past it before; do not chase it).
+- **NEW freeze point**: icall_count=2785 (was 3649/3656),
+  blocked_caller=0x001F32CB, blocked_ord=294 (**RtlLeaveCriticalSection**,
+  slot 2), cs_enters=447/cs_leaves=447 (**BALANCED** — was 621/620),
+  holder_tid=0, depth=0, owner_site=0x001F2D1A (stale), esp=0x00F7F9B0
+  (was 0x00F7F554), stack_ret=0x001F0181, game_frames=0. Only 4 workers
+  spawned — worker #5 (ctx2=0x00F7FAD0) never created; the main thread
+  froze first. No crash, no exit records.
+- **Heap picture changed**: bin 26 is now EMPTY (flink=self 0x00F812E0);
+  0x0003118D is gone from heap+0x130; heap+0x100 is now paired
+  self-pointers. Corruption moved to bins 110-114: `bin 110 zero-size
+  block header at node 0x00F81610` — node 0x00F81610 IS the heap lock
+  (heap+0x580). `[HEAP-TRACE] bin 113 flink leaves the heap at node
+  0x00F81598 -> 0x000FD000 (0 hops, ends misaligned flink 0x868D118B)`.
+  `[REGION]` list empty: OK.
+
+### (a) The post-Leave spin — zero-fill REFUTED, caller loop proven by elimination
+
+blocked_caller 0x001F32CB is the return of the Leave icall at
+`loc_001F32BF` in `sub_001F2CC5` (`recomp_0014.c:20856`). The tail after
+it is: `MEM8(ebp-26)=0`; `test MEM8(ebp+0xC),8` → if zero, exit
+(`loc_001F33E7`: `sub_001F342D` no-op, FS-callback check,
+`sub_002C0947` SEH epilog, ret); else `rep stosd/stosb` zero-fill with
+size `ecx=MEM32(ebp+0x10)`, `edi=esi` (block+0x10).
+
+- **The zero-fill did NOT run for this malloc** (the round-11 brief's
+  candidate (a) is refuted, not confirmed). Both callers of the malloc
+  wrapper `sub_001F093C` pass flags `0x24830000` (sub_001EE774:
+  `malloc(0x110)`; sub_001F10C3: `malloc(ebx)`); the wrapper's normal
+  path computes the allocator flags as `(flags>>0x18)&0x40 = 0`, and
+  `sub_001F2CC5` ORs in `MEM32(heap+0x18)` — which is 0 (`[HEAP-HEAD]`
+  heap+0x000..0x0C0 all zero). So `[ebp+0xC] = 0`, bit 8 is clear, the
+  tail takes the exit branch. **And even if it ran, it could not spin
+  forever**: `MEM32` is a direct volatile deref (`recomp_types.h`), so
+  the fill is bounded by the 32-bit size — a full 4 GiB fill is seconds
+  of `rep stosd`, not a 100+ s freeze.
+- **The allocator's tail has no unbounded loop at all** (verified in
+  the generated code: the exit path returns through `sub_001F342D` /
+  `sub_002C0947`; the wrapper `sub_001F0167` is `esp+=12; ret`). So
+  the thread has RETURNED from the allocator and spins in a CALLER
+  loop in pure guest code — consistent with the log: icall_count frozen
+  (no kernel calls in the loop), registers changing between beats
+  (eax 0x83BD6381 → 0x8450088A → ... → 0x9C2C50F0, ~+5M/beat — live
+  `g_eax`, TLS registers are real guest state), host SP varying. A
+  concrete candidate loop exists nearby — `sub_001EE87E`'s
+  enumerate-and-process loop (`loc_001EE89A`: `sub_001EE264` →
+  `sub_001EFD60` → loop back while nonzero; ABI calls only, no icalls)
+  — but it is a CANDIDATE, not the proven site: `stack_ret=0x001F0181`
+  is STALE (the frameless caller chain never republishes `g_ebp`, so
+  the EBP walk finds the allocator-era frame), and no `[SAMPLE]` named
+  the loop this run.
+- **Why no sample named it**: every 08:32 `[SAMPLE]` had an INVALID LR
+  (x30 held a guest value when the signal landed mid-helper), and the
+  one in-module LR (0x7647BFF938 → `std::__ndk1::num_put::do_put`,
+  file offset 0x384E938, resolved against the local round-11
+  `.so`) was a STALE value from an earlier call, not the current
+  caller. Round 11's same-module LR validation also wrongly rejects a
+  valid cross-module LR (PC in libc `pthread_getspecific`, LR in the
+  `.so`).
+
+### (b) Heap 110-114 — real corruption, not the spin mechanism
+
+The high-bin corruption is real metadata corruption (a bin flink
+pointing at the lock itself; a flink out of the heap at 0x000FD000),
+but it is NOT the mechanism of this freeze: the allocator's tail does
+not read any bin list, and the thread is past the allocator entirely.
+It is a symptom of the same underlying heap-metadata problem that
+moved with the new alloc path (eaglrm.o now opens, so the game takes
+a different allocation path than in rounds 7-10). The open question
+from the brief — same heap or a second heap — is now answerable from
+the log: the heartbeat prints `alloc_heap` (guest ebx) whenever frozen
+inside the allocator; 0x00F81090 = same heap, anything else = a
+different heap. The `[HEAP-STATE] bin0 flink=0x00F81210 lock slot
+(heap+0x580)=0x00000000` line is consistent with the lock being free
+(the thread released it), not with a second heap.
+
+### (c) The fix (this round — sampler repair + allocator evidence)
+
+`android/app/src/main/cpp/native_entry.cpp` only; no behaviour change
+to the game, no switch needed (diagnostics only):
+
+1. **Frame-record LR** (`pcSampleHandler` + ptrace fallback): the
+   handler now also reads `[FP+8]` — the AArch64 frame record's saved
+   LR, the true return address into the caller of the frame the PC is
+   in — guarded (FP non-zero, 16-byte aligned, inside the stack window
+   above SP; otherwise left 0, never a faulting load). The ptrace path
+   reads the same word with `PTRACE_PEEKDATA`. New globals
+   `g_sample_frame_lr` / `g_sample_frame_fp`.
+2. **`logSample` prefers the frame LR** and reports it as
+   `caller frameLR=0x... <sym>+0x... (file offset 0x...)`; x30 is the
+   fallback, now trusted when `dladdr` resolves it to a symbol in ANY
+   loaded module (round 11's same-module rule dropped — it rejected
+   the valid libc-PC/.so-LR case). Garbage guest values still resolve
+   to nothing and report INVALID. The raw `frameLR=` value is printed
+   on every `[SAMPLE]` line for offline `addr2line`.
+3. **Heartbeat allocator evidence**: when frozen with
+   `blocked_caller` inside `sub_001F2CC5` (0x001F2CC5-0x001F342D) and
+   EBP inside the guest stack, the heartbeat appends
+   `alloc_heap=0x... alloc_size=0x... alloc_flags=0x...` (guest ebx =
+   heap pointer; `[ebp+0x10]` = requested size; `[ebp+0xC]` = flags,
+   bit 8 = zero-fill). New `g_hb_ebx` capture (`&g_ebx`, next to the
+   other TLS captures before `entry()`).
+
+### (d) Verification
+
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so` contains
+  `g_sample_frame_lr` / `g_sample_frame_fp` / `g_hb_ebx`; zero
+  undefined `xbox_`/`recomp_`/`ohci`/`apu_` symbols. (Host suites not
+  re-run: no CS/heap-audit/bridge code touched; the sampler change is
+  Android-only diagnostics.)
+- No CS/heap-lock code touched; Windows untouched; no XBE/assets/
+  generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-12 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[SAMPLE] ... caller frameLR=0x... sub_XXXXXXXX+0x...`** — the
+   spinning function NAMED (no more INVALID x30). Resolve the file
+   offset with `llvm-addr2line` against the round-12 `.so`; that names
+   the caller loop (candidate: `sub_001EE87E`'s enumerate loop, or
+   another startup loop).
+2. **`Heartbeat: ... alloc_heap=0x00F81090 alloc_size=0x... alloc_flags=0x...`**
+   — same heap (0x00F81090) vs a second heap, and the size/flags of
+   the malloc the thread just left. `alloc_flags` bit 8 clear confirms
+   the zero-fill refutation on-device.
+3. **`[FILE] D:\data\game.cfg ... 0x00000000`** (and game.xml /
+   version.xml) — the `data\` case fix proven once the spin is past.
+4. `icall_count` past 2785 / `game_frames > 0` — **not expected from
+   this round alone**: round 12 repairs the sampler and adds the
+   allocator evidence; the caller loop itself is named by the new
+   `[SAMPLE]`, and its fix is the next round.
