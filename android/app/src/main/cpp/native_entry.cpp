@@ -102,6 +102,15 @@ std::atomic<unsigned long long> g_frames{0};
 std::atomic<unsigned long long> g_game_frames{0};
 std::mutex g_game_dir_mutex;
 std::atomic<bool> g_runtime_init_requested{false};
+/* Background mode: the guest runtime is decoupled from the EGL window
+ * surface. When the app goes to the background (or the surface is
+ * recreated on rotation) the render thread keeps looping and the guest
+ * keeps running with no surface; presenting resumes on the next
+ * nativeStart. The UI thread only queues requests here — all EGL calls
+ * stay on the render thread, which owns the surface. */
+std::mutex g_surface_mutex;
+ANativeWindow* g_pending_window = nullptr;  // guarded by g_surface_mutex
+bool g_detach_requested = false;            // guarded by g_surface_mutex
 std::string g_game_dir;
 uint32_t g_xbe_entry = 0;
 uint32_t g_xbe_kernel_thunk = 0;
@@ -2591,18 +2600,51 @@ void renderLoop(ANativeWindow* window) {
     }
     const EGLint contextAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttrs);
-    EGLSurface surface = eglCreateWindowSurface(display, config, window, nullptr);
-    if (context == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE ||
-        !eglMakeCurrent(display, surface, surface, context)) {
-        if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
-        if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
-        appendRuntimeLog("Renderer: EGL context or window surface creation failed");
+    if (context == EGL_NO_CONTEXT) {
+        appendRuntimeLog("Renderer: EGL context creation failed");
+        eglTerminate(display); ANativeWindow_release(window); g_running.store(false); return;
+    }
+    /* The EGL window surface is detachable (see g_surface_mutex): the
+     * loop below swaps it on UI-thread requests without stopping the
+     * guest. attachSurface takes ownership of the window on success;
+     * on failure the caller keeps it. */
+    EGLSurface surface = EGL_NO_SURFACE;
+    bool surface_attached = false;
+    auto detachSurface = [&]() {
+        if (surface != EGL_NO_SURFACE) {
+            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroySurface(display, surface);
+            surface = EGL_NO_SURFACE;
+        }
+        d3d8_android_set_egl_surface(EGL_NO_DISPLAY, EGL_NO_SURFACE, 0, 0);
+        if (window) { ANativeWindow_release(window); window = nullptr; }
+        surface_attached = false;
+    };
+    auto attachSurface = [&](ANativeWindow* newWindow) -> bool {
+        if (!newWindow) return false;
+        EGLSurface newSurface = eglCreateWindowSurface(display, config, newWindow, nullptr);
+        if (newSurface == EGL_NO_SURFACE) return false;
+        if (!eglMakeCurrent(display, newSurface, newSurface, context)) {
+            eglDestroySurface(display, newSurface);
+            return false;
+        }
+        GLint w = 0, h = 0;
+        eglQuerySurface(display, newSurface, EGL_WIDTH, &w);
+        eglQuerySurface(display, newSurface, EGL_HEIGHT, &h);
+        surface = newSurface;
+        window = newWindow;
+        surface_attached = true;
+        d3d8_android_set_egl_surface(display, surface, (int)w, (int)h);
+        return true;
+    };
+    if (!attachSurface(window)) {
+        appendRuntimeLog("Renderer: EGL window surface creation failed");
+        eglDestroyContext(display, context);
         eglTerminate(display); ANativeWindow_release(window); g_running.store(false); return;
     }
     GLint width = 0, height = 0;
     eglQuerySurface(display, surface, EGL_WIDTH, &width);
     eglQuerySurface(display, surface, EGL_HEIGHT, &height);
-    d3d8_android_set_egl_surface(display, surface, width, height);
 
     /* Never auto-run imported guest code on process startup. The user must
      * explicitly request a start after import or after exporting crash logs. */
@@ -2622,6 +2664,32 @@ void renderLoop(ANativeWindow* window) {
     if (createResult == 0 && device) {
         g_stage.store(6);
         while (g_running.load()) {
+            /* Surface detach/reattach requests from the UI thread. A
+             * detach always wins over a stale pending reattach (the
+             * surface it names is dead too). */
+            {
+                std::lock_guard<std::mutex> lock(g_surface_mutex);
+                if (g_detach_requested) {
+                    g_detach_requested = false;
+                    if (g_pending_window) {
+                        ANativeWindow_release(g_pending_window);
+                        g_pending_window = nullptr;
+                    }
+                    detachSurface();
+                    appendRuntimeLog("Renderer: surface detached; guest keeps running in background");
+                }
+                if (g_pending_window) {
+                    ANativeWindow* newWindow = g_pending_window;
+                    g_pending_window = nullptr;
+                    detachSurface();
+                    if (attachSurface(newWindow)) {
+                        appendRuntimeLog("Renderer: surface reattached; presenting resumed");
+                    } else {
+                        appendRuntimeLog("Renderer: surface reattach failed; guest keeps running without presenting");
+                        ANativeWindow_release(newWindow);
+                    }
+                }
+            }
             if (g_runtime_init_requested.exchange(false)) {
                 appendRuntimeLog("UI: render thread accepted game start request");
                 std::lock_guard<std::mutex> lock(g_game_dir_mutex);
@@ -2636,13 +2704,18 @@ void renderLoop(ANativeWindow* window) {
                     appendRuntimeLog(line);
                 }
             }
-            HRESULT clearResult = device->lpVtbl->Clear(
-                device, 0, nullptr, D3DCLEAR_TARGET, 0xFF17365Du, 1.0f, 0);
-            if (clearResult != 0) { g_error.store(clearResult); g_stage.store(-7); break; }
-            HRESULT presentResult = device->lpVtbl->Present(
-                device, nullptr, nullptr, nullptr, nullptr);
-            if (presentResult != 0) { g_error.store(presentResult); g_stage.store(-5); break; }
-            g_frames.fetch_add(1);
+            /* No surface (backgrounded): the guest threads keep running;
+             * only presenting pauses. render_frames stays put while
+             * detached; game_frames and the heartbeat keep moving. */
+            if (surface_attached) {
+                HRESULT clearResult = device->lpVtbl->Clear(
+                    device, 0, nullptr, D3DCLEAR_TARGET, 0xFF17365Du, 1.0f, 0);
+                if (clearResult != 0) { g_error.store(clearResult); g_stage.store(-7); break; }
+                HRESULT presentResult = device->lpVtbl->Present(
+                    device, nullptr, nullptr, nullptr, nullptr);
+                if (presentResult != 0) { g_error.store(presentResult); g_stage.store(-5); break; }
+                g_frames.fetch_add(1);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     } else {
@@ -2661,12 +2734,16 @@ void renderLoop(ANativeWindow* window) {
         }
         appendRuntimeLog("Renderer: EGL teardown complete");
     }
-    d3d8_android_set_egl_surface(EGL_NO_DISPLAY, EGL_NO_SURFACE, 0, 0);
-    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroySurface(display, surface);
+    /* Drop any surface request queued after the loop exited; the thread
+     * is going away, so there is no one left to serve it. */
+    {
+        std::lock_guard<std::mutex> lock(g_surface_mutex);
+        if (g_pending_window) { ANativeWindow_release(g_pending_window); g_pending_window = nullptr; }
+        g_detach_requested = false;
+    }
+    detachSurface();
     eglDestroyContext(display, context);
     eglTerminate(display);
-    ANativeWindow_release(window);
     g_running.store(false);
 }
 } // namespace
@@ -2785,11 +2862,36 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStatus(JNIEnv* env, jo
 extern "C" JNIEXPORT void JNICALL
 Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStart(
     JNIEnv* env, jobject, jobject javaSurface) {
-    if (g_running.exchange(true)) return;
-    ANativeWindow* window = ANativeWindow_fromSurface(env, javaSurface);
-    if (!window) { g_running.store(false); return; }
+    ANativeWindow* newWindow = ANativeWindow_fromSurface(env, javaSurface);
+    if (!newWindow) {
+        appendRuntimeLog("Renderer: nativeStart got no window; surface ignored");
+        return;
+    }
+    if (g_running.exchange(true)) {
+        /* Render thread already alive (rotation, or return from
+         * background): queue a surface reattach. The render thread swaps
+         * the EGL window surface; the guest keeps running. */
+        std::lock_guard<std::mutex> lock(g_surface_mutex);
+        if (g_pending_window) ANativeWindow_release(g_pending_window);
+        g_pending_window = newWindow;
+        appendRuntimeLog("Renderer: surface reattach queued");
+        return;
+    }
     if (g_thread.joinable()) g_thread.join();
-    g_thread = std::thread(renderLoop, window);
+    g_thread = std::thread(renderLoop, newWindow);
+}
+
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeSurfaceLost(JNIEnv*, jobject) {
+    /* Surface gone (app backgrounded, rotation): only the EGL window
+     * surface goes away. The render thread keeps looping and the guest
+     * keeps running; presenting resumes on the next nativeStart. This is
+     * deliberately not nativeStop: stopping here is what used to kill
+     * the game whenever the app left the foreground. */
+    std::lock_guard<std::mutex> lock(g_surface_mutex);
+    g_detach_requested = true;
+    appendRuntimeLog("Renderer: surface loss reported; detach queued");
 }
 
 

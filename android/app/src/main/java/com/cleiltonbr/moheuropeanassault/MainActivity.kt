@@ -35,6 +35,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeStatus(): String
     private external fun nativeStart(surface: Surface)
     private external fun nativeStop()
+    private external fun nativeSurfaceLost()
     private external fun nativeShutdown()
     private external fun nativeSetGameDirectory(path: String)
     private external fun nativeConfigureLogging(directory: String)
@@ -95,6 +96,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Capture Android's native tombstone before starting a fresh native session.
         captureHistoricalExitInfo()
         System.loadLibrary("moh_android")
+        // Stop requested from the "Parar jogo" notification action: shut
+        // the game down without building the UI or starting a renderer.
+        // (When the activity is alive in the background the same request
+        // arrives via onNewIntent instead.)
+        if (intent?.action == GameService.ACTION_STOP_GAME) {
+            appendLocalLog("Background: stop requested from notification; stopping game")
+            nativeStop()
+            stopBackgroundService()
+            finish()
+            return
+        }
         // Preserve the previous process diagnostics before starting a fresh log.
         // A native crash kills the process; the user must relaunch the app to share it.
         val previousLog = File(filesDir, "moh-runtime.log")
@@ -166,6 +178,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener {
                 appendLocalLog("UI: start button tapped")
                 nativeRequestGameStart()
+                // Keep the game alive when the app goes to the background
+                // (foreground service + wake lock). If the service cannot
+                // start, the game still works in the foreground only.
+                startBackgroundService()
                 Toast.makeText(this@MainActivity, "Inicialização do jogo solicitada.", Toast.LENGTH_SHORT).show()
             }
         }
@@ -595,6 +611,38 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return super.onGenericMotionEvent(event)
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.action == GameService.ACTION_STOP_GAME) {
+            appendLocalLog("Background: stop requested from notification; stopping game")
+            nativeStop()
+            stopBackgroundService()
+            finish()
+        }
+    }
+
+    private fun startBackgroundService() {
+        try {
+            val svc = Intent(this, GameService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc)
+            } else {
+                startService(svc)
+            }
+            appendLocalLog("Background: game service start requested")
+        } catch (e: Exception) {
+            appendLocalLog("Background: game service failed to start ($e); game continues in foreground only")
+        }
+    }
+
+    private fun stopBackgroundService() {
+        try {
+            stopService(Intent(this, GameService::class.java))
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onPause() {
         autopilot?.stop(); autopilot = null
         touchControls.releaseAll()
@@ -604,11 +652,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) { nativeStart(holder.surface) }
+    // A surface change (rotation, or return from background) reattaches
+    // the new surface; the guest keeps running. The old behaviour
+    // (nativeStop + nativeStart) killed the game on every rotation.
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        nativeStop()
         nativeStart(holder.surface)
     }
-    override fun surfaceDestroyed(holder: SurfaceHolder) { nativeStop() }
+    // Surface gone (app backgrounded): only detach the surface. The
+    // render thread and the guest keep running; presenting resumes on
+    // the next nativeStart. nativeStop() here is what used to kill the
+    // game whenever the app left the foreground.
+    override fun surfaceDestroyed(holder: SurfaceHolder) { nativeSurfaceLost() }
 
     override fun onDestroy() {
         try {
@@ -618,6 +672,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         handler.removeCallbacks(refreshStatus)
         nativeStop()
         nativeShutdown()
+        stopBackgroundService()
         super.onDestroy()
     }
 }
