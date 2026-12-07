@@ -1869,3 +1869,159 @@ Install the APK from the round-10 CI run, INICIAR JOGO, share via ZIP:
    from this round alone**: it diagnoses and delimits (caller,
    cycle, header words); the zeroing writer still has to be named
    from that evidence.
+
+## Round 11 (2026-12-06) — D: files unfound (case), spin named, auditor blind spot
+
+Device log: session 22:23, APK from CI run #279 (round 10). No crash
+(previous exit `[REMOVE TASK]` status 0). Freeze is the same family,
+7 icalls further: icall_count=3656 (was 3649), cs_enters=625/leaves=624,
+esp=0x00F7F554, blocked_caller=0x001F2D1A, blocked_cs=0x00F81610,
+holder_tid=1003 depth=1, game_frames=0, render_frames=281. The extra
+icalls are the `[FILE]` opens below.
+
+### (a) D: — the game cannot find its own files, and it is a case bug
+
+`[FILE]` (round-10 mirror) shows the title opening its save dirs fine
+(`TDATA`, `UDATA\4541005e`, `TitleMeta.xbx`, `TitleImage.xbx`,
+`SaveImage.xbx` — all 0x00000000), then failing, repeatedly:
+
+- `t:\$u\contentmeta.xbx` → 0xC000003A PATH_NOT_FOUND (1x)
+- `D:\eaglrm.o` → 0xC0000034 FILE_NOT_FOUND (1x)
+- `D:\data\game.xml` → PATH_NOT_FOUND — 11x; `D:\data\version.xml` — 11x
+- `D:\data\game.cfg` → PATH_NOT_FOUND — 21x
+- `D:\DATA\LOADING\START.XSH` → FILE_NOT_FOUND (1x)
+
+PATH_NOT_FOUND vs FILE_NOT_FOUND is the tell (proven in
+`kernel_file.c`: `ENOENT` + missing parent → PATH_NOT_FOUND): the
+`D:\data` DIRECTORY does not exist in our mapping, while
+`D:\DATA\LOADING` DOES exist — in uppercase. D: is the Xbox DVD drive;
+on real hardware these files live on the disc. The mapping itself is
+right: `kernel_path.c` maps `D:\` → the game dir, and the rule table's
+`match_prefix` is already case-insensitive. The failure is the POSIX
+`open()` underneath, which is case-sensitive: the disc image carries
+`DATA\`, `EAGLRM.O`, `DATA\LOADING\`, the title asks for `data\`,
+`eaglrm.o`. The title retries 11–21x, gives up, and proceeds to D3D-init
+malloc, where it freezes. This also explains the round-9 reboot
+nondeterminism: in the 17:40 run a D:\ open SUCCEEDED (reboot-path
+callers `sub_001F0593`/`sub_001ED48E` call `HalReturnToFirmware(2)` on
+success); in this run every D:\ open fails. Which file the reboot path
+opens, and why its outcome varies between runs, is still open — the
+`[FILE]` mirror now covers it (see "next log" below).
+
+Fix (`kernel_path.c`, POSIX only — Win32 is case-insensitive already):
+`xbox_case_insensitive_resolve`, called at the end of the POSIX
+`xbox_translate_path`, after the trailing-slash strip. Only runs when
+the exact path does not exist (`stat` fails): each missing component
+is looked up case-insensitively in its parent (`readdir` +
+`strcasecmp`) and replaced by the on-disk casing when found. A
+component with no case-variant match is left as-is (and the rest of
+the path with it), so a genuinely missing file still fails exactly as
+before. Switch: `RECOMP_FILE_CASE_INSENSITIVE`, default 1; `=0`
+restores the old behaviour. Host test added (`tests/kernel_path`,
+new `test_case_insensitive_d_drive`): `D:\data\game.xml` →
+`<game>/DATA/game.xml`, `D:\eaglrm.o` → `<game>/EAGLRM.O`, a genuinely
+missing leaf keeps its spelling (parent corrected); the binary is
+runnable with the switch set to 0 to check the old behaviour.
+
+### (b) The spin is named — and the cycle auditor was blind to it
+
+The caller-capturing sampler worked once cleanly:
+`[SAMPLE] ... caller LR=0x00000076469CC8B8 sub_001F2CC5+0x3358
+(file offset 0x1F358B8)` — `sub_001F2CC5`, `recomp_0014.c:20639`,
+inside `loc_001F311E`, the SECOND bin-0 walk in the CRT allocator
+(`loc_001F3109–312C`): head = heap+0x180, walk while `eax != ecx`,
+take the block when its 16-bit header is big enough, else follow the
+flink. Two other samples have LR inside `__emutls_get_address+0x30`
+(uninformative) and two have GARBAGE LRs (`0x003261F6469CC868`,
+`0x00256176469CC8D0` — valid-looking low 32 bits, garbage high bits:
+x30 held a guest value, not a return address, at signal time).
+
+CORRECTION to round 10: `[HEAP-CYCLE]` said "no flink cycle in 128
+bins" while the thread spins in a flink walk. The auditor's Floyd
+(`cycle_step`) stops at the first out-of-range flink; the GUEST walk
+follows `MEM32(eax)` unconditionally — it reads the flink into `.text`
+(bin 26's node flink `0x0003118D`) and keeps walking code bytes as
+pointers. The auditor never saw the walk's actual path.
+
+Fix (`heap_audit.c`): when the in-heap Floyd ends at an out-of-range
+flink, `trace_out_of_heap` runs a second Floyd over readable guest
+memory (no range check, only read success + 8-alignment, 8192-step
+bound) and reports either `[HEAP-CYCLE] bin N flink cycle OUTSIDE
+the heap at node 0x... (len M) via out-of-range flink 0x... from
+node 0x...` or `[HEAP-TRACE] bin N flink leaves the heap at node
+0x... -> 0x... (N hops, ends ...)`. The first-flink case is traced
+the same way. Host tests added (cases 16–17): a chain leaving the
+heap into a readable 2-node cycle, and one ending unreadable.
+
+Fix (`native_entry.cpp`, `logSample`): the LR is trusted only when
+it resolves into the SAME module as the PC (`dli_fbase` equal);
+otherwise it is reported `INVALID (outside libmoh_android.so -- x30
+held a guest value, not a return address)` instead of the misleading
+"(no symbol; resolve with addr2line)". An in-module LR without a
+symbol still reports its file offset.
+
+### (c) The bin-0 contradiction, and the heap-header verdict
+
+`[HEAP-BINS]` (first beat) says bin 0 is EMPTY (flink = head itself,
+0x00F81210), yet the thread is provably inside walk 3's loop body at
+t=+27.451s, which requires a non-empty chain. The auditor's bin base
+is proved exact by the self-pointer pattern (26 consecutive bins whose
+flink equals their own slot address). So the heap mutated between the
+dump (t=+7.248s) and the sample — or the sample straddles a mutation
+the auditor cannot see. Ruled out as mutators: the main thread (the
+walk is read-only w.r.t. the heap; one insert per call, only via the
+walk itself) and workers entering the heap CS (cs_enters stays 625,
+no `[CS]` contention line for the heap lock). Leading unproven
+hypothesis: a worker waking from the 10 s wait cap writing to the
+heap without the lock. Discriminator shipped: a compact per-beat
+`[HEAP-STATE]` line (bin-0 flink + heap+0x580 lock slot), logged only
+when it CHANGES, next to the audits in the heartbeat.
+
+`[HEAP-HEAD]`: heap+0x000..0x0C0 is ALL ZERO (192 bytes); structure
+only from +0xC0. Bins are populated and the heap has served
+allocations/frees, while the region list is empty (never grew via
+`sub_001F2470`/`sub_001F19DF`). Most consistent with the header fields
+never having been written by the CRT init for THIS heap instance (or
+a selective zeroing of exactly the first 0xC0 bytes); "wrong-base" is
+ruled out by the self-pointer pattern. The allocator only reads
+heap+0x18 (flags OR), +0x1C (max-size check at `loc_001F2EBB`), +0x30
+(total-free counter), +0x160 (bin bitmap) — and since heap+0x1C = 0,
+the large path is unreachable, so the thread reached walk 3 via the
+SMALL-block path (no +0x1C check). Coherent mechanism: a small
+request takes a bin node whose block header is zero → split
+underflows (remainder huge, e.g. the frozen heartbeat's
+`edx=0xFFFFFFFD` = -3) → remainder ≥ 0x80 units → insert into bin 0
+via walk 3. The falsifier (a header snapshot at the first heap-CS
+Enter, never-initialized vs zeroed-after-init) is still open.
+
+### Verification
+
+- Host tests: `heap_audit` 46 → 56 checks (cases 16–17: out-of-heap
+  cycle + trace); `kernel_path` new D: case-insensitive cases (run
+  twice: default and `RECOMP_FILE_CASE_INSENSITIVE=0`).
+- NDK build (`cmake-build2`, `moh_android` +
+  `moh_generated_recomp_arm64`): exit 0; `libmoh_android.so` contains
+  the new symbols; zero undefined `xbox_`/`recomp_`/`ohci`/`apu_`.
+- No CS/heap-lock code touched; Windows untouched; no XBE/assets/
+  generated code; no force-push; no merge; workflow file untouched.
+
+### What the next log must show
+
+Install the APK from the round-11 CI run, INICIAR JOGO, share via ZIP:
+
+1. **`[FILE] D:\data\game.cfg ... 0x00000000`** (and game.xml /
+   version.xml) — the case fix works and the title reads its config.
+   Still failing means the files are genuinely absent from the
+   imported folder (import, not mapping, is then the bug).
+2. **`[HEAP-TRACE]` / `[HEAP-CYCLE] ... OUTSIDE the heap`** — the
+   walk's actual path out of the heap, or a `[HEAP-STATE]` line
+   showing bin 0's flink changing between beats.
+3. **`[SAMPLE] ... caller LR=...`** with a validated LR (no more
+   `INVALID` noise unless x30 really held a guest value).
+4. **If the game reboots again** (125-icall path): a `[FILE]` line
+   naming the file that opened successfully — that settles the
+   round-9 reboot nondeterminism (which D:\ open flips the outcome).
+5. `icall_count` past 3656 / `game_frames > 0` — **not expected
+   from this round alone**: the D: fix unblocks the config load; the
+   heap-corruption writer still has to be named from the new
+   evidence.

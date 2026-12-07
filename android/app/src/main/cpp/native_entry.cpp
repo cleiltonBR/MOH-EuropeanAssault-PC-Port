@@ -568,9 +568,19 @@ void heartbeatThreadMain() {
                     Dl_info lrInfo{};
                     const bool hasPc =
                         dladdr((const void*)pc, &info) && info.dli_sname;
-                    const bool hasLr =
-                        lr != 0 && dladdr((const void*)lr, &lrInfo) &&
-                        lrInfo.dli_sname;
+                    /* Round 11: x30 holds a guest value, not a return
+                     * address, whenever the signal lands mid-helper
+                     * (the 22:23 log's 0x003261F6469CC868 /
+                     * 0x00256176469CC8D0 are guest values with garbage
+                     * high bits). The LR is trustworthy only when it
+                     * resolves into the SAME module as the PC; an LR
+                     * outside it is reported as invalid, never
+                     * resolved as if it were code. */
+                    const bool lrInModule =
+                        lr != 0 && info.dli_fbase != nullptr &&
+                        dladdr((const void*)lr, &lrInfo) &&
+                        lrInfo.dli_fbase == info.dli_fbase;
+                    const bool hasLr = lrInModule && lrInfo.dli_sname;
                     char sample[960];
                     char caller[384];
                     if (hasLr) {
@@ -584,11 +594,23 @@ void heartbeatThreadMain() {
                                  (unsigned long long)((uintptr_t)lr -
                                      (uintptr_t)lrInfo.dli_fbase));
                     } else if (lr != 0) {
-                        snprintf(caller, sizeof(caller),
-                                 " caller LR=0x%016llX (no symbol;"
-                                 " resolve with addr2line against"
-                                 " libmoh_android.so)",
-                                 (unsigned long long)lr);
+                        if (lrInModule) {
+                            snprintf(caller, sizeof(caller),
+                                     " caller LR=0x%016llX (in"
+                                     " libmoh_android.so but no symbol;"
+                                     " resolve with addr2line)"
+                                     " (file offset 0x%llX)",
+                                     (unsigned long long)lr,
+                                     (unsigned long long)((uintptr_t)lr -
+                                         (uintptr_t)lrInfo.dli_fbase));
+                        } else {
+                            snprintf(caller, sizeof(caller),
+                                     " caller LR=0x%016llX INVALID"
+                                     " (outside libmoh_android.so -- x30"
+                                     " held a guest value, not a return"
+                                     " address)",
+                                     (unsigned long long)lr);
+                        }
                     } else {
                         snprintf(caller, sizeof(caller),
                                  " caller LR=0 (none recorded)");
@@ -804,6 +826,29 @@ void heartbeatThreadMain() {
                 confirmAndLog(cycle, lastCycle, sizeof(lastCycle),
                               pendingCycle, sizeof(pendingCycle),
                               &firstCycleMs, ms);
+                /* Round 11: compact per-beat heap state, logged only
+                 * when it CHANGES. The 22:23 log's contradiction --
+                 * bin 0 empty in the first-beat [HEAP-BINS] dump, yet
+                 * the thread spinning in the bin-0 walk at t=+27s --
+                 * means the heap mutated between beats, and nothing
+                 * re-dumped it. bin-0's flink + the heap lock slot
+                 * are the two words that name that mutation. */
+                static char lastState[256] = {0};
+                static char pendingState[256] = {0};
+                static long long firstStateMs = -1;
+                {
+                    uint32_t bin0 = 0, lockSlot = 0;
+                    char state[256];
+                    heapMem32(heapBase + 0x180u, &bin0);
+                    heapMem32(heapBase + 0x580u, &lockSlot);
+                    snprintf(state, sizeof(state),
+                             "[HEAP-STATE] bin0 flink=0x%08X lock slot"
+                             " (heap+0x580)=0x%08X (heap 0x%08X)",
+                             bin0, lockSlot, heapBase);
+                    confirmAndLog(state, lastState, sizeof(lastState),
+                                  pendingState, sizeof(pendingState),
+                                  &firstStateMs, ms);
+                }
                 /* Round 10: one-time dump of the heap header words and
                  * every bin-head flink, on the first beat the heap is
                  * known. The [HEAP] line alone cannot say whether the
