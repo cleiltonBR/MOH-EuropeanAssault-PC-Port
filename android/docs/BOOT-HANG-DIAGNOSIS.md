@@ -3439,3 +3439,96 @@ is not needed for the fix.
 4. `icall_count` past 13841, `D3D/NV2A synchronization installed`,
    `game_frames > 0` if the boot advances; or the next spinning
    function if it freezes again.
+
+## Round 22 -- frame limiter spins on vblanks that never arrive (17:02 log, 122 s)
+
+- Round 21 proven live: `[2E4780] call #1 ... espFix=+20
+  regsRestored=3 ebx=0x8000->0x4 esi=0x4000->0x83917D80`,
+  calls #2-4 `ebx=0->3, 0->2, 0->1` -- the BF900 loop counted
+  down 4,3,2,1 and COMPLETED. All 4 logged 1D0EA0 calls (ok). No
+  crash, no `[BF900] frozen` (the loop finished, so the gate never
+  needed to fire). `[2DDEB0] call #3/#4 espFix=+20` (smaller than
+  round 20's +40/+44: the 2E4780 wrapper now fixes esp too).
+- New spin: 5 samples name frameLR `sub_000137C0+0xC`; one direct
+  PC hit resolves (shift +0x30) to `game_patch_000137C0+0x478` =
+  `game_patches.c:302`, inside `loc_000137E0` -- the limiter's
+  spin: `edx = MEM32(0x38DC8C) - MEM32(0x38DC6C); if (edx <
+  MEM32(0x3727D4)) goto loc_000137E0`. It spins until 2 vblanks
+  pass since the last frame. `0x38DC8C` advances ONLY in
+  `game_vblank_callback` (sub_00013130, game_patches.c:184),
+  reached only by indirect call from the D3D vblank DPC.
+  `render_frames` frozen at 768, `game_frames=0`,
+  `stack_ret=0x00137EE8`.
+- Why no vblank ever arrives (kernel_bridge.c, all three links
+  are needed and the first is already broken on Android):
+  1. The paced 60 Hz schedule runs ONLY on the kernel timer
+     thread (`kernel_timer_loop_ns` -> `kernel_vblank_tick_ns` ->
+     `kernel_vblank_raise`), and the timer thread is created
+     ONLY by the title's first `KeSetTimer/KeSetTimerEx`
+     (`kernel_set_timer`, the sole `CreateThread` site). No
+     timer set, no thread, no schedule, no DPC draining.
+  2. A raise also needs the NV2A ISR connected
+     (`xbox_GetConnectedInterrupt(NV2A_VECTOR=3)`) and
+     `PCRTC_INTR_EN_0`'s vblank bit set ("D3D enables the vblank
+     interrupt once it has connected its ISR. Until then the
+     hardware raises nothing").
+  3. On raise, the ISR queues the DPC, which runs on the timer
+     thread (or the gate holder at a safe point); the game's DPC
+     routine then calls the registered callback 0x13130, and
+     only then does `0x38DC8C` advance. The vblank-ack thread
+     itself starts on the first vblank (INIT_ONCE), so it never
+     starts either.
+  The `[NV2A]` stderr lines cannot confirm any of this on
+  device: stderr is not captured in `moh-runtime.log`.
+- The icall climb (~1640/s, 16978 -> 158906 over ~87 s) is NOT
+  the render thread: `g_icall_count` and the icall ring are
+  GLOBAL (shared trace), and the render thread is parked in the
+  limiter (constant esp 0x00F7F6B0, eax=0, ecx=3, edx=0). The
+  icalls come from the game's worker threads polling in kernel
+  wait loops: `sub_001ED659` (recomp_0014.c:782) re-waits
+  `NtWaitForSingleObjectEx` on STATUS_TIMEOUT (0x101), and
+  `sub_001EFE34` (recomp_0014.c:9740) re-waits
+  `KeWaitForMultipleObjects` on error -- each iteration costs
+  ~4 icalls (EnterCS + wait + LeaveCS + ...), ~400 iterations/s
+  matches the ~400/s `cs_enters` climb. Harmless polling, not
+  the freeze.
+- Also proven in this log: the game never called
+  `D3D_BlockOnTime` -- `sub_002DE0C0_enter` HAS a call site in
+  the generated code (recomp_0020.c:31399-31400) yet no
+  install/bail line ever appeared, so the D3D/NV2A sync
+  installer (gated on the first BlockOnTime) never ran. It is
+  gated on a call the game makes only after the limiter
+  returns, not on the vblank chain.
+- Fix (this round, `native_entry.cpp` only): default
+  `RECOMP_FPS=61` in the Windows-parity table (only when
+  unset). The limiter's existing host-clock path
+  (`patch_fps`/`patch_tick`, game_patches.c:197-224) paces on
+  `QueryPerformanceCounter`, which is real on POSIX
+  (`CLOCK_MONOTONIC`, win32_compat.c:1395) -- the PC port's own
+  proven fallback for >60 Hz displays. 61 is the smallest
+  value the patch accepts (`n <= 60` is off) and paces at
+  ~60 fps, like the Windows default (`RECOMP_60FPS=1`).
+  An explicit `RECOMP_FPS`/`RECOMP_60FPS` overrides it;
+  `RECOMP_FPS=0` restores vblank pacing. Real vblank delivery
+  is NOT repaired here -- the timer-thread gate is still
+  open -- because no device evidence yet says which of the
+  three links is broken, and the game must advance first.
+- Diagnostics (same round, heartbeat only): the heartbeat now
+  logs `vblank=%u` (`xbox_VblankCount()`, the runtime's raised
+  count) and `game_vb=%u` (`MEM32(0x38DC8C)` via `heapMem32`).
+  Next log: `vblank=0` + `game_vb` frozen means raises never
+  happen; `vblank>0` + `game_vb` frozen means raises happen
+  but the callback never fires; both advancing means real
+  vblanks work once the game moves.
+
+### What the next log should show
+
+1. `[GAME] frame limiter on a 61 Hz host clock` is stderr-only
+   (logcat), so do not expect it in the ZIP. Instead: the
+   limiter returning -- `game_frames > 0`, `render_frames`
+   advancing past 768, `icall_count` past 158906.
+2. `vblank=%u game_vb=%u` on the heartbeat lines -- the vblank
+   chain's live state (see above for how to read it).
+3. `D3D/NV2A synchronization installed` once the game reaches
+   its first `D3D_BlockOnTime`, or the next spinning function
+   if it freezes again.

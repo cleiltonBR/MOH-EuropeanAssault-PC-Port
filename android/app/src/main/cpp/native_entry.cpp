@@ -1706,9 +1706,16 @@ void heartbeatThreadMain() {
             bf900DiagLogged = false;
             bf900ExitLogged = false;
         }
+        /* Round 22: vblank delivery state -- the runtime's raised
+         * count (xbox_VblankCount, 0 while RECOMP_VBLANK is off or
+         * no raise ever happened) and the title's own counter at
+         * 0x38DC8C, which only game_vblank_callback advances. */
+        const uint32_t vblankCount = xbox_VblankCount();
+        uint32_t gameVb = 0;
+        (void)heapMem32(0x38DC8Cu, &gameVb);
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
-                 " game_frames=%llu esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X"
+                 " game_frames=%llu vblank=%u game_vb=%u esp=0x%08X eax=0x%08X ecx=0x%08X edx=0x%08X"
                  " icall_count=%llu last_icall=0x%08X"
                  " blocked_caller=0x%08X blocked_cs=0x%08X blocked_ord=%u blocked_slot=%u"
                  " holder_tid=%u waiter_tid=%u owner_site=0x%08X depth=%u"
@@ -1717,7 +1724,7 @@ void heartbeatThreadMain() {
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
                  " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
-                 g_frames.load(), g_game_frames.load(), esp, eax, ecx, edx,
+                 g_frames.load(), g_game_frames.load(), vblankCount, gameVb, esp, eax, ecx, edx,
                  (unsigned long long)g_icall_count, lastIcall,
                  g_moh_blocked_caller, g_moh_blocked_cs_va,
                  g_moh_blocked_ordinal, g_moh_blocked_slot,
@@ -3269,6 +3276,26 @@ void initializeXboxRuntimeLocked() {
      *   logged ([CS] UNBALANCED LEAVE) instead of clearing the owner
      *   record and attempting a doomed unlock. RECOMP_CS_GUARD=0
      *   restores the old behaviour.
+     * - RECOMP_FPS=61 (round 22): the frame limiter
+     *   (game_patch_000137C0, game_patches.c) spins on the title's
+     *   vblank counter 0x38DC8C, which only advances in
+     *   game_vblank_callback -- reached only by indirect call from
+     *   the D3D vblank DPC. On Android no vblank ever arrives: the
+     *   paced schedule runs only on the kernel timer thread, which
+     *   starts only on the title's first KeSetTimer, and a raise
+     *   also needs PCRTC_INTR_EN_0 set and the NV2A ISR connected
+     *   (kernel_bridge.c). The limiter therefore never returns and
+     *   the game never presents past boot. RECOMP_FPS paces the
+     *   limiter on the host clock instead (patch_tick via
+     *   QueryPerformanceCounter, real on POSIX/CLOCK_MONOTONIC) --
+     *   the PC port's own proven fallback for >60 Hz displays.
+     *   61 is the smallest value the patch accepts (>60) and paces
+     *   at ~60 fps, like the Windows default (RECOMP_60FPS=1).
+     *   An explicit RECOMP_FPS (or RECOMP_60FPS=1) overrides this
+     *   default; RECOMP_FPS=0 restores vblank pacing. The
+     *   heartbeat logs vblank= (the runtime's raised count) and
+     *   game_vb= (0x38DC8C) so a later round can repair real vblank
+     *   delivery with evidence instead of guessing.
      * RECOMP_FB_WINDOW and RECOMP_GPU are desktop-only (the desktop
      * framebuffer window); Android renders into the EGL surface, so they
      * stay unset here.
@@ -3277,6 +3304,7 @@ void initializeXboxRuntimeLocked() {
     static const char *const kMohRuntimeDefaults[][2] = {
         {"RECOMP_PB_EXEC", "1"},
         {"RECOMP_VBLANK", "paced"},
+        {"RECOMP_FPS", "61"},
         {"RECOMP_AC97_READY", "1"},
         {"RECOMP_GUEST_LOCK", "1"},
         {"RECOMP_TITLE_KEVENTS", "1"},
