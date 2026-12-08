@@ -5766,3 +5766,127 @@ moved on.
    (0x1000 should still read 0x00100100; the chosen seed W is
    logged in the cut line).
 3. game_frames past 3.
+
+## Round 41 (2026-12-08) — the 18:46 log proves round 40 (null-head cut fires) but freezes in sub_0026E380 called from sub_0026DDE0, where the 26E380 repair gate is blind
+
+### What the 18:46 log proved (build 40, 465 lines, ~334 s, no crash)
+
+- **Round 40 PROVEN -- the null-head cut fired and worked:**
+  `[1D2AA0] null-head probe: VA0 0x10010000 obj 0x83978600 o28
+  0x00000001 scratch[0x1000]=0x00100100 [0x1004]=0x00000000`,
+  `[1D2AA0] null-head scratch: 00100100 00000000 00000000
+  6C617620 76206575 ...` (words at 0x100C.. hold the ASCII
+  " value value value" -- string data, not zeros), then
+  `[1D2AA0] null-head cut: VA0 0x10010000 -> 0, obj head ->
+  0x00001008 (verify obj 0x00001008 VA0 0x00000000 w 0x00000000
+  w-4 0x00000000) #1`. The game advanced past 001D2AA0:
+  icall 14508 -> 14615.
+- **Round 39 again:** no SIGABRT, zero `[APU-GUARD]` lines.
+- **Round 37 again:** allocator unblocked in ~8 s (samples named
+  the malloc wrapper sub_002BED7C, the round-37 gate).
+- **Round 36 again:** free() unblocked twice (self-cut at 14421,
+  then a 2-node cycle [0x83911200 0x83913630] at 14615 with
+  back-edge + register cut + live beat).
+- **New record: icall 15069** (previous max 14611).
+  Progression: 2807 -> 13905 -> 13986 -> 14032 -> 14074 (rehash
+  phase, ~110 s) -> 14421 -> 14432 -> 14457 -> 14508 -> 14615 ->
+  15069. game_frames=3 throughout; menu still not proven.
+- **Surface loss/reattach mid-run** ("surface loss reported;
+  detach queued" at t~+219 s, "surface reattach queued" twice
+  near the end): background mode handled it, no crash, game kept
+  running. Not a blocker.
+
+### The new freeze: sub_0026E380 via sub_0026DDE0 at icall 15069
+
+- From t=+212 s to the end of the log (t=+334 s, ~122 s) icall
+  is stuck at 15069. Every sample names the same caller:
+  `caller frameLR=... sub_0026DDE0+0xB40 (file offset 0xB0B638)`,
+  PC in `__emutls_get_address` / `pthread_getspecific`.
+- The `+0xB40` is a HOST offset (the sampler prints
+  `frameLr - dli_saddr`). `llvm-addr2line` on the local .so at
+  file offset 0xB0B638 resolves to `sub_0026DDE0`,
+  recomp_0016.c:33391 -- `MEM32(ebp + 4) = eax;` at
+  loc_0026DE74, the instruction right after the
+  `RECOMP_ABI_CALL(0x0026E380, sub_0026E380)` at
+  recomp_0016.c:33388 (loc_0026DE60). The frameLR is the return
+  address, so the thread is INSIDE sub_0026E380, called from
+  sub_0026DDE0's per-constant loop (the Lua chunk constant
+  loader: it interns one constant string per iteration via
+  26E380, then dispatches on the constant-type tag).
+- The frozen registers are live (recomp_types.h: eax/ecx/edx/esp
+  and ebx/esi/edi are TLS globals, `g_eax` etc.): eax=0x00F8007E,
+  ecx=edx=0x5183C1C2, esp=0x00F7F2B4, stable across the whole
+  freeze.
+- Why the spin is the bucket-chain walk (recomp_0016.c:34415+),
+  not the hash loop: the hash loop (`eax -= step`, step =
+  (len>>5)+1 >= 1, exit when eax < step unsigned) provably
+  terminates -- eax strictly decreases every iteration, so a
+  122 s freeze with a constant eax cannot be the hash loop. The
+  chain walk (`eax = MEM32(eax)`, repeat while eax != 0) is the
+  only non-terminating loop in 26E380. The frozen eax
+  (0x00F8007E) is the same poisoned node as every previous
+  26E380 freeze, and the 18:46 log itself shows it as a 1-node
+  self-loop ("chain cycle: 1 node, repeat 0x00F8007E, back edge
+  0x00F8007E -> 0x00F8007E", lines 238/254) -- a walk on that
+  node never advances eax.
+- Open question, stated honestly: ecx=edx=0x5183C1C2 does not fit
+  the walk's usual values (earlier freezes showed ecx=bucket 11,
+  edx=hash). It is not explained by the bucket computation
+  ((count-1) & hash with count 32 gives a 0..31 index) nor by
+  the cmpsb counter (which decrements and breaks at the first
+  mismatching byte). It does not change the fix: the chain trace
+  starts from curEax only, and the bucket/string diagnostics
+  fail gracefully (the bucket check `(cnt-1) & hash == bucket`
+  rejects 0x5183C1C2 and logs "unreadable" instead of writing).
+
+### Why the 26E380 repair never fired: the gate is blind to 26DDE0
+
+- The repair gate requires `sampleFunc`/`samplePcFunc` to be
+  sub_0026E380, sub_00270B60 or sub_0026BD60. During the 15069
+  freeze every sample named sub_0026DDE0 (frameLR = return into
+  the caller) with the PC in the TLS helper -- neither matches
+  -- so the gate stayed closed for ~122 s even though
+  frozenSamples was far past 3 and the frozen eax is exactly
+  the cycle the repair cuts.
+- Contrast with the same log's earlier phase: the "end"/"or"
+  lookups fired the repair (lines 238-258) because those samples
+  named sub_00270B60, which IS in the gate list. The repair
+  itself works; only the gate is blind to this caller.
+- Same family as round 37 (allocator gates had to accept the
+  malloc wrappers sub_002BED7C/sub_002BEDA3) and round 38
+  (rehash gates had to accept the insert frame sub_0026E2E0):
+  the sampler names the caller, the gate needs the callee's
+  callers.
+
+### Fix
+
+1. 26E380 repair gate (same `RECOMP_26E380_REPAIR` switch, no
+   new switch): accept `sampleFunc`/`samplePcFunc` ==
+   "sub_0026DDE0" alongside 26E380/270B60/26BD60. The trace
+   below the gate is self-validating -- it cuts only when it
+   actually finds a cycle by tracing from curEax (bounded
+   64-node visited set) -- and the slot-zeroing keeps its own
+   bucket/hash validation, so widening the gate cannot write
+   blind. No other gate needed a change: the rehash repair
+   already fired in this log (20 buckets zeroed, lines 275-295).
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2); `.so` contains the
+  unchanged `[26E380]` strings; zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols; only the 6
+  pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380] chain cycle: 1 node, repeat 0x00F8007E ...` and a
+   cut line at icall 15069 (the gate now opens on the 26DDE0
+   samples), then icall past 15069.
+2. game_frames past 3.
+3. If the bucket diagnostic logs "bucket ... unreadable", that
+   is the expected graceful failure for the 0x5183C1C2
+   ecx/edx -- the chain cut is the part that matters; the slot
+   may need a follow-up once the next freeze names the bucket.

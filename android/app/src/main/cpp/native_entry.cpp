@@ -3253,14 +3253,32 @@ void heartbeatThreadMain() {
                  * inside the gate below, trace-based (round 26
                  * required the cursor to equal the cut node, which no
                  * longer holds once the cut lands on the back edge of
-                 * a multi-node cycle). */
+                 * a multi-node cycle).
+                 * Round 41: the gate also accepts sub_0026DDE0, the
+                 * Lua constant loader whose per-constant loop calls
+                 * sub_0026E380 (recomp_0016.c:33388, return
+                 * 0x0026DE74). The 18:46 log froze at icall 15069
+                 * inside the lookup for ~122 s with the frozen eax
+                 * the same 1-node self-loop (0x00F8007E) the repair
+                 * cuts -- but every sample named the caller 26DDE0
+                 * (frameLR = return into 26DDE0; PC in the TLS
+                 * helper), so the gate never opened. Same family as
+                 * round 37 (allocator wrappers) and round 38
+                 * (rehash insert frame): the sampler names the
+                 * caller, the gate needs the callee's callers. The
+                 * trace below is self-validating (it cuts only on a
+                 * cycle found from curEax), and the slot-zeroing
+                 * keeps its own bucket/hash validation, so widening
+                 * the gate cannot write blind. */
                 if (frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_0026E380") == 0 ||
                      strcmp(samplePcFunc, "sub_0026E380") == 0 ||
                      strcmp(sampleFunc, "sub_00270B60") == 0 ||
                      strcmp(samplePcFunc, "sub_00270B60") == 0 ||
                      strcmp(sampleFunc, "sub_0026BD60") == 0 ||
-                     strcmp(samplePcFunc, "sub_0026BD60") == 0) &&
+                     strcmp(samplePcFunc, "sub_0026BD60") == 0 ||
+                     strcmp(sampleFunc, "sub_0026DDE0") == 0 ||
+                     strcmp(samplePcFunc, "sub_0026DDE0") == 0) &&
                     moh_26e380_repair_enabled() && g_hb_eax) {
                     const uint32_t curEax = *g_hb_eax;
                     const uint32_t curEcx = g_hb_ecx ? *g_hb_ecx : 0;
