@@ -2970,12 +2970,42 @@ void heartbeatThreadMain() {
                  * write repeats every frozen beat -- a rescue is not
                  * a list mutation, it only forces the walk to take
                  * its own "bin exhausted" exit. */
+                /* Round 37 (2026-12-08): the 15:12 device log proves
+                 * the gate above is too narrow and cost ~71 s. The
+                 * game froze at icall 13890 (allocator bin-0 walk:
+                 * eax=0, ecx=bin-0 head, edx=0xFFFFFFFD, heap bins
+                 * 0,2,4,5,6 corrupt from t=+35 s) but the repair
+                 * fired only at ~t=+106 s. Seven consecutive
+                 * [SAMPLE]s named the caller sub_002BED7C (frameLR
+                 * in the malloc wrapper sub_002BEDA3, resolved by
+                 * dladdr to the nearest symbol below it) with the
+                 * PC in __emutls_get_address -- the recompiled
+                 * code's TLS helper -- so neither sampleFunc nor
+                 * samplePcFunc was ever sub_001F2CC5 until one
+                 * sample finally landed inside the allocator's
+                 * body. The PC sits in the TLS helper on most
+                 * beats, so keying the gate on the PC function is
+                 * a lottery. The wrappers sub_002BED7C/sub_002BEDA3
+                 * only ever run on the allocation path (2BEDCF ->
+                 * 2BEDA3 -> 2BED7C -> malloc), and the auditor
+                 * independently proves the heap corrupt, so naming
+                 * them opens the gate ~65 s earlier at no extra
+                 * risk: the repair only cuts links the auditor
+                 * proved bad and re-verifies the list. The rescue
+                 * below keeps its own register check (ecx == bin-0
+                 * head), so a spin in 2BEDA3's retry helper
+                 * (sub_002C430E) can never trigger a bogus cursor
+                 * write. */
                 static bool heapRepairAttempted = false;
                 if (frozenSamples == 0)
                     heapRepairAttempted = false;
                 if (!heapRepairAttempted && frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
-                     strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
+                     strcmp(samplePcFunc, "sub_001F2CC5") == 0 ||
+                     strcmp(sampleFunc, "sub_002BED7C") == 0 ||
+                     strcmp(samplePcFunc, "sub_002BED7C") == 0 ||
+                     strcmp(sampleFunc, "sub_002BEDA3") == 0 ||
+                     strcmp(samplePcFunc, "sub_002BEDA3") == 0) &&
                     moh_heap_repair_enabled()) {
                     heapRepairAttempted = true;
                     char repair[1024];
@@ -3041,7 +3071,11 @@ void heartbeatThreadMain() {
                     heapRescueLogged = false;
                 if (frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
-                     strcmp(samplePcFunc, "sub_001F2CC5") == 0) &&
+                     strcmp(samplePcFunc, "sub_001F2CC5") == 0 ||
+                     strcmp(sampleFunc, "sub_002BED7C") == 0 ||
+                     strcmp(samplePcFunc, "sub_002BED7C") == 0 ||
+                     strcmp(sampleFunc, "sub_002BEDA3") == 0 ||
+                     strcmp(samplePcFunc, "sub_002BEDA3") == 0) &&
                     moh_heap_repair_enabled() && g_hb_eax && g_hb_ecx) {
                     const uint32_t bin0Head = heapBase + 0x180u;
                     const uint32_t curEax = *g_hb_eax;
@@ -3296,19 +3330,59 @@ void heartbeatThreadMain() {
                                     uint32_t vnext = 0;
                                     const bool vok = heapMem32(
                                         chainVerifyNode, &vnext);
-                                    char vline[192];
-                                    if (vok)
+                                    char vline[256];
+                                    if (vok) {
+                                        /* Round 37: read the node's
+                                         * header too (hash at +8, len
+                                         * at +0xC, string bytes at
+                                         * +0x10). The 15:12 log proves
+                                         * the cycle re-forms after a
+                                         * landed cut -- the next lookup
+                                         * in bucket 11 freezes on the
+                                         * same node -- but the writer
+                                         * is NOT provable from the
+                                         * log: if the header is the
+                                         * just-inserted entry (hash
+                                         * 0x3246B, len 3, "end"), the
+                                         * insert's malloc returned the
+                                         * garbage address and linked
+                                         * it with a stale head; if the
+                                         * words are garbage, another
+                                         * writer re-planted the node.
+                                         * Read-only; the line still
+                                         * reports re-formed / cut
+                                         * stuck / other. */
+                                        uint32_t vhash = 0, vlen = 0;
+                                        char vstr[13] = {0};
+                                        (void)heapMem32(chainVerifyNode + 8u,
+                                                        &vhash);
+                                        (void)heapMem32(chainVerifyNode + 0xCu,
+                                                        &vlen);
+                                        for (uint32_t k = 0; k < 12u; ++k) {
+                                            uint8_t b = 0;
+                                            if (!heapMem8(chainVerifyNode +
+                                                              0x10u + k,
+                                                          &b))
+                                                break;
+                                            vstr[k] = (b >= 0x20 && b < 0x7F)
+                                                          ? (char)b
+                                                          : '.';
+                                            vstr[k + 1] = '\0';
+                                        }
+                                        vstr[12] = '\0';
                                         snprintf(vline, sizeof(vline),
                                                  "[26E380] verify node"
                                                  " 0x%08X next 0x%08X"
-                                                 " after cut (%s)",
+                                                 " after cut (%s) hash"
+                                                 " 0x%08X len %u \"%s\"",
                                                  chainVerifyNode, vnext,
                                                  vnext == chainVerifyNode
                                                      ? "re-formed"
                                                      : (vnext == 0
                                                             ? "cut stuck"
-                                                            : "other"));
-                                    else
+                                                            : "other"),
+                                                 vhash, vlen, vstr);
+                                    } else
                                         snprintf(vline, sizeof(vline),
                                                  "[26E380] verify node"
                                                  " 0x%08X unreadable"

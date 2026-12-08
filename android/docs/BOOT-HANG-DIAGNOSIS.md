@@ -5302,3 +5302,88 @@ moved on.
 3. Let the test run at least 60 s AFTER the freeze before pulling the
    log: the 14:29 log ended only 5 s after the cuts fired, shorter
    than the ~8 s unblock latency seen in the 13:23 log.
+
+## Round 37 (2026-12-08) — the allocator repair waited ~71 s because the sampler names the malloc wrapper, not the allocator; the 26E380 cycle re-forms after a landed cut
+
+### What the 15:12 log proved (round 36 build, 291 lines, ~142 s, no crash)
+
+- The game never reached 1B9FC5 (no `[1B9FC5]` / `[1D2AA0]` / `[NEG1]`
+  lines): max icall 14044, game_frames=3. Round 36's post-cut liveness
+  is STILL untested -- the run regressed to an earlier phase than the
+  14:29 run (icall 14440). Round 36 only touches the 1B9FC5 path, which
+  never fired, so this is run-to-run variance in the earlier phases,
+  not a round-36 regression.
+- Allocator freeze at icall 13890 lasted ~71 s (t=+35 s to ~t=+106 s):
+  render thread spinning with eax=0, ecx=bin-0 head 0x00F81180,
+  edx=0xFFFFFFFD (split remainder -3), heap bins 0,2,4,5,6 corrupt
+  from t=+35 s. `[HEAP-REPAIR]` + `[HEAP-RESCUE]` fired only after a
+  `[SAMPLE]` at ~t=+106 s finally named sub_001F2CC5+0x3348; the game
+  advanced to 13971 within 10 s.
+- Root cause of the delay (proven, code + log): the repair/rescue gates
+  require sampleFunc/samplePcFunc == sub_001F2CC5, but 7 consecutive
+  samples named the caller sub_002BED7C (frameLR inside the malloc
+  wrapper sub_002BEDA3; dladdr reports the nearest symbol below it)
+  with the PC in `__emutls_get_address` -- the recompiled code's TLS
+  helper. The PC sits in the TLS helper on most beats, so the gate is
+  a lottery. addr2line on the sample offsets confirms: frameLR
+  0xA5207C = sub_002BEDA3 (recomp_0017.c:145159) -- 2BEDA3 is the
+  retrying malloc wrapper (2BEDCF -> 2BEDA3 -> 2BED7C -> 1F0143 ->
+  1F2CC5; on NULL it calls 2C430E and retries).
+- 26E380 fired twice for the same 1-node cycle (node 0x00F8007E,
+  bucket 11): lookup "end" (hash 0x3246B) then "or" (hash 0x162B). Each
+  cut unblocked exactly one lookup (icall 13971 -> 14019 -> 14044).
+  The verify line proves the re-formation: "verify node 0x00F8007E
+  next 0x00F8007E after cut (re-formed)" and the bucket-11 slot held
+  0x00F8007E again. The writer is NOT provable from the log: the
+  insert's link (node.next = old head) can only produce next=self if
+  malloc returned 0x00F8007E AND the slot held 0x00F8007E at the
+  insert's read -- but the repair zeroed the slot in the same beat as
+  the cut, and the count stayed 32 (no grow/rehash between the
+  episodes). Code-level candidates (insert+malloc from corrupt free
+  lists) contradict the slot evidence; no other writer is visible in
+  the window.
+- Final freeze (icall 14044) is only ~6-10 s old at log pull: the render
+  thread is at the insert's grow call (sub_0026E2E0,
+  recomp_0016.c:34312, calling sub_0026E240 rehash). Unjudged -- the
+  rehash re-inserts ~33 entries through the corrupt heap and may just
+  be slow. The next log (with the 60 s wait) decides it. The rehash
+  repair gate was NOT widened: it needs ebx = the table pointer, which
+  only holds inside the rehash itself; opening it on the insert's
+  frame would latch the one-shot repair on a false trigger.
+
+### Fix
+
+1. Heap-repair + heap-rescue gates now also accept the allocator
+   wrappers sub_002BED7C / sub_002BEDA3 (sampleFunc or samplePcFunc).
+   Same `RECOMP_HEAP_REPAIR` switch, same frozenSamples>=3. The
+   wrappers only run on the allocation path and the auditor
+   independently proves the heap corrupt, so the repair fires ~65 s
+   earlier at no extra risk; the rescue keeps its register check
+   (ecx == bin-0 head), so a spin in 2BEDA3's retry helper can never
+   trigger a bogus cursor write.
+2. Diagnostic: the `[26E380] verify node ...` line now also logs the
+   node's header (hash +8, len +0xC, string bytes +0x10). The next log
+   decides the writer: header == (0x3246B, 3, "end") proves the
+   insert's malloc returned 0x00F8007E; garbage words prove another
+   writer.
+
+### Verification
+
+- Local NDK build exit 0 (full build); `.so` (96,075,696 bytes)
+  contains the new verify string; zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols; only the 6 pre-existing
+  warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. The allocator freeze unblocking in ~6 s instead of ~71 s (repair /
+   rescue firing on the first frozen beats naming 2BED7C/2BEDA3).
+2. `[26E380] verify node ... (re-formed) hash 0x... len ... "..."` --
+   the header names the writer.
+3. `[1B9FC5] live beat:` lines (round 36 still untested), icall past
+   14440, `[1D2AA0] zero-stride cut ... src obj`, game_frames past 3.
+4. Whether the 14044 rehash completed or froze (needs the 60 s wait
+   after the freeze).
