@@ -5526,3 +5526,140 @@ moved on.
 3. The grow/rehash phase completing in seconds, not ~220 s
    (icall 14087 -> 14433 quickly).
 4. game_frames past 3.
+
+## Round 39 (2026-12-08) — the 16:50 log is a SIGABRT in the APU voice path: Debug-build assert()s on guest-controlled data; the round-38 null-head cut is still untested
+
+### Log (2026-12-08 16:50:23, build 38, crashed session 314 lines, ~107 s)
+
+- Cleilton: "acho que crashou, pois o aplicativo fechou sozinho".
+  Confirmed: `FATAL NATIVE SIGNAL: 6` (SIGABRT),
+  fault_addr=0x2B4F00005A10 (garbage -- abort, not a fault address),
+  abort_tid=0x5A5B (23131), Android exit info reason=2 status=6. The
+  current session (8 lines) never started the game; the crash was in
+  the previous session (`moh-runtime-previous.log`, 314 lines,
+  `moh-crash-previous.marker` present).
+- What the crashed session proved before the abort: 57D0 exit-write
+  fired; worker #5 spawned; data files opened;
+  BF900/1D0EA0/2DDEB0/2E4780 hooks fired; allocator freeze at icall
+  13949 repaired in ~8 s (round 37 gate works -- sampler named
+  sub_002BED7C); string-table cycle cut twice ("end" hash 0x3246B,
+  then "or" hash 0x162B; verify node 0x00F8007E re-formed as "not"
+  hash 0x36AF1); rehash fired (21 buckets zeroed, rehash cursor
+  0x00F8007E self-loop memory cut, new bucket 27) and COMPLETED -- a
+  sample landed in sub_0026E240+0x7B8 (rehash body) with caller
+  sub_0026E2E0+0x1100, so round 38's rehash gate widening WORKED;
+  icall advanced 14103 -> 14176 at t=+77 s. Then froze at icall
+  14176 in sub_0026DDE0+0x292C (PC in `__emutls_get_address`),
+  game_frames=3, and aborted at ~t=+107 s.
+- The game NEVER reached 1B9FC5/1D2AA0 in this run (max icall 14176
+  < 14473). Therefore round 38's null-head cut is STILL UNTESTED,
+  and this crash is NOT a round-38 regression (the 38 code never
+  ran -- no `[1D2AA0]` lines).
+
+### Where it crashed (backtrace, resolved against the local .so)
+
+- Host backtrace (module base 0x764475d000): innermost libc frames
+  = backtrace internals -> fatalSignalHandler (native_entry.cpp,
+  ~+0x437) -> signal trampoline -> libc tgkill -> libc abort() ->
+  vp_ring_check (apu_vp.c:1400, dynamic-lead loop calling
+  ring_hash_block) -> voice_get_samples (apu_vp.c:2424) ->
+  fe_method (apu_vp.c:856 and :883) -> irq_regs_restore
+  (kernel_hal.c:521) -> xbox_IrqlCurrent (kernel_hal.c:945) ->
+  irql_publish (kernel_hal.c:67). Guest regs in the report
+  (esp=0xF7F3A8, icall_count=0x3760=14176) match the render
+  thread's frozen state, so the abort happened on the render
+  thread, synchronously inside the APU voice-processing path
+  (guest MMIO write -> fe_method -> voice processing -> abort).
+- CI builds Debug (.github/workflows/android.yml line 362:
+  `-DCMAKE_BUILD_TYPE=Debug`) -> NDEBUG is NOT defined -> assert()
+  is LIVE on device. The APU voice path contains ~20 `__assert2`
+  calls on guest-controlled values.
+- Caveat: the backtrace frames do NOT land exactly on call+4 under
+  any single delta for apu_vp.c (intersection analysis over all
+  four APU frames came out empty), so the exact aborting assert is
+  NOT proven -- the frames are approximate/best-effort. The leading
+  hypothesis is a failed assert() in the APU voice path on corrupt
+  guest data. No direct abort() call exists in xboxrecomp 0.16.0 or
+  native_entry.cpp; no assert message appears in the log before the
+  FATAL line (whether stderr is captured into moh-runtime.log is
+  unverified -- `[APU-*]` fprintf(stderr) lines DO appear -- so the
+  absence of a message does not rule out assert()).
+
+### Real bugs found in apu_vp.c (same file, same path)
+
+- `vp_ring_check` assigns `r->cur = b` unconditionally even when
+  `b >= r->nblk`; `ring_close_block` then indexes `r->seen[b]` /
+  `r->played[b]` unchecked (`b` can be huge because
+  `first = cbo - sample_count` underflows). Out-of-bounds
+  read/write, heap corruption.
+- VOICE_ON: `selected_handle = argument & 0xFFFF` (up to 65535)
+  indexes `d->vp.ssl[selected_handle]` with no bounds check; the
+  ssl[256] array is followed in MCPXAPUVPState by
+  hrtf_headroom/submix_headroom/sample_buf/voice_locked/voice_spin/
+  hrtf (incl. `hrtf.current_entry`) -- a corrupt handle writes
+  past the array into those fields.
+- fe_method's FECV asserts (SET_VOICE_SSL_A/B) check
+  `current_voice < 256` where current_voice is int from a uint32_t
+  register: a value with the high bit set goes negative, passes the
+  assert, and indexes ssl[] at a negative offset. Same pattern for
+  the HRTF current_entry asserts (negative passes, indexes
+  entries[] negative) and the HRTF-target case (negative
+  current_voice passes `< 64` and indexes filters[] negative).
+
+### Fix
+
+1. apu_vp.c: every assert() on guest-controlled data becomes a
+   graceful guard with an `[APU-GUARD]` log line (first 40 trips
+   total, via `apu_guard_log`): voice_reset_filters, voice_off ssl
+   notifier, voice_lock, is_voice_locked, set_hrir_coeff_tar,
+   VOICE_ON antecedent (0xFFFF -> skip the pitch link),
+   SET_VOICE_SSL_A/B (FECV, incl. negative), SET_CURRENT_SSL
+   (argument alignment/bounds), HRIR / HRIR_X (current_entry,
+   incl. negative), SSL_SEGMENT_OFFSET and SUBMIX_HEADROOM (method
+   alignment), voice_get_samples entry (v), looping stream
+   (log-and-continue: the SSL walk does not depend on !loop), SSL
+   segment offset/length and seg_len (return -1), voice_process
+   entry (v). The HRTF-target case also requires current_voice
+   >= 0. Each guard's condition is exactly the assert's condition
+   (plus the negative-value hole the asserts missed), so valid data
+   behaves identically.
+2. `ring_close_block`: return early when `b >= RING_MAX_BLKS`
+   (1024).
+3. VOICE_ON: only write `ssl[selected_handle]` when
+   selected_handle < 256.
+4. Deliberately NOT done: blanket-disable asserts via NDEBUG (that
+   would turn aborts into silent out-of-bounds accesses). No
+   switch: the guards only fire on values that would otherwise
+   abort the process, so there is no safe old behaviour to restore.
+5. Left alone: get_data_ptr's `assert(entry <= max_sge)` --
+   provably unfireable (all callers pass max_sge=0xFFFFFFFF,
+   entry <= 0xFFFFF).
+
+### Verification
+
+- Local NDK build exit 0; `.so` (96,078,600 bytes) contains the
+  `[APU-GUARD]` format string and `apu_guard_log`; only the 3
+  pre-existing InterlockedIncrement warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### Open observation (not a claim)
+
+- The heap auditor at t=+77 s shows ALL 128 CRT heap bins corrupt
+  with bin0 flink=0 and lock slot (heap+0x580)=0 -- the heap header
+  reads as zeros (at t=+52 s bin0 flink was 0x00F801B6, lock slot
+  0x00F81610). Cause unexplained; it is NOT from the repair code
+  (no `[HEAP-REPAIR]` ran after t=+36 s). Noted, no cause claimed.
+
+### What the next log should show
+
+1. NO FATAL NATIVE SIGNAL / SIGABRT -- the run continues past
+   t=+107 s (icall past 14176).
+2. `[APU-GUARD]` lines naming the site and the bad values (e.g.
+   `ssl_a voice a=0x10010000`, `get_samples seg ...`) -- the first
+   40 trips. These identify which assert would have fired.
+3. The game reaching 1B9FC5 / 1D2AA0 (icall 14473+) and the
+   `[1D2AA0]` null-head probe/cut lines (round 38's cut is still
+   untested).
+4. game_frames past 3.

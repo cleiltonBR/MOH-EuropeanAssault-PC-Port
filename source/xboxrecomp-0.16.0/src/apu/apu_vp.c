@@ -88,9 +88,35 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
  * Filter helpers
  * ============================================================ */
 
+/* ============================================================
+ * Round 39: APU guard log (replaces assert() on guest data)
+ *
+ * The Android CI builds Debug, so assert() is live on device:
+ * one out-of-range guest value in the APU voice path SIGABRTs
+ * the whole process (16:50 log, round 38 build: SIGABRT on the
+ * render thread inside fe_method -> voice_get_samples ->
+ * vp_ring_check). Every guard below fires exactly when the
+ * assert it replaces would have fired, so valid data behaves
+ * identically; only the abort becomes a skip + one log line
+ * (first 40 trips total). No switch: there is no safe old
+ * behaviour to restore -- the old behaviour is a dead app.
+ * ============================================================ */
+static int s_apu_guard_logged;
+
+static void apu_guard_log(const char *site, uint32_t a, uint32_t b)
+{
+    if (s_apu_guard_logged < 40) {
+        s_apu_guard_logged++;
+        fprintf(stderr, "[APU-GUARD] %s a=0x%08X b=0x%08X\n", site, a, b);
+    }
+}
+
 static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES) {
+        apu_guard_log("reset_filters v", v, 0);
+        return;
+    }
     memset(&d->vp.filters[v].svf, 0, sizeof(d->vp.filters[v].svf));
     d->vp.filters[v].gain_valid = false;     /* a new voice starts at its level */
     hrtf_filter_clear_history(&d->vp.filters[v].hrtf);
@@ -391,10 +417,10 @@ static void voice_off(MCPXAPUState *d, uint16_t v)
     bool stream = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
     int notifier = MCPX_HW_NOTIFIER_SSLA_DONE;
-    if (stream) {
-        assert(v < MCPX_HW_MAX_VOICES);
-        assert(d->vp.ssl[v].ssl_index <= 1);
+    if (stream && v < MCPX_HW_MAX_VOICES && d->vp.ssl[v].ssl_index <= 1) {
         notifier += d->vp.ssl[v].ssl_index;
+    } else if (stream) {
+        apu_guard_log("voice_off ssl", v, 0);
     }
     set_notify_status(d, v, notifier, NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
     /* And the voice-off slot, which nothing wrote before: a flushed stream
@@ -421,7 +447,10 @@ static void voice_spin_unlock(MCPXAPUState *d, uint16_t v)
 
 static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES) {
+        apu_guard_log("voice_lock v", v, 0);
+        return;
+    }
     voice_spin_lock(d, v);
     d->vp.voice_locked[v] = lock;
     voice_spin_unlock(d, v);
@@ -430,7 +459,10 @@ static void voice_lock(MCPXAPUState *d, uint16_t v, bool lock)
 
 static bool is_voice_locked(MCPXAPUState *d, uint16_t v)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES) {
+        apu_guard_log("is_voice_locked v", v, 0);
+        return false;
+    }
     return d->vp.voice_locked[v] != 0;
 }
 
@@ -442,6 +474,10 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
                                int8_t value)
 {
     int entry = d->vp.hrtf.current_entry;
+    if (entry < 0 || entry >= HRTF_ENTRY_COUNT) {
+        apu_guard_log("hrir_coeff entry", (uint32_t)entry, (uint32_t)channel);
+        return;
+    }
     d->vp.hrtf.entries[entry].hrir[channel][coeff_idx] = int8_to_float(value);
 }
 
@@ -582,25 +618,38 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         } else {
             unsigned int antecedent_voice =
                 GET_MASK(d->regs[NV_PAPU_FEAV], NV_PAPU_FEAV_VALUE);
-            assert(antecedent_voice != 0xFFFF);
-
-            uint32_t next_handle = voice_get_mask(
-                d, (uint16_t)antecedent_voice, NV_PAVS_VOICE_TAR_PITCH_LINK,
-                NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
-            voice_set_mask(d, (uint16_t)selected_handle,
-                           NV_PAVS_VOICE_TAR_PITCH_LINK,
-                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
-                           next_handle);
-            voice_set_mask(d, (uint16_t)antecedent_voice,
-                           NV_PAVS_VOICE_TAR_PITCH_LINK,
-                           NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
-                           selected_handle);
+            if (antecedent_voice == 0xFFFF) {
+                /* No antecedent (xemu used to assert): leave the
+                 * pitch link alone instead of aborting the process. */
+                apu_guard_log("voice_on antecedent", antecedent_voice,
+                              selected_handle);
+            } else {
+                uint32_t next_handle = voice_get_mask(
+                    d, (uint16_t)antecedent_voice, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                    NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+                voice_set_mask(d, (uint16_t)selected_handle,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                               next_handle);
+                voice_set_mask(d, (uint16_t)antecedent_voice,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE,
+                               selected_handle);
+            }
         }
 
         voice_set_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_PAR_OFFSET,
                        NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
-        d->vp.ssl[selected_handle].ssl_seg = 0;
-        d->vp.ssl[selected_handle].ssl_index = 0;
+        if (selected_handle < MCPX_HW_MAX_VOICES) {
+            d->vp.ssl[selected_handle].ssl_seg = 0;
+            d->vp.ssl[selected_handle].ssl_index = 0;
+        } else {
+            /* VOICE_ON handle is argument & 0xFFFF, so it can exceed
+             * the 256-entry ssl[] table: the old code wrote past the
+             * array into hrtf_headroom/submix/voice_locked/hrtf.
+             * Skip the write instead of corrupting host state. */
+            apu_guard_log("voice_on handle", selected_handle, 0);
+        }
 
         unsigned int ea_start = GET_MASK(argument, NV1BA0_PIO_VOICE_ON_ENVA);
         voice_set_mask(d, (uint16_t)selected_handle, NV_PAVS_VOICE_PAR_STATE,
@@ -734,12 +783,15 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
         voice_set_mask(d, (uint16_t)current_voice,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET,
                        NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE, handle);
-        if (current_voice < MCPX_HW_MAX_3D_VOICES &&
-            handle != HRTF_NULL_HANDLE) {
-            assert(handle < HRTF_ENTRY_COUNT);
+        if (current_voice >= 0 && current_voice < MCPX_HW_MAX_3D_VOICES &&
+            handle != HRTF_NULL_HANDLE && handle < HRTF_ENTRY_COUNT) {
             hrtf_filter_set_target_params(&d->vp.filters[current_voice].hrtf,
                                           d->vp.hrtf.entries[handle].hrir,
                                           d->vp.hrtf.entries[handle].itd);
+        } else if (handle != HRTF_NULL_HANDLE &&
+                   handle >= HRTF_ENTRY_COUNT) {
+            apu_guard_log("hrtf_target handle", (uint32_t)handle,
+                          (uint32_t)current_voice);
         }
         break;
     }
@@ -826,7 +878,14 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_SET_VOICE_SSL_A: {
         int ssl = 0;
         int current_voice = d->regs[NV_PAPU_FECV];
-        assert(current_voice < MCPX_HW_MAX_VOICES);
+        if (current_voice < 0 || current_voice >= MCPX_HW_MAX_VOICES) {
+            /* FECV is a guest register: a corrupt value (incl. the
+             * 0x10010000 poison word, or a high-bit value the old
+             * assert missed because it went negative) used to abort
+             * here and then index ssl[] out of bounds. */
+            apu_guard_log("ssl_a voice", (uint32_t)current_voice, argument);
+            break;
+        }
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -836,7 +895,10 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     case NV1BA0_PIO_SET_VOICE_SSL_B: {
         int ssl = 1;
         int current_voice = d->regs[NV_PAPU_FECV];
-        assert(current_voice < MCPX_HW_MAX_VOICES);
+        if (current_voice < 0 || current_voice >= MCPX_HW_MAX_VOICES) {
+            apu_guard_log("ssl_b voice", (uint32_t)current_voice, argument);
+            break;
+        }
         d->vp.ssl[current_voice].base[ssl] =
             GET_MASK(argument, NV1BA0_PIO_SET_VOICE_SSL_A_BASE);
         d->vp.ssl[current_voice].count[ssl] =
@@ -845,8 +907,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     }
 
     case NV1BA0_PIO_SET_CURRENT_SSL: {
-        assert((argument & 0x3f) == 0);
-        assert(argument < (MCPX_HW_MAX_SSL_PRDS * NV_PSGE_SIZE));
+        if ((argument & 0x3f) != 0 ||
+            argument >= (MCPX_HW_MAX_SSL_PRDS * NV_PSGE_SIZE)) {
+            apu_guard_log("ssl_base_page", argument, 0);
+            break;
+        }
         d->vp.ssl_base_page = argument;
         break;
     }
@@ -879,7 +944,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
     default:
         /* Handle range-based cases that can't use case ranges in MSVC */
         if (method >= NV1BA0_PIO_SET_HRIR && method < NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+            if (d->vp.hrtf.current_entry < 0 ||
+                d->vp.hrtf.current_entry >= HRTF_ENTRY_COUNT) {
+                apu_guard_log("hrir entry", (uint32_t)d->vp.hrtf.current_entry, method);
+                break;
+            }
             slot = (method - NV1BA0_PIO_SET_HRIR) / 4;
             int8_t left0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_LEFT0);
             int8_t right0 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_RIGHT0);
@@ -891,7 +960,11 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             set_hrir_coeff_tar(d, 0, coeff_idx + 1, left1);
             set_hrir_coeff_tar(d, 1, coeff_idx + 1, right1);
         } else if (method == NV1BA0_PIO_SET_HRIR_X) {
-            assert(d->vp.hrtf.current_entry < HRTF_ENTRY_COUNT);
+            if (d->vp.hrtf.current_entry < 0 ||
+                d->vp.hrtf.current_entry >= HRTF_ENTRY_COUNT) {
+                apu_guard_log("hrir_x entry", (uint32_t)d->vp.hrtf.current_entry, method);
+                break;
+            }
             int8_t left30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_LEFT30);
             int8_t right30 = (int8_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_RIGHT30);
             int16_t itd = (int16_t)GET_MASK(argument, NV1BA0_PIO_SET_HRIR_X_ITD);
@@ -900,14 +973,20 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
             d->vp.hrtf.entries[d->vp.hrtf.current_entry].itd = s6p9_to_float(itd);
         } else if (method >= NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET &&
                    method < NV1BA0_PIO_SET_SSL_SEGMENT_LENGTH + 8 * 64) {
-            assert((method & 0x3) == 0);
+            if ((method & 0x3) != 0) {
+                apu_guard_log("ssl_seg_offset method", method, argument);
+                break;
+            }
             hwaddr addr = d->regs[NV_PAPU_VPSSLADDR]
                           + (d->vp.ssl_base_page * 8)
                           + (method - NV1BA0_PIO_SET_SSL_SEGMENT_OFFSET);
             stl_le_phys(address_space_memory, addr, argument);
         } else if (method >= NV1BA0_PIO_SET_SUBMIX_HEADROOM &&
                    method <= NV1BA0_PIO_SET_SUBMIX_HEADROOM + 4 * (NUM_MIXBINS - 1)) {
-            assert((method & 3) == 0);
+            if ((method & 3) != 0) {
+                apu_guard_log("headroom method", method, argument);
+                break;
+            }
             slot = (method - NV1BA0_PIO_SET_SUBMIX_HEADROOM) / 4;
             d->vp.submix_headroom[slot] =
                 (uint8_t)(argument & NV1BA0_PIO_SET_SUBMIX_HEADROOM_AMOUNT);
@@ -1328,6 +1407,13 @@ static void ring_close_block(struct VpRing *r, uint32_t v, uint32_t frames_per_b
     uint32_t b = r->cur;
     if (b == ~0u || r->cur_frames < frames_per_blk)
         return;                              /* not played whole */
+    if (b >= RING_MAX_BLKS) {
+        /* Round 39: r->cur is set unconditionally in vp_ring_check
+         * (first = cbo - sample_count can underflow, making b huge);
+         * the seen[]/played[] arrays below are only 1024 entries. */
+        apu_guard_log("ring_close_block b", b, v);
+        return;
+    }
     if (r->seen[b] & 1) {
         if (r->acc != r->played[b]) {
             r->dynamic = true;
@@ -2067,7 +2153,10 @@ static uint8_t s_lag_lapped[MCPX_HW_MAX_VOICES];
 static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                        int num_samples_requested)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES) {
+        apu_guard_log("get_samples v", v, 0);
+        return -1;
+    }
     bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
@@ -2123,7 +2212,12 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             }
         }
 
-        assert(!loop);
+        if (loop) {
+            /* A looping stream: xemu assumed streams never loop, but
+             * the SSL segment walk below does not depend on !loop,
+             * so play it once instead of aborting the process. */
+            apu_guard_log("get_samples loop stream", v, 0);
+        }
         ssl_index = d->vp.ssl[v].ssl_index;
         ssl_seg = d->vp.ssl[v].ssl_seg;
         page = d->vp.ssl[v].base[ssl_index] + ssl_seg;
@@ -2147,8 +2241,11 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         hwaddr addr = d->regs[NV_PAPU_VPSSLADDR] + page * 8;
         segment_offset = ldl_le_phys(address_space_memory, addr);
         segment_length = ldl_le_phys(address_space_memory, addr + 4);
-        assert(segment_offset != 0);
-        assert(segment_length != 0);
+        if (segment_offset == 0 || segment_length == 0) {
+            apu_guard_log("get_samples seg", (uint32_t)segment_offset,
+                          segment_length);
+            return -1;
+        }
         seg_len = (segment_length >> 0) & 0xffff;
         seg_cs = (segment_length >> 16) & 3;
         seg_spb = (segment_length >> 18) & 0x1f;
@@ -2157,7 +2254,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         if (seg_cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM) {
             sample_size = NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24;
         }
-        assert(seg_len > 0);
+        if (seg_len == 0) {
+            apu_guard_log("get_samples seg_len", v, segment_length);
+            return -1;
+        }
         ebo = seg_len - 1;
     }
 
@@ -2524,7 +2624,10 @@ static void voice_process(MCPXAPUState *d,
                           float sample_buf[NUM_SAMPLES_PER_FRAME][2],
                           uint16_t v, int voice_list)
 {
-    assert(v < MCPX_HW_MAX_VOICES);
+    if (v >= MCPX_HW_MAX_VOICES) {
+        apu_guard_log("voice_process v", v, 0);
+        return;
+    }
     bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
     unsigned int channels = stereo ? 2 : 1;
