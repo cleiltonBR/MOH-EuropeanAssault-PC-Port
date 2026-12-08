@@ -5072,3 +5072,114 @@ proves the emulation fired. RECOMP_NEG1_READ_ZERO=0 disables it (the
    is a new poison, not this one.
 3. If it freezes again in the "end" lookup with eax=0x00F8007E, the
    repair did not fire -- check the [26E380] lines and frozenSamples.
+
+## Round 35 (2026-12-08) — two repair-reliability failures proven by the 13:23 log (round 33 build, no crash)
+
+The 13:23 log passed the string-table phase cleanly (icall 2801 -> 14512),
+the round 32 self-cut fired again and the free completed, and the game
+reached a new freeze at icall 14512 (11 beats) in sub_001D2AA0, same object
+0x83978600, same registers (eax=0x10010000, ecx=0x83978600,
+edx=0x83949B00). Two repairs failed to do their job in this log.
+
+### 1. The 001D2AA0 zero-stride cut DECLINED: node 0
+
+Line 340: `[1D2AA0] zero-stride cut DECLINED (node 0x00000000 hdr
+0x00000000 object 0x83978600 node bad)`. The round 33 repair reads its
+node from `*g_hb_esi` (the render thread's TLS `g_esi` snapshot), and
+that snapshot reads 0 while the walk is frozen with eax=0x10010000 (the
+header). The DECLINED line fired only once in 11 beats because
+`d2aa0DiagLogged` latches it; the cut path itself was evaluated every
+beat and declined every beat -- the gate was fine, the node source was
+wrong.
+
+Why the snapshot is 0 is NOT proven: the register model says it should
+be live (`#define esi g_esi`, plain TLS global, no `RC_REGS_PROLOGUE`
+in this gen tree; the hand-over runs on the render thread just before
+`entry()`; eax/ecx snapshots ARE live). The fix does not depend on the
+explanation: the node now comes from the object. `sub_001D2B50` passes
+the object as the stack argument (`PUSH32(esp, esi)` with esi=object,
+recomp_0013.c:37644-37647) and `sub_001D2AA0` loads its cursor from it
+at entry (`esi = MEM32(eax)`, `eax = MEM32(esp+4)` = object,
+recomp_0013.c:37486-37489). With stride 0 the cursor never advances,
+so the frozen cursor IS the chain head `MEM32(object)`. A frozen-header
+cross-check (`hdr == frozen eax`) proves the node is the cursor the
+walk is on, not just the head: eax is `MEM32(cursor)`, reloaded every
+lap at the loop head (loc_001D2AB2). The TLS snapshot stays only as a
+fallback, under the same validation. Both sources are logged
+(`src obj` / `src esi` on the cut line; esi/objhead/eax on DECLINED),
+so the next log decides whether the snapshot is stale. All round 33
+refusals are kept (node == object would fault on the later
+`MEM32(object)-4`; unaligned/unreadable node; CRT heap header); the
+cut still writes 0 to the header, retried every beat, with a verify
+read. Under the existing `RECOMP_1D2AA0_REPAIR` switch (default 1).
+
+### 2. The 1B9FC5 back-edge cut fired twice for the same block despite a verified write
+
+Lines 316-317 and 328-329, both for block 0x83910980, same 1-node
+cycle [0x83911200], both `back edge 0x83911200 -> 0x81048BA0 (terminator
+last) -- memory cut (verify 0x81048BA0)`. The verify PROVES the write
+landed, yet the trace re-made the same cycle; only the second cut
+unblocked the walk (game to 14512 at t=+111.4s). The render thread
+stayed in the same free() throughout (sample before the 2nd cut:
+frameLR 001BA030+0x1978); the icall advance 14431 -> 14464 between the
+cuts was workers (thunk addresses FE000xxx), not the render thread.
+
+Why the first verified write did not unblock the walk is still NOT
+proven, and the code rules out the obvious candidates: MEM32 is
+volatile (the walk reloads `[back+linkOff]` every lap at
+loc_001B9FE8), the write and the walk share one mapping
+(`heapMem32Write` and MEM32 both use `xbox_GetMemoryOffset()`), the
+walk is read-only, and the insert's five writes never touch the back
+edge for this exit (at the exit, esi is 0x83844ABC -- `[first+0x10]`
+from the round 31 trace -- not the block, so `MEM32(esi+0x14)=ecx`
+writes `[0x83844ABC+0x14]`, not `[B+0x14]`). No writer can revert the
+slot and no cached load can miss it, yet the log shows the walk frozen
+~8 s after a verified write. Remaining candidates: a cursor register
+loaded before the cut (refuted as the sole mechanism by the volatile
+reload) and the render thread not executing loop loads in that window
+(samples in `pthread_getspecific`/emutls are consistent with time in
+the TLS path, not proof).
+
+What IS proven, and fixed: the register-cut fallback was starved by
+the round 33 one-beat suppression. The memory cut fires at
+frozenSamples==3 and set `b9fc5MemCutFrozen=3`, so the register cut
+was suppressed at exactly the beat it could first run; the next beat
+is either "walk done" or a frozenSamples reset (worker icalls advance
+the global counter), and when frozenSamples reaches 3 again the memory
+cut re-fires and re-suppresses it. The 13:23 log proved it: no
+`[1B9FC5] register cut:` line in 11 beats across two episodes, while
+the memory cut fired twice. The suppression is removed
+(`b9fc5MemCutFrozen` deleted): both cuts now run every frozen beat
+alongside each other. Both are idempotent and independent (one writes
+the list, the other the cursor), and the memory cut's verify still
+distinguishes the channels. The memory-cut retry every beat (round 33)
+is what actually unblocked the walk on the second cut, so that
+behaviour is unchanged. Under the existing `RECOMP_1B9FC5_REPAIR`
+switch (default 1).
+
+### Verification
+
+- Local NDK build exit 0 (full build, all targets); `.so`
+  (96,071,328 bytes) contains the new
+  `[1D2AA0] zero-stride cut: node ... src obj` / `src esi` strings and
+  the updated DECLINED format (`objhead hdr != frozen eax`), zero
+  undefined `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fixes themselves is the device log.
+
+### What the next log should show
+
+1. `[1D2AA0] zero-stride cut: node 0x........ hdr 0x10010000 object
+   0x83978600 src obj (verify 0x00000000) #1` -- no more DECLINED
+   node 0 -- then `icall_count` past 14512, `game_frames` past 3, and
+   either the menu / D3D sync line or the next spinning function.
+2. If it freezes again in 001D2AA0, the DECLINED line now names the
+   reason (`objhead unreadable` / `objhead not zero-stride` /
+   `objhead hdr != frozen eax` / `esi bad`) with esi, objhead and eax
+   -- that decides the next round.
+3. If it freezes again in 001B9FC5, there should be no double
+   back-edge cut without a `[1B9FC5] register cut:` line joining it
+   on the same beats -- the log will show which channel unblocks the
+   walk. A `STALE` verify still means the write path itself is at
+   fault.
