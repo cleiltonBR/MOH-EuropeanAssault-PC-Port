@@ -3101,8 +3101,11 @@ void heartbeatThreadMain() {
                  * so a repair pass can cross-link two bin heads (bin
                  * 4's repair writing MEM32(bin-7 head) = bin-4 head,
                  * bin 7's writing MEM32(bin-4 head) = bin-7 head).
-                 * The heap repair is untouched this round; guarding
-                 * it against header nodes is a later round's work.
+                 * Round 29 guards the heap repair against header
+                 * nodes (heap_audit.c: bin_link_bad rejects the whole
+                 * header [heapBase, heapBase+0x580]); a repair pass
+                 * can no longer cross-link bin heads, and a cycle-cut
+                 * never writes a header address as a flink.
                  * Two diagnostics ride along (read-only, once per
                  * episode): the bucket head (from the walk's frame)
                  * and the string being looked up (pointer + first
@@ -3113,10 +3116,12 @@ void heartbeatThreadMain() {
                 static uint32_t chainVerifyNode = 0;
                 static bool chainRegCutLogged = false;
                 static bool chainDiagLogged = false;
+                static bool slotZeroed = false;
                 if (frozenSamples == 0) {
                     chainRepairLogged = false;
                     chainRegCutLogged = false;
                     chainDiagLogged = false;
+                    slotZeroed = false;
                 }
                 /* Round 28: the post-cut verification read now lives
                  * inside the gate below, trace-based (round 26
@@ -3316,6 +3321,65 @@ void heartbeatThreadMain() {
                                                  " read failed)", bucket);
                                         appendRuntimeLog(hline);
                                     }
+                                    /* Round 29: make the cut permanent.
+                                     * A cycle whose bucket-head slot
+                                     * holds a heap-header address (a
+                                     * bin head -- buckets 6 and 11 in
+                                     * the 08:38 log) or a garbage
+                                     * address (odd, or below the heap
+                                     * -- bucket 24's 0x00F80075)
+                                     * re-forms from the same slot every
+                                     * boot: the register cut only frees
+                                     * this walk. Zeroing the SLOT (a
+                                     * table write at base + bucket*4,
+                                     * never a header write) empties the
+                                     * bucket, so the next lookup inserts
+                                     * a fresh entry and the rehash
+                                     * (sub_0026E240) skips it; nothing
+                                     * valid is lost, because the chain
+                                     * hanging off a corrupt head holds
+                                     * only the cycle itself. Once per
+                                     * episode (this block runs once per
+                                     * episode); a valid-looking head
+                                     * (bucket 14's 0x0078656C) is left
+                                     * alone -- the register cut still
+                                     * frees that walk. The slot is
+                                     * re-read before the write, so a
+                                     * slot that changed under us is
+                                     * never zeroed blind. */
+                                    if (!slotZeroed && head != 0) {
+                                        const bool headIsHeader =
+                                            lastKnownHeapBase != 0 &&
+                                            head >= lastKnownHeapBase &&
+                                            head < lastKnownHeapBase +
+                                                         0x580u;
+                                        const bool headIsGarbage =
+                                            (head & 7u) != 0 ||
+                                            (lastKnownHeapBase != 0 &&
+                                             head < lastKnownHeapBase);
+                                        uint32_t slotNow = 0;
+                                        if ((headIsHeader ||
+                                             headIsGarbage) &&
+                                            heapMem32(base + bucket * 4u,
+                                                      &slotNow) &&
+                                            slotNow == head &&
+                                            heapMem32Write(
+                                                base + bucket * 4u, 0)) {
+                                            slotZeroed = true;
+                                            char zline[192];
+                                            snprintf(zline, sizeof(zline),
+                                                     "[26E380] bucket %u slot"
+                                                     " 0x%08X zeroed (was"
+                                                     " 0x%08X%s)",
+                                                     bucket,
+                                                     base + bucket * 4u,
+                                                     head,
+                                                     headIsHeader
+                                                         ? ", heap-header address"
+                                                         : ", garbage address");
+                                            appendRuntimeLog(zline);
+                                        }
+                                    }
                                 }
                                 /* Round 28 (b): which string is this?
                                  * The names live in the XBE's .rdata
@@ -3468,6 +3532,115 @@ void heartbeatThreadMain() {
                             appendRuntimeLog(cline);
                         }
                     }
+                }
+                /* Round 29: the rehash freeze (sub_0026E240). The
+                 * 08:38 log froze at icall 14099 with the PC inside
+                 * the grow/rehash inner loop (loc_0026E290,
+                 * recomp_0016.c:34147-34153): eax=edx=0x00F811B8, the
+                 * bin-7 head, whose flink points to itself by design,
+                 * so edx (MEM32(eax)) is never 0 and the loop never
+                 * exits. The lookup-path slot-zeroing above prevents
+                 * this when the corrupt bucket was already zeroed
+                 * during a lookup episode, but the rehash walks ALL
+                 * 32 old buckets -- including ones no lookup ever
+                 * touched -- so it needs its own repair, gated on
+                 * the PC actually being inside grow (samplePcFunc),
+                 * not just the insert frame.
+                 *
+                 * ebx is the table struct in grow (MEM32(ebx) = old
+                 * bucket-array base, MEM32(ebx+8) = old count, read
+                 * every outer iteration; the inner loop never touches
+                 * ebx). Validate it the way the lookup does (count a
+                 * power of two, 1..1024) and scan the old buckets,
+                 * zeroing any slot whose head is a heap-header
+                 * address or garbage (same rule as the lookup
+                 * zeroing). The old array is discarded after the
+                 * rehash, so zeroing an old slot is always safe.
+                 *
+                 * The current inner loop is only broken by the
+                 * register cut below, and only when the eax=0
+                 * iteration is confined to new bucket 0: forcing
+                 * eax=0 runs one more inner iteration (ecx =
+                 * MEM32(8) & (newCount-1), edx = MEM32(0) = 0),
+                 * which writes the new bucket head to address 0 and
+                 * 0 into that new bucket. MEM32(8) == 0 puts ecx at
+                 * 0, so the only new bucket touched is bucket 0 (its
+                 * entries, if any, are orphaned and the lookup
+                 * re-inserts them as duplicates); otherwise the cut
+                 * is declined and logged -- the slot-zeroing above
+                 * still stands, so the next boot's lookup episodes
+                 * clear the buckets before the insert runs. Never
+                 * writes to a bin head, never touches the heap.
+                 * RECOMP_26E380_REPAIR=0 disables it with the
+                 * lookup repair. */
+                static bool rehashRepairDone = false;
+                if (frozenSamples == 0)
+                    rehashRepairDone = false;
+                if (frozenSamples >= 3 && !rehashRepairDone &&
+                    strcmp(samplePcFunc, "sub_0026E240") == 0 &&
+                    moh_26e380_repair_enabled() && g_hb_ebx) {
+                    const uint32_t tbl = *g_hb_ebx;
+                    uint32_t oldBase = 0, oldCnt = 0;
+                    if (tbl != 0 && heapMem32(tbl, &oldBase) &&
+                        heapMem32(tbl + 8u, &oldCnt) && oldCnt != 0 &&
+                        oldCnt <= 1024u && (oldCnt & (oldCnt - 1u)) == 0) {
+                        for (uint32_t i = 0; i < oldCnt; ++i) {
+                            uint32_t h = 0;
+                            if (!heapMem32(oldBase + i * 4u, &h) || h == 0)
+                                continue;
+                            const bool hdr = lastKnownHeapBase != 0 &&
+                                             h >= lastKnownHeapBase &&
+                                             h < lastKnownHeapBase + 0x580u;
+                            const bool garb = (h & 7u) != 0 ||
+                                              (lastKnownHeapBase != 0 &&
+                                               h < lastKnownHeapBase);
+                            if ((hdr || garb) &&
+                                heapMem32Write(oldBase + i * 4u, 0)) {
+                                char zline[192];
+                                snprintf(zline, sizeof(zline),
+                                         "[26E380] rehash bucket %u slot"
+                                         " 0x%08X zeroed (was 0x%08X%s)",
+                                         i, oldBase + i * 4u, h,
+                                         hdr ? ", heap-header address"
+                                             : ", garbage address");
+                                appendRuntimeLog(zline);
+                            }
+                        }
+                        if (g_hb_eax && *g_hb_eax != 0) {
+                            const uint32_t curEax = *g_hb_eax;
+                            uint32_t w8 = 0, curNext = 0;
+                            char rline[256];
+                            if (heapMem32(8u, &w8) && w8 == 0 &&
+                                heapMem32(curEax, &curNext)) {
+                                *g_hb_eax = 0;
+                                snprintf(rline, sizeof(rline),
+                                         "[26E380] rehash cursor 0x%08X"
+                                         " (next 0x%08X%s) -- register"
+                                         " cut, new bucket 0 only",
+                                         curEax, curNext,
+                                         curNext == curEax
+                                             ? ", self-loop"
+                                             : "");
+                                appendRuntimeLog(rline);
+                            } else {
+                                snprintf(rline, sizeof(rline),
+                                         "[26E380] rehash cursor 0x%08X"
+                                         " cut DECLINED (MEM32(8) != 0"
+                                         " -- new bucket unknown);"
+                                         " slots above still zeroed",
+                                         curEax);
+                                appendRuntimeLog(rline);
+                            }
+                        }
+                    } else {
+                        char rline[192];
+                        snprintf(rline, sizeof(rline),
+                                 "[26E380] rehash table unreadable"
+                                 " (ebx 0x%08X, count %u) -- no scan",
+                                 tbl, oldCnt);
+                        appendRuntimeLog(rline);
+                    }
+                    rehashRepairDone = true;
                 }
 #else
         snprintf(line, sizeof(line),

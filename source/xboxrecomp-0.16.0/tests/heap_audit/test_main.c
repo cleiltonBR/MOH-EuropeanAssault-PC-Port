@@ -523,6 +523,39 @@ int main(void)
     check(moh_heap_walk_rescue_needed(0, 0, bin_head(0)) == 0,
           "ecx=0: not in the walk");
 
+    printf("case 31: repair_bin0 -- flink to ANOTHER bin's head is cut\n"
+           "  at the node, the foreign head untouched (round 29: the\n"
+           "  08:38 log's bins 4 and 7 were cross-linked by a repair\n"
+           "  pass that treated heads as list nodes)\n");
+    reset_heap();
+    /* bin 0: head -> n1 -> bin 4 head (corrupt: a head is never a
+     * free block); bin 4 stays empty, its head self-pointing. */
+    w32(bin_head(0), HEAP_BASE + 0x1000u);
+    w32(HEAP_BASE + 0x1000u, bin_head(4));
+    w32(HEAP_BASE + 0x1000u + 4, bin_head(0));
+    w32(bin_head(0) + 4, HEAP_BASE + 0x1000u);
+    w32(HEAP_BASE + 0x1000u - 8, 0x400);
+    g_writes = 0;
+    check(moh_heap_repair_bin0(fake_read, fake_write, NULL, HEAP_BASE,
+                               MAPPED, out, sizeof(out)) == 1,
+          "flink-to-bin-head repaired");
+    check(g_writes == 1, "exactly one write");
+    check(r32(HEAP_BASE + 0x1000u) == bin_head(0),
+          "n1 flink rewritten to its own bin head");
+    check(r32(bin_head(4)) == bin_head(4),
+          "foreign bin head untouched (still self-pointing)");
+    check_contains(out, "0x000011A0", "message names the bad flink");
+
+    printf("case 32: audit flags a bin whose first flink is another\n"
+           "  bin's head (the 08:38 log's bin 26 shape)\n");
+    reset_heap();
+    w32(bin_head(0), bin_head(7)); /* bin 0 head -> bin 7 head */
+    check(moh_heap_audit_bins(fake_read, NULL, HEAP_BASE, MAPPED,
+                              out, sizeof(out)) == 1,
+          "head-in-chain anomaly detected");
+    check_contains(out, "bin 0", "message names bin 0");
+    check_contains(out, "CYCLIC", "message names the cycle");
+
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

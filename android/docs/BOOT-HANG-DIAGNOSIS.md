@@ -4290,3 +4290,114 @@ code. The repair generalizes from a 1-cycle to any cycle:
    zeroing that slot (permanent, table write, not a header write).
 3. If it freezes again with `[26E380] chain exceeds 64 nodes` or
    `chain unreadable`, the reported values decide the next round.
+
+## Round 29 (2026-12-08): the round 28 repair works (4 cuts, game advances each time), but the insert's grow/rehash freezes at icall 14099
+
+### What the 08:38 log proved
+
+- Round 28 repair fired 4 times; game advanced after every cut,
+  icall 14084 -> 14099 (new high). Diagnostics named the strings:
+  bucket 6 `"__mul"` (len 5, head 0x00F811B8, bin 7 head -- a
+  heap-header address), bucket 14 `"__le"` (len 4, head 0x0078656C --
+  a normal-looking guest address, cycle deeper in the chain), bucket
+  24 `"for"` (len 3, head 0x00F80075 -- odd, below the heap, garbage),
+  bucket 11 `"or"` (len 2, recurring hash 0x162B; 2-node cycle
+  `[0x00F811A0 0x00F811B8]`, head 0x00F811A0, bin 4 head). Table
+  0x00F85A10, bucket-array base 0x00F85F84, count 32.
+- NEW freeze t=+596.6s to +1414.9s (85 heartbeats, ~818 s): icall
+  frozen at 14099, `game_frames` stuck at 3, esp=0x00F7F39C,
+  eax=0x00F811B8, ecx=0x00000020 (32), edx=0x00F811B8 (= eax),
+  blocked_caller=0x001C01D1, blocked_cs=0x83912EF0, blocked_ord=277,
+  depth=2, cs_enters=1069/leaves=1066, alloc_heap=0x00F85A10 (the
+  string table), alloc_size=0x100 (256 bytes), stack_ret=0x002BEDA2.
+  Samples: frameLR `sub_0026E2E0+0x1100` (INSERT), PCs in
+  `sub_0026E240+0x8B0/0x820` (grow/rehash).
+- PC resolution (shift +0x30 from this log's 57D0 anchor):
+  `0026E240+0x8B0/0x820` -> `recomp_0016.c:34147-34153`, the rehash
+  inner loop at `loc_0026E290`: `ecx = MEM32(eax+8); edx =
+  MEM32(eax); ecx = ecx & edi; ebp = MEM32(esi+ecx*4); MEM32(eax) =
+  ebp; MEM32(esi+ecx*4) = eax; eax = edx; if (edx != 0) goto
+  loc_0026E290`. The loop walks old bucket chains into the new array;
+  eax=edx=0x00F811B8 (bin 7 head, flink self-points by design) means
+  edx is never 0 and the loop never exits. ecx=32 is the inner loop's
+  masked hash (`MEM32(node+8) & (newCount-1)`), recomputed every
+  iteration -- not the outer bucket index (which only reaches 32 when
+  the loop is done, and the PCs prove we are inside the inner loop).
+  The spinning rehash also writes through the fake node every
+  iteration (`MEM32(eax)=ebp`, `MEM32(esi+ecx*4)=eax`) -- idempotent
+  after the first iteration (same values), not growing damage.
+- depth=2 / cs 1069/1066 is a stale contention snapshot, not the
+  rehash blocking on a lock. `depth` is the recorded holder's
+  recursion depth from the last CS contention (`kernel_rtl.c`:
+  `slot->depth`); `cs_enters`/`cs_leaves` are global
+  `RtlEnter`/`RtlLeaveCriticalSection` counts (3 locks held across
+  all threads at the sample instant). The samples prove the thread is
+  spinning in guest code, not waiting; `blocked_caller` /
+  `blocked_cs` / `blocked_ord` are the last contention record (the
+  heartbeat already distrusts them for WHERE the thread is).
+- Why the rehash met the same corrupt values: the insert ran because
+  the table hit count 32 (full), and grow rehashes all 32 old buckets
+  -- including ones no lookup ever touched. The 256-byte alloc is the
+  new bucket array (64 buckets x 4).
+
+### The fix (round 29)
+
+`native_entry.cpp` + `heap_audit.c` (+ tests); Windows untouched; no
+XBE/assets/generated code.
+
+1. Slot-zeroing (permanent, lookup path): in the diagnostics block,
+   once per freeze episode, when the derived bucket head is a
+   heap-header address (`[heapBase, heapBase+0x580)`) or garbage
+   (odd, or below `heapBase`), the slot at `base + bucket*4` is
+   re-read and zeroed (table write, never a header write). Buckets
+   6/11 (header) and 24 (garbage) qualify; bucket 14 (0x0078656C,
+   valid-looking) does not -- the register cut still frees that walk.
+   Lookups precede the insert, so the slots are empty by the time
+   grow runs, and the rehash skips them.
+2. Heap-repair guard: `bin_link_bad` now rejects the whole header
+   `[heapBase, heapBase+0x580]` (was: only the lock slot, the
+   sentinel, out-of-range/unaligned). A bin head is the list anchor,
+   never a free block -- real free blocks live after the descriptor
+   (suite nodes all >= heap+0x1000; the round-23 "nodes" 0x00F811C8 /
+   0x00F811E0 were bin 9/12 heads). `repair_one_bin` now cuts AT the
+   node pointing at a head (`prev -> head`) instead of treating the
+   head as a node and writing through it -- the cross-link that made
+   the 2-cycle cannot re-form. The lock slot (heap+0x580) stays
+   rejected; pass 2's legitimate head-blink maintenance is untouched.
+3. Rehash repair (safety net for a corrupt bucket no lookup touched):
+   gated on the PC being inside grow (`samplePcFunc ==
+   sub_0026E240`); ebx is the table struct in grow (`MEM32(ebx)` =
+   old base, `MEM32(ebx+8)` = old count; validated power-of-two,
+   1..1024). Scans the old buckets and zeroes corrupt slots (same
+   header/garbage rule; the old array is discarded after the rehash,
+   so zeroing is always safe). The current inner loop is broken by a
+   register cut (`*g_hb_eax = 0`) ONLY when `MEM32(8)==0`, which
+   confines the eax=0 iteration to new bucket 0 (`ecx = MEM32(8) &
+   (newCount-1) = 0`); otherwise the cut is declined and logged, and
+   the slot-zeroing still stands for the next boot. Never writes to a
+   bin head. All three behind `RECOMP_26E380_REPAIR` (shared switch).
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  contains the new `[26E380] bucket %u slot ... zeroed` / `rehash
+  bucket %u slot ... zeroed` / `rehash cursor` strings, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- Host heap-audit suite 113/113 (105 + 8 new: case 31, repair cuts a
+  flink to another bin's head with the foreign head untouched; case
+  32, audit flags a bin whose first flink is a bin head).
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380] bucket 6 slot 0x00F85F9C zeroed (was 0x00F811B8,
+   heap-header address)` and bucket 11 (`0x00F85FAC`, was
+   0x00F811A0), bucket 24 (`0x00F85FE4`, was 0x00F80075, garbage
+   address) -- slot addresses are base 0x00F85F84 + bucket*4. Bucket
+   14 is NOT zeroed (valid-looking head).
+2. The rehash completing: `icall_count` past 14099, `game_frames`
+   past 3, and either the menu / D3D sync line or the next spinning
+   function (with its samples).
+3. If it freezes in the rehash again: `[26E380] rehash bucket %u slot
+   ... zeroed` lines and either a `rehash cursor ... register cut` or
+   a `cut DECLINED` line, which decides the next round.

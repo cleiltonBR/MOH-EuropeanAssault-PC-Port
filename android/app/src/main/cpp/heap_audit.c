@@ -573,11 +573,29 @@ uint32_t moh_heap_resolve_base(moh_heap_read32_fn read, void* ctx,
  * at heap+8/heap+0xC, so a flink pointing at heap+8 means the list
  * contains the descriptor's own scratch slot, never a real free block
  * (a block header at heap+0 would overlap the descriptor). Both are
- * cut at the node that points at them, never written. */
+ * cut at the node that points at them, never written.
+ *
+ * Round 29: the whole header [heapBase, heapBase+0x580) is not a list
+ * node either. The 08:38 log's bins 4 and 7 were both repaired in the
+ * same round and their heads (0x00F811A0, 0x00F811B8) ended up
+ * cross-linked into the string-table bucket chains -- a repair pass
+ * had written MEM32(prev) = head while a bin head sat in the chain
+ * as a "node", so the next bin's cut linked head-to-head. A bin head
+ * is the list anchor, never a free block: an empty bin's flink points
+ * to itself by design, and a head inside a chain is the corrupt value
+ * itself. Rejecting the header range here means repair_one_bin cuts
+ * AT the node that points at a head (prev -> head) instead of ever
+ * treating the head as a node or writing through it. */
 static int bin_link_bad(uint32_t cur, uint32_t heap_base,
                         uint32_t mapped_size)
 {
-    return cur == heap_base + 0x580u || cur == heap_base + 0x08u ||
+    /* Round 29: the header is [heap_base, heap_base+0x580] -- bin
+     * heads live at heap+0x180..heap+0x580 and the lock slot at
+     * heap+0x580 itself. A head is never a free block, so a flink
+     * pointing at or below the lock slot is bad and gets cut at its
+     * predecessor. (The 3067 sentinel at heap+0x08 is inside the
+     * same range, so it stays covered.) */
+    return cur <= heap_base + 0x580u ||
            !in_heap_range(cur, heap_base, mapped_size) || (cur & 7u);
 }
 
