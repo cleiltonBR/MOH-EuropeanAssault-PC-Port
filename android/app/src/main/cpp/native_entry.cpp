@@ -3912,6 +3912,25 @@ void heartbeatThreadMain() {
                 static bool b9fc5DiagLogged = false;
                 static bool b9fc5MemCutDone = false;
                 static bool b9fc5RegCutLogged = false;
+                /* Round 36: post-cut liveness latch -- which
+                 * episode the cuts last fired for, and how many
+                 * times each fired. Keyed on (block, mid), NOT
+                 * cleared by the frozenSamples==0 reset below:
+                 * worker icalls reset frozenSamples mid-episode
+                 * (rounds 32/33), which would clear the latch
+                 * exactly when the post-cut beats need it. A
+                 * stale latch is harmless: the live block below
+                 * only runs when the current block/mid match it,
+                 * and the next cut overwrites it. */
+                static uint32_t b9fc5CutBlock = 0;
+                static uint32_t b9fc5CutMid = 0;
+                static uint32_t b9fc5CutBack = 0;
+                static uint32_t b9fc5CutLinkOff = 0;
+                static uint32_t b9fc5CutTerm = 0;
+                static uint32_t b9fc5CutPred = 0;
+                static bool b9fc5CutAsc = false;
+                static uint32_t b9fc5MemCutCount = 0;
+                static uint32_t b9fc5RegCutCount = 0;
                 if (frozenSamples == 0) {
                     b9fc5DiagLogged = false;
                     b9fc5MemCutDone = false;
@@ -4374,6 +4393,25 @@ void heartbeatThreadMain() {
                                 heapMem32(back + linkOff, &verify);
                             if (wrote) {
                                 b9fc5MemCutDone = true;
+                                /* Round 36: latch the cut episode
+                                 * for the post-cut liveness block
+                                 * below (new episode resets the
+                                 * counts; same episode accumulates).
+                                 * back/linkOff/term are the slot the
+                                 * walk must read next. */
+                                if (block != b9fc5CutBlock ||
+                                    mid != b9fc5CutMid) {
+                                    b9fc5CutBlock = block;
+                                    b9fc5CutMid = mid;
+                                    b9fc5CutBack = back;
+                                    b9fc5CutLinkOff = linkOff;
+                                    b9fc5CutTerm = termNode;
+                                    b9fc5CutAsc = asc;
+                                    b9fc5CutPred = 0;
+                                    b9fc5MemCutCount = 0;
+                                    b9fc5RegCutCount = 0;
+                                }
+                                ++b9fc5MemCutCount;
                                 char cline[256];
                                 snprintf(cline, sizeof(cline),
                                          "[1B9FC5] back edge 0x%08X"
@@ -4463,6 +4501,22 @@ void heartbeatThreadMain() {
                                     *g_hb_esi = pred;
                                 else
                                     *g_hb_edi = pred;
+                                /* Round 36: latch the pred for the
+                                 * post-cut re-application below (new
+                                 * episode resets the counts). */
+                                if (block != b9fc5CutBlock ||
+                                    mid != b9fc5CutMid) {
+                                    b9fc5CutBlock = block;
+                                    b9fc5CutMid = mid;
+                                    b9fc5CutBack = 0;
+                                    b9fc5CutLinkOff = linkOff;
+                                    b9fc5CutTerm = termNode;
+                                    b9fc5CutAsc = asc;
+                                    b9fc5MemCutCount = 0;
+                                    b9fc5RegCutCount = 0;
+                                }
+                                b9fc5CutPred = pred;
+                                ++b9fc5RegCutCount;
                                 if (!b9fc5RegCutLogged) {
                                     b9fc5RegCutLogged = true;
                                     char rline[256];
@@ -4474,6 +4528,90 @@ void heartbeatThreadMain() {
                                              asc ? "esi" : "edi",
                                              pred, loaded);
                                     appendRuntimeLog(rline);
+                                }
+                            }
+                        }
+                        /* Round 36: post-cut liveness. The 14:29
+                         * log (round 35 build) proved BOTH cuts
+                         * fire -- memory cut verified 0x81048BA0
+                         * AND the register cut (first ever) -- yet
+                         * the walk was still frozen 5 s later with
+                         * identical eax/ecx/esp and the heap lock
+                         * still held. The disassembly of the loop
+                         * (sub_001B9FC5+0x3BC-0x430) proves the
+                         * walk reloads edi from TLS and MEM32
+                         * (edi+0x14) from memory EVERY lap (the
+                         * load is volatile; the sample PC
+                         * 0x2C8A03C is the loop's emutls call for
+                         * ecx), so a landed cut MUST unblock it
+                         * on the next lap -- unless the thread is
+                         * not executing laps at all. The old code
+                         * goes silent after the cut lands: the
+                         * next beat's trace terminates (the chain
+                         * now leads to the terminator), termNode
+                         * drops to 0, and neither cut fires again
+                         * -- so the log cannot say whether the
+                         * cursor moved, the slot reverted, or the
+                         * thread stalled. This block runs every
+                         * frozen beat while the CURRENT block/mid
+                         * still match the latched cut episode: it
+                         * logs the LIVE cursor (edi/esi via the
+                         * hand-over) and the LIVE back-link slot,
+                         * and it re-applies the register cut from
+                         * the latched pred after re-validating
+                         * live that [pred+linkOff] is still the
+                         * terminator (so a stale pred can never
+                         * send the walk elsewhere). Read the next
+                         * log this way: slot==term and
+                         * cursor==back means the thread is not
+                         * executing laps; slot reverted to the
+                         * self-loop means a writer exists;
+                         * cursor==pred/term means the walk exited
+                         * and the freeze moved on. */
+                        if (b9fc5MemCutCount > 0 &&
+                            block == b9fc5CutBlock &&
+                            mid == b9fc5CutMid) {
+                            const uint32_t liveCur =
+                                b9fc5CutAsc
+                                    ? (g_hb_esi ? *g_hb_esi : 0)
+                                    : (g_hb_edi ? *g_hb_edi : 0);
+                            uint32_t liveSlot = 0;
+                            const bool slotOk =
+                                b9fc5CutBack != 0 &&
+                                heapMem32(b9fc5CutBack +
+                                              b9fc5CutLinkOff,
+                                          &liveSlot);
+                            char lline[256];
+                            snprintf(lline, sizeof(lline),
+                                     "[1B9FC5] live beat: %s"
+                                     " 0x%08X slot [0x%08X+0x%02X]"
+                                     "=%s0x%08X mem#%u reg#%u",
+                                     b9fc5CutAsc ? "esi" : "edi",
+                                     liveCur, b9fc5CutBack,
+                                     b9fc5CutLinkOff,
+                                     slotOk ? "" : "unreadable ",
+                                     liveSlot, b9fc5MemCutCount,
+                                     b9fc5RegCutCount);
+                            appendRuntimeLog(lline);
+                            /* Re-apply the register cut from the
+                             * latched pred, only while the pred's
+                             * link still reads the terminator. */
+                            if (b9fc5CutPred != 0) {
+                                uint32_t predLink = 0;
+                                const bool predStillOk =
+                                    heapMem32(b9fc5CutPred +
+                                                  b9fc5CutLinkOff,
+                                              &predLink) &&
+                                    predLink == b9fc5CutTerm;
+                                if (predStillOk) {
+                                    if (b9fc5CutAsc) {
+                                        if (g_hb_esi)
+                                            *g_hb_esi = b9fc5CutPred;
+                                    } else {
+                                        if (g_hb_edi)
+                                            *g_hb_edi = b9fc5CutPred;
+                                    }
+                                    ++b9fc5RegCutCount;
                                 }
                             }
                         }

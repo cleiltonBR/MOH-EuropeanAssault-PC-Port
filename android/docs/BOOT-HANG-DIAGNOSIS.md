@@ -5183,3 +5183,122 @@ switch (default 1).
    on the same beats -- the log will show which channel unblocks the
    walk. A `STALE` verify still means the write path itself is at
    fault.
+
+## Round 36 (2026-12-08) — both 1B9FC5 cuts fired (register cut first ever) and the walk still did not unblock in 5 s; the repair goes silent after a landed cut
+
+### The 14:29 log (round 35 build, 380 lines, ~249 s, no crash)
+
+Single session, game started 14:25:29. No `[NEG1]` line (the -1
+emulation never fired -- no -1 load this run). No `[1D2AA0]` line: the
+game never reached 001D2AA0, so the round 35 fix (1) is STILL
+untested. Max `icall_count` 14440 (< 14512 in the 13:23 log, <
+14537 round 32 high), `game_frames=3`.
+
+Sequence: 57D0 passed (icall 2826); heap repair fired at t=+26 s
+(25 fixes, bins 2,4,5,6,7,8,9,10,+5); heap corrupt again at t=+165 s
+(bin 0 flink 0x00F800A6, misaligned 0x00F80094 -- the same garbage
+values as the 13:06 crash analysis); string-table phase stalled at
+icall 14045 for ~40 s (t=+181 to +222) while the rehash repair zeroed
+20 buckets (mostly 0x00F8007E garbage, plus heap-header 0x00F811A0 in
+buckets 3 and 25, 0x00F8006C in 6 and 30) and cut the rehash cursor
+0x00F8007E self-loop -- the game DID get through it (round 30 repair
+working). At t=+228 s icall jumped to 14393: the free() insert froze
+again, same shape as round 31 -- block 0x83911200, 5-node cycle
+`[0x00000310 0x81048BA0 0x83844ABC 0x83890E84 0x81000020]`, self-cut
+fired. Residual free of block 0x83910980 hit the 1-node self-loop
+`[0x83911200]`: back-edge memory cut fired with verify 0x81048BA0
+AND the register cut fired (`[1B9FC5] register cut: edi -> pred
+0x83910980 (next 0x81048BA0) -- retrying each beat`) -- the FIRST
+time the register cut has ever been observed, proving the round 35
+un-starving works mechanically. Three heartbeats after the cuts
+(t=+244/+246/+248) still show eax=0x824ACED0 (mid), ecx=0x83910980
+(block), esp=0x00F7F324, the game-heap lock 0x81000050 still held by
+tid 1003, icall stuck at 14440. The log ends 5 s after the cuts.
+
+### What is proven about the walk itself (disassembly)
+
+The sample PC at t=+242 s (file offset 0x2C8A03C) resolves to
+recomp_0012.c:55147 -- `edi = MEM32(edi + 0x14)` in loc_001B9FE8,
+the descending loop's load. The disassembly of the compiled loop
+(sub_001B9FC5+0x3BC-0x430) proves it reloads edi from TLS
+(`__emutls_get_address` for g_edi, then `ldr w8, [x0]`) and loads
+MEM32(edi+0x14) from memory (`ldr w8, [x8, w9, uxtw]`, x8 =
+g_xbox_mem_offset) EVERY lap; the load is volatile
+(`#define MEM32(addr) (*(volatile uint32_t *)XBOX_PTR(addr))`).
+`xbox_GetMemoryOffset()` returns `g_memory_offset`, and
+`g_xbox_mem_offset = g_memory_offset` is set once at init -- the
+heartbeat's write and the walk's read go to the same host address.
+The post-insert code (`loc_001BA15C`) overwrites eax with
+MEM32(0x5247F0) at once and then fires an icall and releases the
+lock, so eax still 0x824ACED0 + lock still held + esp unchanged
+proves the thread did NOT pass the insert: it is still in the walk.
+
+So the paradox is airtight: the loop reloads the exact slot the
+memory cut verifiably rewrote, the next lap MUST load 0x81048BA0 and
+exit (0x83910980 < 0x81048BA0 is false), and the register cut
+independently sets edi to the block, whose next load is also the
+terminator -- yet 5 s of heartbeats show no exit. The remaining
+candidates are (a) the thread did not execute a lap in that window
+(scheduling/deschedule, mechanism unknown), or (b) the 5 s window is
+just shorter than the latency seen before (the 13:23 log's walk took
+~8 s after the first cut to unblock). The log does NOT prove the cuts
+failed. Compiler caching is REFUTED by the disassembly (volatile
+load + emutls calls every lap); a different mapping is REFUTED (same
+base, verify, trace consistency); a writer reverting the slot has no
+known candidate (walk read-only, no other repair writes the game
+heap, workers are in kernel waits behind the lock the render thread
+holds).
+
+### The real gap: the repair goes silent after a landed cut
+
+After the memory cut lands, the next beat's trace TERMINATES (the
+chain now leads to the terminator), so termNode drops to 0 and
+neither cut fires again -- the repair concludes "the walk should exit
+on its own" and goes quiet, while the freeze persists. The log then
+cannot say whether the cursor moved, the slot reverted, or the thread
+stalled. The round 36 fix (same `RECOMP_1B9FC5_REPAIR` switch,
+default 1) closes that gap:
+
+- Both cuts latch their episode, keyed on (block, mid): back,
+  linkOff, terminator, pred, direction, and per-cut counts.
+  The latch is NOT cleared by the frozenSamples==0 reset -- worker
+  icalls reset frozenSamples mid-episode (rounds 32/33), which would
+  clear it exactly when the post-cut beats need it. A stale latch is
+  harmless: the live block only runs when the current block/mid match
+  it, and the next cut overwrites it.
+- Every frozen beat while the current block/mid still match the
+  latched episode, one short line logs the LIVE cursor (edi/esi via
+  the hand-over) and the LIVE back-link slot (re-read), plus the cut
+  counts: `[1B9FC5] live beat: edi 0x........ slot [0x........+0x14]
+  =0x........ mem#N reg#N`.
+- The register cut is re-applied from the latched pred on those
+  beats, but only after re-validating live that [pred+linkOff] is
+  still the terminator -- so a stale pred can never send the walk
+  elsewhere. The write is idempotent (same pred every beat).
+
+Read the next log this way: slot==term and cursor==back means the
+thread is not executing laps; slot reverted to the self-loop means a
+writer exists; cursor==pred/term means the walk exited and the freeze
+moved on.
+
+### Verification
+
+- Local NDK build exit 0 (full build); `.so` (96,074,448 bytes)
+  contains the new `[1B9FC5] live beat:` string; zero new warnings
+  beyond the 6 pre-existing ones.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1B9FC5] live beat:` lines after the cuts, with edi and the slot
+   value on every frozen beat -- that decides the mechanism (see
+   above) and the next round.
+2. `icall_count` past 14440, then the `[1D2AA0] zero-stride cut ...
+   src obj` line (round 35 fix (1) still awaits a run that reaches
+   14512), `game_frames` past 3, and either the menu / D3D sync line
+   or the next spinning function.
+3. Let the test run at least 60 s AFTER the freeze before pulling the
+   log: the 14:29 log ended only 5 s after the cuts fired, shorter
+   than the ~8 s unblock latency seen in the 13:23 log.
