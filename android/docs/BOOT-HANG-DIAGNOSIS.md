@@ -4938,3 +4938,137 @@ pointer and the head address itself are never touched.
    `(verify 0x........)` -- a STALE there proves the write-path
    problem for the game-heap list too, and a `[1B9FC5] register cut:`
    line shows the second channel joining.
+
+## Round 34 (2026-12-08) — not a freeze: SIGSEGV right after the 26E380 cut; a LOAD from guest VA 0xFFFFFFFF
+
+### The event
+
+The 13:06 log's ZIP holds two sessions. The current session (8 lines)
+only did onCreate + XBE import and never started the game ("waiting for
+explicit game start"). The PREVIOUS session crashed: SIGSEGV, status 11,
+reason 2, pid 3495, rss 347312 KB. It reached icall 13956 and froze ~6 s
+in the 26E380 lookup of "end" (eax=0x00F8007E, bucket 11, hash 0x3246B),
+then the [26E380] repair fired once (bucket 11 slot zeroed, "cycle back
+edge -> null cut") and the FATAL line followed immediately:
+
+    FATAL NATIVE SIGNAL: B fault_addr=0x762A938000 fault_guest_va=0x100000000
+    si_code=2 pc=0x764491DD3C guest eax=0xFFFFFFFF ecx=0xB edx=0x3246B
+    esi=0x349778 ("end") esp=0x00F7F3DC icall_count=0x3684=13956
+
+### Which build crashed: indeterminate (rounds 29-33)
+
+The log has no commit marker (app version is 0.2.0 for all builds).
+The slot-zeroing ("bucket 11 slot ... zeroed") proves round 29 or later;
+the 26E380 lookup repair is byte-identical in rounds 29-33 (round 30
+changed only the rehash cut, 31 added 1B9FC5, 32 changed the 1B9FC5
+self-cut, 33 added 1D2AA0 + the 1B9FC5 retry -- none touched the lookup
+path), and the game never reached 1B9FC5/1D2AA0, so those lines cannot
+discriminate. Timing (session started 13:04, 22 min after the round 33
+CI green + install message) makes 32 or 33 most likely, but that is not
+proof. The implication is limited: the crash can happen on any build
+from round 29 on, so "install round 33" is NOT the answer -- a new fix
+was needed regardless.
+
+### PC resolution (shift +0x20, four anchors agree)
+
+Device .so base 0x7643E16000. Crash pc 0x764491DD3C -> file offset
+0xB07D3C -> local 0xB07D1C. Anchors (device file offset vs local
+symbol): 57D0+0xC7C 0x2315ED0, BED7C+0x2F4 0xA50E30, F2CC5+0x3320
+0x1F4321C, 70B60+0x42C 0xB2949C -- all local+0x20. The pc resolves to
+sub_0026E380, recomp_0016.c:34423, `eax = MEM32(eax)` -- the walk
+advance at loc_0026E3E5. Faulting instruction `ldr w8, [x8, x9]`
+(0xB8696908): x8 is the guest eax (0xFFFFFFFF), x9 the guest base
+(0x752A938000). Host backtrace: 0026E380 <- 00270B60 (42167) <-
+002687B0 (16983) <- 0026A570 (23033) <- 00268A70 (17354) <- 000E6410
+(99488) <- 000120E0 (2602, game main).
+
+### What 0x100000000 is
+
+A 4-byte load at guest VA 0xFFFFFFFF spans the top of the 4 GB guest
+window: byte 0xFFFFFFFF is the last mapped byte, the fault is reported
+at the first unmapped byte (base+0x100000000). fault_guest_va is a
+page-boundary artifact; the real poison is -1. This is the exact
+signature the round 18 comment documents for the 1D0EA0 crash
+("base+0xFFFFFFFF = 0x762C5EFFFF, crossing into the unmapped page at
+0x762C5F0000 ... the real poison is -1"), in a different function.
+si_code=2 is SEGV_ACCERR: the page past the window is a PROT_NONE
+reservation, not an unmapped hole.
+
+### How the cursor became -1 (and what is NOT provable)
+
+The link at 0x00F8007E was 0x00F8007E (self-loop) at trace time and
+through 6 s of heartbeats (eax=0x00F8007E at t=+100.6/+102.6/+104.6/
++106.6 s); it became 0xFFFFFFFF in the window between the last
+heartbeat and the crash, i.e. during/just after the repair's two
+writes. The repair is exonerated as the writer: both writes are 0
+(heapMem32Write(back, 0) and heapMem32Write(slot, 0), code-read), and
+no heartbeat code writes 0xFFFFFFFF to eax or to 0x00F8007E (the only
+*g_hb_eax writes are the bin-0 head rescue, gated on 001F2CC5 samples,
+and 0 for register cuts). The walk is read-only; its only eax
+assignment in the loop is the advance. So the -1 came from an
+unidentified garbage writer (same family as round 18's -1 stack slot,
+"writer not provable statically") -- same honest limit as round 33's
+first-cut mystery. The crash is LATENT, not a repair regression:
+round 33 did not touch this path, and the same cut fired without
+crashing in rounds 29/30/32 -- the crash is timing-dependent (the
+poison appeared in the final window). The repair unblocked the walk
+and the walk then dereferenced the poisoned link.
+
+Why a heartbeat repair cannot fix this reliably: the walk reads the
+poisoned link and faults within ~2 iterations (microseconds); the
+heartbeat beats every 2 s. A verify-and-re-cut (round 33's pattern)
+cannot win that race either -- the process is dead before the next
+beat. The fix therefore lives in the fault handler, which catches
+the fault AFTER it happens.
+
+### The fix (native_entry.cpp only; Windows untouched)
+
+RECOMP_NEG1_READ_ZERO (default 1): mmioFaultHandler now checks, before
+xbox_PosixMmioFault, whether the fault is a LOAD whose faulting byte
+is exactly base+0x100000000 (rel == 0x100000000 -- the access spans
+the top of the guest address space; no legitimate guest access can do
+that, only a poisoned -1-ish pointer can). If so, and the faulting
+instruction decodes as a load (single or pair, general registers only;
+FP/SIMD declined), the runtime's own A64 decoder (mmio_emulate_a64,
+the same one the trapped-MMIO path uses) emulates the load as 0 and
+advances pc by 4 -- so the walk's advance sets eax=0 and takes its
+own "not found" exit to the insert. Stores are NEVER emulated (a store
+to -1 still dies with a crash report, as before). Anything the decoder
+does not understand falls through to xbox_PosixMmioFault / the crash
+report exactly as before. The switch is cached at handler install
+(getenv is not async-signal-safe; the handler only reads the cache).
+A counter (g_neg1_reads_emulated) is published to the heartbeat log
+as `[NEG1] guest -1 read emulated as 0 (N total)` so the next log
+proves the emulation fired. RECOMP_NEG1_READ_ZERO=0 disables it (the
+-1 load crashes as before, for A/B).
+
+### Verification
+
+- Local NDK build exit 0 (full build, all targets); `.so`
+  (96,074,144 bytes) contains the new `[NEG1] guest -1 read emulated
+  as 0 ...` and `RECOMP_NEG1_READ_ZERO` strings and the new
+  `moh_neg1_read_emulated` / `neg1_read_zero` symbols, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- The faulting instruction word from the crash report (0xB8696908,
+  `ldr w8, [x8, x9]`) was checked against the pre-decode gate and the
+  decoder by hand and by script: op=7, V=0, opc=1 (load), size=2
+  (4 bytes), form=0, bit21=1, sub=2 (register offset) -- the decoder
+  proceeds and emulates it as a 4-byte load returning 0 into w8.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[NEG1] guest -1 read emulated as 0 (1 total)` (or a higher
+   count), then the game past the "end" lookup: `icall_count` past
+   13956 (and past 14537), `game_frames` past 3, and either the menu
+   / D3D sync line or the next spinning function (with its samples).
+   NOTE: the test must start with INICIAR JOGO -- this log's current
+   session never started the game.
+2. If it crashes again with fault_guest_va=0x100000000, the pc
+   decides: a STORE (or an FP/pair load the gate declines) needs the
+   gate widened or a different fix; a load at a different fault VA
+   is a new poison, not this one.
+3. If it freezes again in the "end" lookup with eax=0x00F8007E, the
+   repair did not fire -- check the [26E380] lines and frozenSamples.

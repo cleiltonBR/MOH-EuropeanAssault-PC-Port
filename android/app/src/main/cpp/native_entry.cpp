@@ -28,6 +28,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <ucontext.h>
+#if defined(__aarch64__)
+#include "platform/mmio_decode_a64.h"  /* Round 34: mmio_emulate_a64 for the -1 read */
+#endif
 #include <dlfcn.h>
 #include <sys/ptrace.h>
 #include <sys/user.h>
@@ -269,6 +272,32 @@ uint32_t* g_hb_ebx = nullptr;
  * hand-over as g_hb_ebx above. */
 uint32_t* g_hb_esi = nullptr;
 uint32_t* g_hb_edi = nullptr;
+
+/* Round 34: -1 read emulation (fault-handler recovery). A LOAD from
+ * guest VA 0xFFFFFFFF spans the top of the 4 GB guest window and
+ * faults at base+0x100000000 (the 13:06 log's SIGSEGV in the 26E380
+ * walk advance). The fault handler emulates that load as 0 (see
+ * moh_neg1_read_emulated, near mmioFaultHandler); the count is
+ * published to the heartbeat log so the next log proves it fired.
+ * The switch cache is populated at handler install: getenv is not
+ * async-signal-safe, so the handler only ever reads the cache. */
+static volatile sig_atomic_t g_neg1_reads_emulated = 0;
+static int g_neg1_read_zero_enabled = -1;  /* -1 = uninitialized, default on */
+
+static void moh_neg1_read_zero_init(void)
+{
+    if (g_neg1_read_zero_enabled < 0) {
+        const char* v = getenv("RECOMP_NEG1_READ_ZERO");
+        g_neg1_read_zero_enabled = (v && *v && atoi(v) == 0) ? 0 : 1;
+    }
+}
+
+static bool moh_neg1_read_zero_enabled(void)
+{
+    /* Signal-safe: plain read of the cached value. An uninitialized
+     * cache (-1) reads as enabled (the default). */
+    return g_neg1_read_zero_enabled != 0;
+}
 
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
@@ -1681,6 +1710,24 @@ void heartbeatThreadMain() {
     while (!g_heartbeat_stop.load()) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (g_heartbeat_stop.load()) break;
+        /* Round 34: publish emulated -1 reads (fault-handler
+         * recoveries). The counter only moves when the handler
+         * emulates a boundary-spanning load as 0; a rising count
+         * with advancing icall_count is the fix working. */
+        {
+            static int neg1Logged = -1;
+            const int n = (int)g_neg1_reads_emulated;
+            if (n != neg1Logged) {
+                neg1Logged = n;
+                if (n > 0) {
+                    char nline[128];
+                    snprintf(nline, sizeof(nline),
+                             "[NEG1] guest -1 read emulated as 0 (%d total)",
+                             n);
+                    appendRuntimeLog(nline);
+                }
+            }
+        }
         char line[1024];
         const long long ms = bootElapsedMs();
         const uint32_t esp = g_hb_esp ? *g_hb_esp : 0;
@@ -4811,13 +4858,98 @@ void installCrashDiagnostics() {
  * crash report.
  */
 #if defined(__aarch64__)
+/* Round 34: emulate a LOAD from the -1 poison address as 0.
+ *
+ * WHY: the 13:06 log's previous session died with SIGSEGV at
+ * fault_guest_va=0x100000000, pc in sub_0026E380's walk advance
+ * (recomp_0016.c:34423, `eax = MEM32(eax)`), guest eax=0xFFFFFFFF.
+ * The 4-byte load at guest VA 0xFFFFFFFF spans the top of the 4 GB
+ * guest window: byte 0xFFFFFFFF is the last mapped byte, the fault
+ * is reported at the first unmapped byte (base+0x100000000) -- the
+ * same page-boundary artifact the round 18 comment documents for
+ * the 1D0EA0 crash ("the real poison is -1"). The -1 is a
+ * garbage-writer product (same family as round 18's -1 stack slot
+ * and the corrupt heap lists); the 26E380 repair is exonerated as
+ * the writer -- its two writes are both 0 (heapMem32Write(back, 0)
+ * and heapMem32Write(slot, 0)) -- and the crash is latent, not a
+ * round 33 regression: round 33 did not touch the 26E380 lookup
+ * path, and the same cut fired without crashing in rounds 29/30/32.
+ * A heartbeat repair cannot win this race reliably (the walk reads
+ * the poisoned link and faults within ~2 iterations, microseconds;
+ * the heartbeat beats every 2 s), so the fix lives in the fault
+ * handler: the fault is caught AFTER it happens and the load is
+ * emulated as 0, so the walk takes its own "not found" exit and
+ * calls the insert.
+ *
+ * SCOPE (deliberately narrow): only a LOAD whose faulting byte is
+ * exactly base+0x100000000 (rel == 0x100000000, i.e. the access
+ * spans the top of the guest address space -- no legitimate guest
+ * access can do that; only a poisoned -1-ish pointer can) is
+ * emulated, and only as 0. Stores are NEVER emulated (a store to
+ * -1 is a worse corruption and still dies with a crash report, as
+ * before). FP/SIMD loads are declined (the observed fault is a
+ * plain 32-bit LDR). Anything the decoder does not understand
+ * falls through to xbox_PosixMmioFault / the crash report exactly
+ * as before. The emulation reuses the runtime's own A64 decoder
+ * (mmio_emulate_a64), the same one the trapped-MMIO path uses, so
+ * the destination register and pc advance are the decoder's, not
+ * hand-rolled.
+ *
+ * RECOMP_NEG1_READ_ZERO=0 disables it (the -1 load crashes as
+ * before, for A/B). */
+static uint64_t neg1_read_zero(void*, uint32_t, int) { return 0; }
+static void neg1_write_never(void*, uint32_t, uint64_t, int) {}
+
+static bool moh_neg1_read_emulated(void* rawContext, uintptr_t fault)
+{
+    if (!moh_neg1_read_zero_enabled())
+        return false;
+    const uintptr_t base = (uintptr_t)xbox_GetMemoryOffset();
+    if (base == 0 || fault < base)
+        return false;
+    if ((uint64_t)fault - (uint64_t)base != 0x100000000ull)
+        return false;
+    ucontext_t* uc = static_cast<ucontext_t*>(rawContext);
+    if (!uc)
+        return false;
+    /* The faulting instruction must be a LOAD (never emulate a
+     * store). Single load/store-register class (op 7): opc 1/2/3
+     * are loads, opc 0 a store. Pair class (op 5): L==1 is a load
+     * pair. FP/SIMD (V==1) is declined. This mirrors the
+     * decoder's own classification (mmio_decode_a64.h) but only
+     * gates direction; the decoder itself does the emulation. */
+    const uint32_t insn = *(const uint32_t*)(uintptr_t)uc->uc_mcontext.pc;
+    const uint32_t op = (insn >> 27) & 7u;
+    const uint32_t isV = (insn >> 26) & 1u;
+    bool isLoad = false;
+    if (op == 7u && !isV) {
+        const uint32_t opc = (insn >> 22) & 3u;
+        isLoad = (opc == 1u || opc == 2u || opc == 3u);
+    } else if (op == 5u && !isV) {
+        const uint32_t mode = (insn >> 23) & 7u;
+        const uint32_t isL = (insn >> 22) & 1u;
+        isLoad = (mode >= 1u && mode <= 3u && isL == 1u);
+    }
+    if (!isLoad)
+        return false;
+    if (!mmio_emulate_a64(uc, 0, nullptr, neg1_read_zero, neg1_write_never))
+        return false;
+    ++g_neg1_reads_emulated;
+    return true;
+}
+
 static void mmioFaultHandler(int signalNumber, siginfo_t* info, void* rawContext) {
+    if (info && signalNumber == SIGSEGV &&
+        (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR) &&
+        moh_neg1_read_emulated(rawContext, (uintptr_t)info->si_addr))
+        return;
     if (info && xbox_PosixMmioFault(rawContext, (uintptr_t)info->si_addr))
         return;
     fatalSignalHandler(signalNumber, info, rawContext);
 }
 
 void installMmioFaultHandler() {
+    moh_neg1_read_zero_init();  /* Round 34: cache the switch before any fault can arrive */
     struct sigaction action{};
     action.sa_sigaction = mmioFaultHandler;
     sigfillset(&action.sa_mask);
