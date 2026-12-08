@@ -4153,3 +4153,140 @@ truth, the blocked fields are not.
    decide the next round.
 3. `sub_00270B60`'s 21-name batch (or the next spinning function)
    if the game gets past `sub_0026BD60`'s 15 names.
+
+## Round 28 (2026-12-08): the round 27 repair works (3 cuts, game advances each time), but the chain is now a 2-cycle and the 1-cycle check refuses to cut it
+
+### The log (07:55, 384 s, no crash)
+
+The sequence repeated identically up to the allocator (57D0 grind,
+exit-write, `D:\data\game.cfg` etc. open, BF900, limiter returns,
+`game_frames` 0 -> 3, allocator freeze, rescue ~t=+87 s). The round 27
+repair FIRED three times and the game advanced after every cut:
+`[26E380] heap-head self-loop at node 0x00F811B8 (bin 7 head) --
+register cursor cut` (icall 13917 -> 13951), same for node 0x00F811A0
+(bin 4 head) (13951 -> 14038, via an allocator freeze at t=+150 s,
+icall 14029, repaired), same for 0x00F811A0 again (14038 -> 14084, new
+high, past 14048). The heap repair also fired 4 times this run (11
+`[HEAP-REPAIR]` lines), including cutting a self-loop at 0x00F811C8
+(line 299: well-formed, 1 node). The game got through the `0026BD60`
+batch (15 names) and is now in the `00270B60` batch (21 names).
+
+Current freeze, t=+253.4 s to +384.7 s (17 heartbeats, ~131 s):
+`icall_count`=14084 frozen, `game_frames` stuck at 3, hash
+edx=0x0000162B (the SAME hash as the round 25/26 freeze), bucket
+ecx=0x0000000B (11), cursor eax alternating 0x00F811A0 <->
+0x00F811B8 (bin 4 head <-> bin 7 head), `blocked_caller`=0x001F32CB,
+depth=0, CS balanced 1060/1060, samples naming `sub_00270B60+0x42C`
+(frameLR). Decisive line 371: `[26E380] chain not self-looped:
+cursor 0x00F811A0 next 0x00F811B8 (no cut)` -- the chain is a
+**2-cycle** (`MEM32(0x00F811A0)=0x00F811B8`, `MEM32(0x00F811B8)=
+0x00F811A0`) and the live check demands a 1-cycle.
+
+### The lookup, the hash, and the two questions
+
+`sub_0026E380` (`recomp_0016.c:34330-34458`): arg1 = table handle,
+arg2 = string pointer, arg3 = length. Hash loop
+(`loc_0026E3A0`): edx starts at the length; for sampled bytes from
+the end of the string (stride `(len>>5)+1`): `edx ^= (byte +
+(edx<<5) + (edx>>2))`. Bucket head (`loc_0026E3BB`): table =
+`MEM32(arg1+0x10)`, base = `MEM32(table)`, count = `MEM32(table+8)`,
+bucket = `(count-1) & hash`, head = `MEM32(base + bucket*4)`. The
+bucket count is 32, not 18 (round 27's arithmetic was wrong:
+`(32-1) & 0x162B = 11` and `(32-1) & 0x104153C6 = 6`; `(18-1)` gives
+1 and 2). Entry layout: `[+0]` next, `[+8]` hash, `[+0xC]` length,
+`[+0x10]` string bytes inline. The walk (`loc_0026E3D1 <->
+loc_0026E3E5`): compare `MEM32(eax+0xC)` with the length, then
+`repe cmpsb` against `eax+0x10`; advance `eax = MEM32(eax)`; on 0,
+insert via `sub_0026E2E0` (new entry: `new->next = old head`,
+slot = new entry -- the insert only ever writes freshly malloc'd
+entry addresses into a slot).
+
+(a) Where does the chain's first node come from? Not determinable
+from this log -- the heartbeat samples the cursor mid-cycle, never
+the bucket head. Two candidates remain: the bucket-11 slot itself
+holds a header address (stale bucket-array contents, or the garbage
+writer), or the slot holds a valid entry and some entry's
+next-pointer was corrupted to a header address. The 2-cycle itself
+has a likely origin in OUR code: the heap repair's `repair_one_bin`
+writes `MEM32(prev) = head` when it cuts a cycle, and `bin_link_bad`
+admits bin heads as list nodes (it rejects only the lock slot, the
+sentinel, and out-of-range/unaligned addresses) -- so a repair pass
+can cross-link two bin heads (bin 4's repair writing
+`MEM32(bin-7 head) = bin-4 head`, bin 7's writing `MEM32(bin-4
+head) = bin-7 head`); bins 4 and 7 were both repaired in the same
+round this run. The heap repair is untouched this round; guarding it
+against header nodes is a later round's work. IF the next log's
+bucket-head diagnostic shows the head is a header address, zeroing
+the slot (a table write, not a header write) would be safer and
+permanent: the bucket becomes empty and future lookups insert fresh
+entries, and no valid entry can be lost because the chain from a
+corrupt head contains only the cycle. If the head is a valid entry
+with the cycle deeper, the back-edge cut is the better repair
+(zeroing the slot would orphan the valid prefix entries, re-inserted
+as duplicates later -- benign for an intern table, but wasteful).
+
+(b) Which string is hash 0x162B? Not determinable from the code:
+the names live in the XBE's `.rdata` and the batch functions hold
+only POINTERS to them (0x34B1C4 for the 15-name `0026BD60` batch,
+0x34B660 for the 21-name `00270B60` batch). The repair now logs the
+string pointer + first bytes read from the walk's frame (arg2 =
+`MEM32(esp+0x18)`, length = ebx), which identifies it in the next
+log.
+
+### The fix (round 28)
+
+`native_entry.cpp` only; Windows untouched; no XBE/assets/generated
+code. The repair generalizes from a 1-cycle to any cycle:
+
+1. Trace the chain from the cursor with a visited set (bounded 64
+   -- the table holds 36 names, so a legitimate chain cannot exceed
+   64 nodes; the same pattern as the heap repair's `repair_one_bin`,
+   512-node visited set) and cut at the BACK EDGE: the link that
+   closes the cycle (the node visited just before the first repeat).
+   The walk visits every entry (prefix + cycle), reads 0 at the back
+   edge, and takes its own "not found" exit to insert a fresh entry
+   -- instead of truncating at the cursor and orphaning the entries
+   after it.
+2. A back edge inside the heap header `[heapBase, heapBase+0x580)`
+   is cut in the REGISTER (`*g_hb_eax = 0`, repeated every frozen
+   beat until progress -- the round-27 rule; never write 0 into a
+   bin head in memory). A back edge outside the header is cut in
+   MEMORY (`MEM32(back edge) = 0`, permanent for that chain). The
+   1-cycle case reduces to the old behavior (back edge = cursor).
+3. The post-cut verification is now trace-based: when a frozen
+   walk's traced chain contains the node cut last time, the log
+   reports what the writer left there (`re-formed` / `cut stuck` /
+   `other`). Round 26 required the cursor to equal the cut node,
+   which no longer holds once the cut lands on a back edge.
+4. Two read-only diagnostics, once per freeze episode: the bucket
+   head (from the walk's frame: arg1 = `MEM32(esp+0x14)`, table =
+   `MEM32(arg1+0x10)`; the count must be a power of two and
+   `(count-1) & hash` must equal the heartbeat's bucket, so a wrong
+   frame fails the check instead of logging a wrong head) and the
+   string being looked up (pointer + first 32 bytes, length from
+   ebx, sanity-checked 1..256). Neither can misdirect a cut: the
+   trace and the cut use only the cursor and `heapMem32`, never the
+   frame reads. `RECOMP_26E380_REPAIR=0` still disables the repair;
+   heap repair/rescue untouched.
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  contains the new `[26E380] chain cycle` / `cycle back edge` /
+  `bucket %u head` / `lookup str` strings, zero undefined `xbox_`/
+  `recomp_`/`ohci_`/`apu_` symbols.
+- Host heap-audit suite 105/105 (unchanged `heap_audit.c`).
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380] chain cycle: 2 nodes, repeat 0x00F811A0, back edge
+   0x00F811B8 -> 0x00F811A0 [...]` plus `[26E380] bucket 11 head
+   0x........` and `[26E380] lookup str 0x........ len .. "..."`,
+   then the freeze breaking: `game_frames` past 3, `icall_count`
+   past 14084 (the `00270B60` batch completing, or the next spinning
+   function).
+2. If the bucket head is a heap-header address, round 29's fix is
+   zeroing that slot (permanent, table write, not a header write).
+3. If it freezes again with `[26E380] chain exceeds 64 nodes` or
+   `chain unreadable`, the reported values decide the next round.

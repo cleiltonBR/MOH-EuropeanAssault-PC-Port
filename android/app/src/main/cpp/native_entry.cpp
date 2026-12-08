@@ -1431,12 +1431,14 @@ static bool moh_heap_repair_enabled(void)
     return enabled != 0;
 }
 
-/* Round 25: the sub_0026E380 string-table chain repair (see the
- * heartbeat). Default 1 (on) -- it only fires on a frozen beat with
- * the sampler naming the lookup (or its caller sub_00270B60) and the
- * cursor verified live to be self-looping, and it writes a single
- * chain slot to the terminator the walk already handles; 0 disables
- * it (diagnostic-only). */
+/* Round 25 (generalized round 28): the sub_0026E380 string-table
+ * chain repair (see the heartbeat). Default 1 (on) -- it only fires
+ * on a frozen beat with the sampler naming the lookup (or its
+ * callers sub_00270B60 / sub_0026BD60) and the chain verified live
+ * to cycle, and it breaks the cycle at its back edge (register cut
+ * for a heap-header back edge, a single memory write to the
+ * terminator the walk already handles otherwise); 0 disables it
+ * (diagnostic-only). */
 static bool moh_26e380_repair_enabled(void)
 {
     static int enabled = -1;
@@ -3071,45 +3073,56 @@ void heartbeatThreadMain() {
                  * now logged instead of silently latching the gate.
                  * RECOMP_26E380_REPAIR=0 disables it. It never
                  * touches the heap lock, and never returns a corrupt
-                 * entry: the lookup inserts a fresh one. */
+                 * entry: the lookup inserts a fresh one.
+                 *
+                 * Round 28: generalize from a 1-cycle to any cycle.
+                 * The 07:55 log proves the chain is now a 2-cycle
+                 * between the bin-4 head (0x00F811A0) and the bin-7
+                 * head (0x00F811B8): MEM32(A0)=B8, MEM32(B8)=A0, the
+                 * heartbeat cursor alternates between them, and the
+                 * 1-cycle check refused to cut ("chain not
+                 * self-looped", log line 371). The trace follows the
+                 * chain from the cursor with a 64-node visited set
+                 * (the table holds 36 names, so a legitimate chain
+                 * cannot exceed 64 nodes) and cuts at the BACK EDGE
+                 * -- the link that closes the cycle -- so the walk
+                 * visits every entry (prefix + cycle), reads 0 at
+                 * the back edge, and takes its own "not found" exit
+                 * to insert a fresh entry, instead of truncating the
+                 * chain at the cursor and orphaning the entries
+                 * after it. A back edge inside the heap header is
+                 * cut in the register (round-27 rule); outside,
+                 * MEM32(back edge) = 0. Likely origin of the
+                 * 2-cycle (code, not log): the heap repair's
+                 * repair_one_bin writes MEM32(prev) = head when it
+                 * cuts a cycle, and bin_link_bad admits bin heads as
+                 * list nodes (it rejects only the lock slot, the
+                 * sentinel, and out-of-range/unaligned addresses) --
+                 * so a repair pass can cross-link two bin heads (bin
+                 * 4's repair writing MEM32(bin-7 head) = bin-4 head,
+                 * bin 7's writing MEM32(bin-4 head) = bin-7 head).
+                 * The heap repair is untouched this round; guarding
+                 * it against header nodes is a later round's work.
+                 * Two diagnostics ride along (read-only, once per
+                 * episode): the bucket head (from the walk's frame)
+                 * and the string being looked up (pointer + first
+                 * bytes) -- they settle whether the bucket-11 slot
+                 * itself holds a header address and which name hash
+                 * 0x162B is. */
                 static bool chainRepairLogged = false;
                 static uint32_t chainVerifyNode = 0;
                 static bool chainRegCutLogged = false;
+                static bool chainDiagLogged = false;
                 if (frozenSamples == 0) {
                     chainRepairLogged = false;
                     chainRegCutLogged = false;
+                    chainDiagLogged = false;
                 }
-                /* Round 26: post-cut verification read. Fires once,
-                 * when the thread has re-frozen on the cut node: the
-                 * value read here is what the writer left behind
-                 * after the cut, before the repair below cuts it
-                 * again. If the cursor moved elsewhere, the node is
-                 * stale and is dropped without logging. */
-                if (chainVerifyNode != 0 && frozenSamples >= 3 &&
-                    g_hb_eax && *g_hb_eax == chainVerifyNode) {
-                    uint32_t vnext = 0;
-                    const bool vok = heapMem32(chainVerifyNode, &vnext);
-                    char vline[192];
-                    if (vok)
-                        snprintf(vline, sizeof(vline),
-                                 "[26E380] verify node 0x%08X next"
-                                 " 0x%08X after cut (%s)",
-                                 chainVerifyNode, vnext,
-                                 vnext == chainVerifyNode
-                                     ? "re-formed"
-                                     : (vnext == 0 ? "cut stuck"
-                                                   : "other"));
-                    else
-                        snprintf(vline, sizeof(vline),
-                                 "[26E380] verify node 0x%08X"
-                                 " unreadable after cut",
-                                 chainVerifyNode);
-                    appendRuntimeLog(vline);
-                    chainVerifyNode = 0;
-                } else if (chainVerifyNode != 0 && frozenSamples >= 3 &&
-                           g_hb_eax && *g_hb_eax != chainVerifyNode) {
-                    chainVerifyNode = 0;
-                }
+                /* Round 28: the post-cut verification read now lives
+                 * inside the gate below, trace-based (round 26
+                 * required the cursor to equal the cut node, which no
+                 * longer holds once the cut lands on the back edge of
+                 * a multi-node cycle). */
                 if (frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_0026E380") == 0 ||
                      strcmp(samplePcFunc, "sub_0026E380") == 0 ||
@@ -3119,67 +3132,304 @@ void heartbeatThreadMain() {
                      strcmp(samplePcFunc, "sub_0026BD60") == 0) &&
                     moh_26e380_repair_enabled() && g_hb_eax) {
                     const uint32_t curEax = *g_hb_eax;
-                    uint32_t next = 0;
-                    if (curEax != 0 && heapMem32(curEax, &next)) {
-                        if (next == curEax) {
-                            /* Round 27: a node inside the heap header
-                             * is a heap structure (here the bin-7
-                             * head, an empty-bin self-pointer), not a
-                             * string entry -- never write 0 to it.
-                             * Cut the walk's cursor register instead;
-                             * the write repeats every frozen beat
-                             * until the walk exits. */
-                            if (lastKnownHeapBase != 0 &&
-                                curEax >= lastKnownHeapBase &&
-                                curEax < lastKnownHeapBase + 0x580u) {
+                    const uint32_t curEcx = g_hb_ecx ? *g_hb_ecx : 0;
+                    const uint32_t curEdx = g_hb_edx ? *g_hb_edx : 0;
+                    if (curEax != 0) {
+                        /* Round 28: trace the chain from the cursor
+                         * with a visited set (bounded 64 -- the same
+                         * pattern as the heap repair's repair_one_bin,
+                         * which traces bin lists with a 512-node
+                         * visited set). The table holds 36 names, so
+                         * a legitimate chain cannot exceed 64 nodes:
+                         * a longer trace without a repeat or a
+                         * terminator is not a chain to cut. The cut
+                         * lands on the BACK EDGE -- the link that
+                         * closes the cycle (the node visited just
+                         * before the first repeat) -- so the walk
+                         * visits every entry (prefix + cycle), reads
+                         * 0 at the back edge, and takes its own "not
+                         * found" exit to insert a fresh entry, instead
+                         * of truncating the chain at the cursor and
+                         * orphaning the entries after it. */
+                        uint32_t visited[64];
+                        uint32_t nvis = 0;
+                        uint32_t cur = curEax;
+                        uint32_t back = 0;
+                        uint32_t repeat = 0;
+                        int cyc = 0, term = 0, unrd = 0, toolong = 0;
+                        while (nvis < 64u) {
+                            uint32_t i = 0;
+                            for (; i < nvis; ++i) {
+                                if (visited[i] == cur) {
+                                    cyc = 1;
+                                    repeat = cur;
+                                    back = visited[nvis - 1];
+                                    break;
+                                }
+                            }
+                            if (cyc)
+                                break;
+                            visited[nvis++] = cur;
+                            uint32_t nx = 0;
+                            if (!heapMem32(cur, &nx)) {
+                                unrd = 1;
+                                break;
+                            }
+                            if (nx == 0) {
+                                term = 1;
+                                break;
+                            }
+                            cur = nx;
+                        }
+                        if (!cyc && !term && !unrd && nvis >= 64u)
+                            toolong = 1;
+                        /* Round 28: post-cut verification, now
+                         * trace-based. Round 26 required the cursor
+                         * to equal the cut node, which no longer
+                         * holds once the cut lands on the back edge
+                         * of a multi-node cycle. When this frozen
+                         * walk's chain contains the node cut last
+                         * time, report what the writer left there
+                         * (re-formed / cut stuck / other) and clear
+                         * it; otherwise the node stays pending for a
+                         * later freeze. */
+                        if (chainVerifyNode != 0) {
+                            for (uint32_t i = 0; i < nvis; ++i) {
+                                if (visited[i] == chainVerifyNode) {
+                                    uint32_t vnext = 0;
+                                    const bool vok = heapMem32(
+                                        chainVerifyNode, &vnext);
+                                    char vline[192];
+                                    if (vok)
+                                        snprintf(vline, sizeof(vline),
+                                                 "[26E380] verify node"
+                                                 " 0x%08X next 0x%08X"
+                                                 " after cut (%s)",
+                                                 chainVerifyNode, vnext,
+                                                 vnext == chainVerifyNode
+                                                     ? "re-formed"
+                                                     : (vnext == 0
+                                                            ? "cut stuck"
+                                                            : "other"));
+                                    else
+                                        snprintf(vline, sizeof(vline),
+                                                 "[26E380] verify node"
+                                                 " 0x%08X unreadable"
+                                                 " after cut",
+                                                 chainVerifyNode);
+                                    appendRuntimeLog(vline);
+                                    chainVerifyNode = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if (cyc) {
+                            const bool backInHeader =
+                                lastKnownHeapBase != 0 &&
+                                back >= lastKnownHeapBase &&
+                                back < lastKnownHeapBase + 0x580u;
+                            /* Diagnostics once per episode: the
+                             * traced cycle, the bucket head, and the
+                             * string being looked up. */
+                            if (!chainDiagLogged) {
+                                chainDiagLogged = true;
+                                char cline[512];
+                                int n = snprintf(
+                                    cline, sizeof(cline),
+                                    "[26E380] chain cycle: %u node%s,"
+                                    " repeat 0x%08X, back edge"
+                                    " 0x%08X -> 0x%08X [",
+                                    nvis, nvis == 1 ? "" : "s", repeat,
+                                    back, repeat);
+                                for (uint32_t i = 0;
+                                     i < nvis && i < 8u; ++i)
+                                    n += snprintf(
+                                        cline + n, sizeof(cline) - n,
+                                        "%s0x%08X", i ? " " : "",
+                                        visited[i]);
+                                if (nvis > 8u)
+                                    n += snprintf(cline + n,
+                                                  sizeof(cline) - n,
+                                                  " ...");
+                                n += snprintf(cline + n,
+                                              sizeof(cline) - n, "]");
+                                (void)n;
+                                appendRuntimeLog(cline);
+                                /* Round 28 (a): where does the chain
+                                 * start? The lookup loads the bucket
+                                 * head as MEM32(bucketBase +
+                                 * bucket*4) (recomp_0016.c:34415-34421:
+                                 * table = MEM32(arg1+0x10), base =
+                                 * MEM32(table), count = MEM32(table+8),
+                                 * head = MEM32(base + ((count-1) &
+                                 * hash)*4)). Read it from the walk's
+                                 * frame: at the walk esp = E-16, so
+                                 * arg1 = MEM32(esp+0x14). The count
+                                 * must be a power of two and (count-1)
+                                 * & hash must equal the heartbeat's
+                                 * bucket -- a wrong frame fails the
+                                 * check instead of logging a wrong
+                                 * head. Read-only; the slot is never
+                                 * written this round. */
+                                if (g_hb_esp && g_hb_ecx && g_hb_edx) {
+                                    const uint32_t wesp = *g_hb_esp;
+                                    const uint32_t bucket = curEcx;
+                                    const uint32_t hash = curEdx;
+                                    uint32_t arg1 = 0, tbl = 0, base = 0;
+                                    uint32_t cnt = 0, head = 0;
+                                    char hline[256];
+                                    if (wesp != 0 &&
+                                        heapMem32(wesp + 0x14u, &arg1) &&
+                                        heapMem32(arg1 + 0x10u, &tbl) &&
+                                        heapMem32(tbl, &base) &&
+                                        heapMem32(tbl + 8u, &cnt) &&
+                                        cnt != 0 &&
+                                        (cnt & (cnt - 1u)) == 0 &&
+                                        ((cnt - 1u) & hash) == bucket &&
+                                        heapMem32(base + bucket * 4u,
+                                                  &head)) {
+                                        const bool headInHeader =
+                                            lastKnownHeapBase != 0 &&
+                                            head >= lastKnownHeapBase &&
+                                            head < lastKnownHeapBase +
+                                                         0x580u;
+                                        snprintf(hline, sizeof(hline),
+                                                 "[26E380] bucket %u head"
+                                                 " 0x%08X (table 0x%08X"
+                                                 " base 0x%08X count %u)%s",
+                                                 bucket, head, tbl, base,
+                                                 cnt,
+                                                 headInHeader
+                                                     ? " -- head is a"
+                                                       " heap-header"
+                                                       " address"
+                                                     : (head == 0
+                                                            ? " -- head is"
+                                                              " null (empty"
+                                                              " bucket)"
+                                                            : ""));
+                                        appendRuntimeLog(hline);
+                                    } else {
+                                        snprintf(hline, sizeof(hline),
+                                                 "[26E380] bucket %u head"
+                                                 " unreadable (frame/table"
+                                                 " read failed)", bucket);
+                                        appendRuntimeLog(hline);
+                                    }
+                                }
+                                /* Round 28 (b): which string is this?
+                                 * The names live in the XBE's .rdata
+                                 * (the batch functions hold only
+                                 * POINTERS: 0x34B1C4 for the 15-name
+                                 * 0026BD60 batch, 0x34B660 for the
+                                 * 21-name 00270B60 batch), so the code
+                                 * alone cannot name hash 0x162B. Read
+                                 * it from the walk's frame: arg2 =
+                                 * MEM32(esp+0x18) is the string
+                                 * pointer, length is ebx. Best effort;
+                                 * a wrong frame fails the sanity
+                                 * checks instead of logging garbage. */
+                                if (g_hb_esp && g_hb_ebx) {
+                                    const uint32_t wesp = *g_hb_esp;
+                                    const uint32_t slen = *g_hb_ebx;
+                                    uint32_t sptr = 0;
+                                    char sline[256];
+                                    if (wesp != 0 && slen >= 1u &&
+                                        slen <= 256u &&
+                                        heapMem32(wesp + 0x18u, &sptr) &&
+                                        sptr != 0) {
+                                        char buf[33];
+                                        const uint32_t n =
+                                            slen < 32u ? slen : 32u;
+                                        bool ok = true;
+                                        for (uint32_t i = 0; i < n; ++i) {
+                                            uint8_t b = 0;
+                                            if (!heapMem8(sptr + i, &b)) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            buf[i] = (b >= 0x20 && b < 0x7F)
+                                                         ? (char)b
+                                                         : '.';
+                                        }
+                                        if (ok) {
+                                            buf[n] = '\0';
+                                            snprintf(sline, sizeof(sline),
+                                                     "[26E380] lookup str"
+                                                     " 0x%08X len %u"
+                                                     " \"%s\"%s",
+                                                     sptr, slen, buf,
+                                                     slen > 32u
+                                                         ? " (truncated)"
+                                                         : "");
+                                        } else {
+                                            snprintf(sline, sizeof(sline),
+                                                     "[26E380] lookup str"
+                                                     " 0x%08X unreadable",
+                                                     sptr);
+                                        }
+                                        appendRuntimeLog(sline);
+                                    } else {
+                                        snprintf(sline, sizeof(sline),
+                                                 "[26E380] lookup str"
+                                                 " unreadable (len %u)",
+                                                 slen);
+                                        appendRuntimeLog(sline);
+                                    }
+                                }
+                            }
+                            if (backInHeader) {
+                                /* Round 27 rule, generalized: a back
+                                 * edge inside the heap header is a
+                                 * heap structure, never a string
+                                 * entry -- never write 0 to it. Cut
+                                 * the walk's cursor register instead;
+                                 * the write repeats every frozen beat
+                                 * until the walk exits. */
                                 *g_hb_eax = 0;
                                 if (!chainRegCutLogged) {
                                     chainRegCutLogged = true;
                                     char rline[256];
-                                    if (curEax >= lastKnownHeapBase +
+                                    if (back >= lastKnownHeapBase +
                                                      0x180u &&
-                                        ((curEax -
+                                        ((back -
                                           (lastKnownHeapBase + 0x180u)) %
                                          8u) == 0)
                                         snprintf(rline, sizeof(rline),
-                                                 "[26E380] heap-head"
-                                                 " self-loop at node"
-                                                 " 0x%08X (bin %u"
-                                                 " head, empty-bin"
-                                                 " marker) -- register"
-                                                 " cursor cut, heap"
-                                                 " untouched",
-                                                 curEax,
-                                                 (curEax -
+                                                 "[26E380] cycle back edge"
+                                                 " 0x%08X (bin %u head)"
+                                                 " -- register cursor cut,"
+                                                 " heap untouched",
+                                                 back,
+                                                 (back -
                                                   (lastKnownHeapBase +
                                                    0x180u)) / 8u);
                                     else
                                         snprintf(rline, sizeof(rline),
-                                                 "[26E380] heap-head"
-                                                 " self-loop at node"
+                                                 "[26E380] cycle back edge"
                                                  " 0x%08X (heap header"
                                                  " +0x%03X) -- register"
                                                  " cursor cut, heap"
                                                  " untouched",
-                                                 curEax,
-                                                 curEax -
-                                                     lastKnownHeapBase);
+                                                 back,
+                                                 back - lastKnownHeapBase);
                                     appendRuntimeLog(rline);
                                 }
                             } else if (!chainRepairLogged) {
                                 chainRepairLogged = true;
-                                if (heapMem32Write(curEax, 0)) {
+                                if (heapMem32Write(back, 0)) {
                                     char cline[192];
                                     snprintf(cline, sizeof(cline),
-                                             "[26E380] chain self-loop at"
-                                             " node 0x%08X cut -> null"
+                                             "[26E380] cycle back edge"
+                                             " 0x%08X -> null cut"
                                              " (lookup will insert)",
-                                             curEax);
+                                             back);
                                     appendRuntimeLog(cline);
-                                    /* Round 26: remember the node so the
-                                     * next re-freeze on it verifies what
-                                     * the cut left behind (see above). */
-                                    chainVerifyNode = curEax;
+                                    /* Round 26: remember the node so
+                                     * a later re-freeze on a chain
+                                     * containing it verifies what the
+                                     * cut left behind (see above). */
+                                    chainVerifyNode = back;
                                 } else {
                                     /* Round 27: a failed write used to
                                      * latch the gate silently (the log
@@ -3187,28 +3437,36 @@ void heartbeatThreadMain() {
                                      * branch only). Say so. */
                                     char cline[192];
                                     snprintf(cline, sizeof(cline),
-                                             "[26E380] chain self-loop at"
-                                             " node 0x%08X cut FAILED"
-                                             " (no write)", curEax);
+                                             "[26E380] cycle back edge"
+                                             " 0x%08X cut FAILED"
+                                             " (no write)", back);
                                     appendRuntimeLog(cline);
                                 }
                             }
                         } else if (!chainRepairLogged) {
                             chainRepairLogged = true;
                             char cline[192];
-                            snprintf(cline, sizeof(cline),
-                                     "[26E380] chain not self-looped:"
-                                     " cursor 0x%08X next 0x%08X"
-                                     " (no cut)", curEax, next);
+                            if (term)
+                                snprintf(cline, sizeof(cline),
+                                         "[26E380] chain terminates"
+                                         " after %u nodes (no cycle,"
+                                         " no cut)", nvis);
+                            else if (unrd)
+                                snprintf(cline, sizeof(cline),
+                                         "[26E380] chain unreadable at"
+                                         " 0x%08X after %u nodes"
+                                         " (no cut)", cur, nvis);
+                            else if (toolong)
+                                snprintf(cline, sizeof(cline),
+                                         "[26E380] chain exceeds 64"
+                                         " nodes without repeat"
+                                         " (no cut)");
+                            else
+                                snprintf(cline, sizeof(cline),
+                                         "[26E380] chain trace"
+                                         " inconclusive (no cut)");
                             appendRuntimeLog(cline);
                         }
-                    } else if (!chainRepairLogged) {
-                        chainRepairLogged = true;
-                        char cline[192];
-                        snprintf(cline, sizeof(cline),
-                                 "[26E380] cursor 0x%08X unreadable"
-                                 " (no cut)", curEax);
-                        appendRuntimeLog(cline);
                     }
                 }
 #else
