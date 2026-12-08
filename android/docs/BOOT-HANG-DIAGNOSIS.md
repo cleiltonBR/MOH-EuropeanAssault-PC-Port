@@ -5387,3 +5387,142 @@ moved on.
    14440, `[1D2AA0] zero-stride cut ... src obj`, game_frames past 3.
 4. Whether the 14044 rehash completed or froze (needs the 60 s wait
    after the freeze).
+
+## Round 38 (2026-12-08) — the 001D2AA0 freeze is a NULL head: the walk spins on MEM32(0); the rehash starved ~220 s on the same sampler problem as round 37
+
+### Log (2026-12-08 15:51:54, build 37, 500 lines, ~552 s, no crash)
+
+- Session: game start 15:42:55, ZIP pulled 15:51:54 after the user let
+  it run well past the freeze (the 60 s+ wait worked -- this log has
+  200+ s on the final freeze).
+- icall progression: 2807 (57D0, exit-write unblocks, worker #5) ->
+  13943 (allocator) -> 14017 ("end" lookup) -> 14052 ("or" lookup)
+  -> 14087 (insert/grow) -> 14433 -> 14442 -> 14473 (free) ->
+  14522 (001D2AA0, frozen to the end). game_frames=3 throughout.
+
+### What round 37 proved
+
+1. Allocator gate: PROVEN. Freeze at icall 13943 (eax=0, ecx=bin-0
+   head, edx=0xFFFFFFFD, stack_ret 0x002BEDA2) lasted ~8 s (t=+32.7
+   to ~+40.8: repair + rescue fired right after the sample naming
+   sub_002BED7C), down from ~71 s in the 15:12 log. The wrapper gate
+   works.
+2. 26E380 verify header: PROVEN, and it names the writer's node.
+   The re-formed node 0x00F8007E reads hash 0x36AF1, len 3, string
+   "not..." -- and the game's own hash function (recomp_0016.c,
+   sub_0026E380: h=len; step=(len>>5)+1; h^=(c+(h<<5)+(h>>2))
+   backwards) computes hash("not")==0x36AF1, hash("end")==0x3246B,
+   hash("or")==0x162B exactly. The cycle node IS the interned Lua
+   keyword "not" (correct bucket 17, not 11). It sits in ~16 of the
+   32 old-bucket slots (rehash scan) with next=self. Best-supported
+   mechanism (not directly proven -- no log line shows a malloc
+   return): the CRT allocator's corrupt free lists hand out the
+   same bogus below-heap address 0x00F8007E for many string-node
+   allocations (bins point below the heap: 0x00F800A6, 0x00F801B6,
+   0x00F80094 in the [HEAP] lines), and each insert links it into
+   its own string's bucket; the last link into bucket 11 found the
+   old head already 0x00F8007E, hence next=self. The "then" hash
+   0x74625B also appears in the heartbeat (ecx) during the grow.
+3. Round 36 live-beat: PROVEN. The free() freeze unblocked:
+   self-cut for block 0x83911200, then back-edge cut + register cut
+   (`edi -> pred 0x83910980`) with `[1B9FC5] live beat: edi
+   0x83910980 slot [0x83911200+0x14]=0x81048BA0 mem#1 reg#1` and a
+   second episode `mem#2 reg#3`; icall 14473 -> 14522 in ~8 s. The
+   register cut re-applied from the latched pred is what unblocks
+   the walk (in the 14:29 log, without it, both cuts fired and the
+   game stayed frozen for the rest of the log).
+
+### What the 001D2AA0 freeze proved (round 35 refuted)
+
+- The game reached 001D2AA0 at t=+309.5 s (icall 14522, eax=
+  0x10010000, ecx=object 0x83978600, edx=0x83949B00) and stayed
+  there ~240 s (28 heartbeats, no icall change). The round-35 fix
+  was finally tested -- and DECLINED:
+  `[1D2AA0] zero-stride cut DECLINED (node 0x00000000 hdr
+  0x00000000 object 0x83978600 esi 0x00000000 objhead 0x00000000
+  eax 0x10010000 objhead unreadable)`.
+- The snapshots are LIVE, so esi==0 and MEM32(object)==0 are real:
+  the 1B9FC5 register cut writes *g_hb_esi and the walk answered
+  (live-beat lines + icall advance), proving the slot is the live
+  g_esi; *g_hb_eax is the mid the 1B9FC5 trace matched. The
+  round-35 model ("the frozen cursor IS the chain head
+  MEM32(object)") is wrong: the walk loaded esi=0 from a NULL head
+  and spins on MEM32(0). The loop head (loc_001D2AB2,
+  recomp_0013.c:37510) reloads eax=MEM32(esi) every lap, so the
+  frozen eax 0x10010000 IS the null page's stale word at VA 0 (the
+  64 MB window starts at VA 0; the walk reads it without
+  faulting). 001D2B50 only calls the walk when
+  MEM32(object+0x28)!=0, so a NULL head on an object that claims
+  children is itself a corruption (head pointer zeroed by the same
+  garbage-writer family).
+- The walk's own exit is MEM32(esi)==0, i.e. MEM32(0)==0 -- but
+  001D2B50 then does MEM32(object)-=4 and dereferences the result,
+  so zeroing VA 0 alone would fault at MEM32(0xFFFFFFFC) (NEG1
+  only covers base+0x100000000, deliberately narrow). The fix
+  must seed the object first.
+
+### The rehash starved ~220 s on sampler naming (same family as 37)
+
+- The insert/grow phase (icall 14087) ran t=+59 s to t=+285 s with
+  no icall progress; the [DEADLOCK?] counter reached 220 s. The
+  rehash repair gate requires the PC to resolve to sub_0026E240,
+  but the gen tree has no RC_REGS_PROLOGUE, so every register
+  access goes through __emutls_get_address and the sampler's PC
+  almost never lands in the rehash body (one sample in ~22 named
+  sub_0026E240+0x820; the rest named the TLS helper with the
+  caller frame in sub_0026E2E0+0x1100). The scan + memory cut
+  fired once a sample landed, and the game advanced.
+- Round 37's reason for NOT widening the gate (ebx only holds the
+  table inside the rehash; a lookup-phase trigger would latch the
+  one-shot scan) does not apply: a lookup freeze's frame is the
+  interning batch (sub_00270B60), and the insert is only the
+  caller frame while grow is on the stack -- exactly the intended
+  condition. The table validation and garbage-only rule still
+  bound the blast radius, and the latch resets whenever icall
+  advances.
+
+### Fix
+
+1. 1D2AA0 null-head cut (same `RECOMP_1D2AA0_REPAIR` switch):
+   when objHead==0, snapNode==0, frozenEax!=0 with low 16 bits
+   zero, probe once per episode (`[1D2AA0] null-head probe: VA0
+   ... o28 ... scratch ... stack savedEsi/ret/arg` -- the stack
+   words at esp+12/+16/+20 independently confirm the object and
+   the frame), then cut only when the live VA-0 word equals the
+   frozen header and the scratch reads clean: zero VA 0x1000..
+   0x1040, write MEM32(object)=0x1004, then write VA 0=0
+   (heapMem32 rejects va<4, so VA 0 is read/written directly
+   through the memory offset -- the walk reads it every lap
+   without faulting, so it is mapped). The post-walk code then
+   reads esi=0x1000, eax=MEM32(0x1000)=0 and calls the release
+   callback with a zero-filled object. Order matters: the walk
+   can exit the instant VA 0 is zeroed, so the object must
+   already be seeded. A dirty scratch blocks the cut; the probe
+   line names another address for the next round.
+2. Rehash gates (scan + memory cut) now also accept the caller
+   frame sampleFunc == sub_0026E2E0, same `RECOMP_26E380_REPAIR`
+   switch. Expected: the grow phase completes in ~10-20 s
+   instead of ~220 s.
+
+### Verification
+
+- Local NDK build exit 0 (full build); `.so` (96,078,120 bytes)
+  contains the new `[1D2AA0] null-head probe:` / `null-head cut:`
+  strings; zero undefined `xbox_`/`recomp_`/`ohci_`/`apu_`
+  symbols; only the 6 pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1D2AA0] null-head probe: VA0 0x10010000 ...` -- confirms
+   MEM32(0)==0x10010000 live; stack savedEsi/arg == 0x83978600
+   and ret == 0x001D2B60 confirm the frame.
+2. `[1D2AA0] null-head cut: VA0 0x10010000 -> 0, obj head ->
+   0x1004 (verify ...)` -- and icall past 14522 (or a crash
+   report naming the release callback, which would be the next
+   fixable step -- the callback runs with a zero-filled object).
+3. The grow/rehash phase completing in seconds, not ~220 s
+   (icall 14087 -> 14433 quickly).
+4. game_frames past 3.

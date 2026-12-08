@@ -3782,8 +3782,29 @@ void heartbeatThreadMain() {
                  * the cursor cut below runs every frozen beat (it
                  * races the loop's own re-planting store -- see the
                  * comment above) and is logged once per path. */
+                /* Round 38: the 15:51 log's grow/rehash phase
+                 * lasted ~220 s of no icall progress (icall 14087,
+                 * t=+59 s to t=+285 s) before the scan + memory cut
+                 * fired and the game advanced -- the gate starved.
+                 * The gen tree has no RC_REGS_PROLOGUE, so every
+                 * register access goes through
+                 * __emutls_get_address and the sampler's PC almost
+                 * never lands in the rehash body itself (one sample
+                 * in ~22 named sub_0026E240; the rest named the TLS
+                 * helper with the caller frame in sub_0026E2E0).
+                 * Same family as the round-37 allocator gate: accept
+                 * the caller frame (sampleFunc == sub_0026E2E0) as
+                 * well as the PC. This cannot fire on a lookup: a
+                 * lookup freeze's frame is the interning batch
+                 * (sub_00270B60), and the insert is only the caller
+                 * frame while grow is on the stack -- exactly the
+                 * intended condition. The table validation and the
+                 * garbage-only zeroing rule still bound the blast
+                 * radius, and the one-shot latch resets whenever
+                 * icall advances, so episodes stay separate. */
                 if (frozenSamples >= 3 && !rehashRepairDone &&
-                    strcmp(samplePcFunc, "sub_0026E240") == 0 &&
+                    (strcmp(samplePcFunc, "sub_0026E240") == 0 ||
+                     strcmp(sampleFunc, "sub_0026E2E0") == 0) &&
                     moh_26e380_repair_enabled() && g_hb_ebx) {
                     const uint32_t tbl = *g_hb_ebx;
                     uint32_t oldBase = 0, oldCnt = 0;
@@ -3823,7 +3844,8 @@ void heartbeatThreadMain() {
                     rehashRepairDone = true;
                 }
                 if (frozenSamples >= 3 &&
-                    strcmp(samplePcFunc, "sub_0026E240") == 0 &&
+                    (strcmp(samplePcFunc, "sub_0026E240") == 0 ||
+                     strcmp(sampleFunc, "sub_0026E2E0") == 0) &&
                     moh_26e380_repair_enabled() && g_hb_eax &&
                     *g_hb_eax != 0) {
                     const uint32_t curEax = *g_hb_eax;
@@ -4763,11 +4785,48 @@ void heartbeatThreadMain() {
                  * loop head (loc_001D2AB2). The TLS snapshot stays
                  * only as a fallback, under the same validation.
                  * Both sources are logged, so the next log decides
-                 * whether the snapshot is stale. */
+                 * whether the snapshot is stale.
+                 * Round 38: the 15:51 log REFUTES the round-35
+                 * model -- and proves the snapshots are live. The
+                 * repair DECLINED with objhead 0 and esi 0 while
+                 * the game sat in the walk for 240+ s at icall
+                 * 14522. The slots are live (the 1B9FC5 register
+                 * cut writes *g_hb_esi and the walk answered; the
+                 * eax snapshot is the mid the 1B9FC5 trace
+                 * matched), so esi==0 and MEM32(object)==0 are
+                 * REAL, not stale reads. The walk loaded esi=0
+                 * from a NULL head (MEM32(object)==0 -- the
+                 * object's child-array pointer is NULL, itself a
+                 * corruption: 001D2B50 only calls the walk when
+                 * MEM32(object+0x28)!=0) and spins on MEM32(0):
+                 * the loop head reloads eax=MEM32(esi) every lap,
+                 * so the frozen eax 0x10010000 IS the null page's
+                 * stale word at VA 0 (the 64 MB window starts at
+                 * VA 0 and the walk reads it without faulting).
+                 * The walk's own exit is MEM32(esi)==0, i.e.
+                 * MEM32(0)==0 -- but 001D2B50 then does
+                 * MEM32(object)-=4 and dereferences the result,
+                 * so zeroing VA 0 alone would fault at
+                 * MEM32(0xFFFFFFFC) (NEG1 only covers
+                 * base+0x100000000). The fix seeds the object
+                 * first: MEM32(object)=0x1004 points the
+                 * post-walk code at a zeroed scratch word in the
+                 * unused low page (VA 0x1000, below the image at
+                 * 0x11000), so it reads esi=0x1000, eax=0 and
+                 * calls the release callback with a zero-filled
+                 * object; only then is VA 0 zeroed. Order
+                 * matters: the walk can exit the instant VA 0 is
+                 * zeroed. The cut fires only when the live VA-0
+                 * word equals the frozen header and the scratch
+                 * reads clean; a dirty scratch blocks it and the
+                 * probe line names another address for the next
+                 * round. */
                 static bool d2aa0DiagLogged = false;
+                static bool d2aa0NullProbeLogged = false;
                 static uint32_t d2aa0CutCount = 0;
                 if (frozenSamples == 0) {
                     d2aa0DiagLogged = false;
+                    d2aa0NullProbeLogged = false;
                     d2aa0CutCount = 0;
                 }
                 if (frozenSamples >= 3 &&
@@ -4837,6 +4896,103 @@ void heartbeatThreadMain() {
                                                : " STALE",
                                  d2aa0CutCount);
                         appendRuntimeLog(dline);
+                    } else if (objHead == 0 && snapNode == 0 &&
+                               frozenEax != 0 &&
+                               (frozenEax & 0xFFFFu) == 0) {
+                        /* Round 38: null-head case (see the comment
+                         * above). The walk loaded esi=0 from a NULL
+                         * head and spins on MEM32(0); the frozen
+                         * header IS the null page's stale word.
+                         * Probe once per episode, then cut: seed
+                         * the object at a zeroed scratch word so
+                         * 001D2B50's post-walk MEM32(object)-=4
+                         * lands readable, and only then zero VA 0
+                         * (the walk can exit the instant VA 0 is
+                         * zeroed, so the object must already be
+                         * seeded). heapMem32 rejects va<4 by design
+                         * (NULL guard), so VA 0 is read/written
+                         * directly through the memory offset -- the
+                         * walk itself reads MEM32(0) every lap
+                         * without faulting, so the address is
+                         * mapped. The cut only fires when the live
+                         * VA-0 word equals the frozen header and
+                         * the scratch reads clean. */
+                        const uintptr_t memBase =
+                            static_cast<uintptr_t>(0u) +
+                            xbox_GetMemoryOffset();
+                        uint32_t v0 = 0, o28 = 0, s0 = 0, s4 = 0;
+                        uint32_t stEsi = 0, stRet = 0, stArg = 0;
+                        bool v0Ok = false;
+                        if (memBase != 0) {
+                            memcpy(&v0,
+                                   reinterpret_cast<const void*>(
+                                       memBase),
+                                   sizeof(v0));
+                            v0Ok = true;
+                        }
+                        (void)heapMem32(object + 0x28u, &o28);
+                        (void)heapMem32(0x1000u, &s0);
+                        (void)heapMem32(0x1004u, &s4);
+                        if (g_hb_esp) {
+                            const uint32_t sp = *g_hb_esp;
+                            (void)heapMem32(sp + 12u, &stEsi);
+                            (void)heapMem32(sp + 16u, &stRet);
+                            (void)heapMem32(sp + 20u, &stArg);
+                        }
+                        if (!d2aa0NullProbeLogged) {
+                            d2aa0NullProbeLogged = true;
+                            char pline[256];
+                            snprintf(pline, sizeof(pline),
+                                     "[1D2AA0] null-head probe: VA0"
+                                     " 0x%08X obj 0x%08X o28 0x%08X"
+                                     " scratch[0x1000]=0x%08X"
+                                     " [0x1004]=0x%08X stack"
+                                     " savedEsi 0x%08X ret 0x%08X"
+                                     " arg 0x%08X",
+                                     v0, object, o28, s0, s4,
+                                     stEsi, stRet, stArg);
+                            appendRuntimeLog(pline);
+                        }
+                        if (v0Ok && v0 == frozenEax && s0 == 0 &&
+                            s4 == 0) {
+                            bool ok = true;
+                            for (uint32_t a = 0x1000u; a < 0x1040u;
+                                 a += 4u)
+                                ok = heapMem32Write(a, 0) && ok;
+                            ok = heapMem32Write(object, 0x1004u) &&
+                                 ok;
+                            if (memBase != 0)
+                                *reinterpret_cast<volatile uint32_t*>(
+                                     memBase) = 0;
+                            else
+                                ok = false;
+                            uint32_t vObj = 0, v0b = 0, s0b = 0;
+                            const bool verObj =
+                                heapMem32(object, &vObj);
+                            if (memBase != 0) {
+                                memcpy(&v0b,
+                                       reinterpret_cast<const void*>(
+                                           memBase),
+                                       sizeof(v0b));
+                            }
+                            (void)heapMem32(0x1000u, &s0b);
+                            ++d2aa0CutCount;
+                            char dline[256];
+                            snprintf(dline, sizeof(dline),
+                                     "[1D2AA0] null-head cut: VA0"
+                                     " 0x%08X -> 0, obj head ->"
+                                     " 0x1004 (verify obj 0x%08X"
+                                     " VA0 0x%08X scratch 0x%08X%s)"
+                                     " #%u",
+                                     frozenEax, vObj, v0b, s0b,
+                                     !ok ? " WRITE FAILED"
+                                     : (verObj && vObj == 0x1004u &&
+                                        v0b == 0 && s0b == 0)
+                                         ? ""
+                                         : " STALE",
+                                     d2aa0CutCount);
+                            appendRuntimeLog(dline);
+                        }
                     } else if (!d2aa0DiagLogged) {
                         d2aa0DiagLogged = true;
                         const char* why =
