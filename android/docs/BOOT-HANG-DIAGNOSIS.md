@@ -5890,3 +5890,117 @@ moved on.
    is the expected graceful failure for the 0x5183C1C2
    ecx/edx -- the chain cut is the part that matters; the slot
    may need a follow-up once the next freeze names the bucket.
+
+## Round 42 (2026-12-08) — the 19:37 log proves round 41 (game passes 15069) but crashes with SIGSEGV: runaway recursion in the Lua constant loader overflows both stacks
+
+### What the 19:37 log proved (build 41, 444 lines, ~192 s, SIGSEGV)
+
+- Round 41 PROVEN: the 26E380 repair fired three more times with
+  caller 26DDE0 (lookups "attempt to ", "concatenate", " a ",
+  each cut unblocking exactly one lookup) and icall advanced
+  15069 -> 15102. New record at crash: icall 15106 (0x3B02).
+- Round 40 PROVEN again: the null-head cut fired
+  (`obj head -> 0x00001008`, verified). Round 36 PROVEN again:
+  free() unblocked (self-cut + back-edge/register cuts, live
+  beats mem#1/reg#1 and mem#2/reg#3). Round 37 PROVEN again:
+  allocator unblocked in ~8 s. No SIGABRT, zero `[APU-GUARD]`.
+- game_frames=3 throughout. Menu still not proven.
+
+### The crash: SIGSEGV from host + guest stack overflow (not a freeze)
+
+- `FATAL NATIVE SIGNAL: B` (SIGSEGV), si_code=2 (SEGV_ACCERR),
+  fault_addr=0x763D62CF30, fault_guest_va=0x112309F30, pc
+  resolved (shift measured via known symbol: sampler so base
+  0x764435D000, validated by sub_0026DD90+0x3A0 at file offset
+  0xB90604 and sub_0026E380+0x840 at 0xB098C0) to
+  sub_0026DDE0, recomp_0016.c:33294. The backtrace (guest
+  frames): sub_0026DDE0 -> sub_0026EC00 -> sub_0026F430 ->
+  sub_002708D0 -> sub_002706B0 -> sub_0026DDE0, i.e. the loader
+  re-enters 26DDE0; the 2706B0->26DDE0 and 2708D0->2706B0 edges
+  are confirmed in recomp_0016.c.
+- Guest esp collapsed 0x00F7F2A8 -> 0x00000028 between t=+180 s
+  and t=+188 s (heartbeats), i.e. the 8 MB guest stack
+  (0x00780000..0x00F80000) was fully consumed and esp ran down
+  through low guest memory, WRAPPING to 0xFFFF2D20 at crash
+  time (crash report guest esp; eax=0xFFFF2D40 = esp+0x20).
+  Host sp descended ~1 MB (sampler 0x763D721180 -> crash
+  0x763D62CC40) and the fault address sits in the render
+  thread's stack guard page. The fault is on the HOST stack,
+  not in guest memory (fault_guest_va 0x112309F30 is > 4 GB, so
+  the NEG1 emulation in the fault handler correctly declined --
+  round 34's fix is not implicated).
+- A finite chunk cannot nest ~50k levels; only a cycle in the
+  loaded prototype/constant data recurses forever. The exact
+  cyclic structure is NOT proven from the log (the chunk being
+  loaded is not identified). The strings interned just before
+  the crash are fragments of a Lua error message ("attempt to ",
+  "concatenate", " a "), i.e. constants of the chunk under load.
+- Secondary observations (not the cause): the last two
+  heartbeats name blocked_caller 0x002BE455 (inside
+  sub_002BE39E, a loader helper in the 2BE820 family) with the
+  render thread in thunk slot 118 (ordinal 95) -- the
+  deadlock detector's view of a thread spinning in the
+  recursion, not a second block. The heap auditor again read
+  all 128 CRT bins as zero at the collapse beat (first seen
+  t=+188.466s; same phenomenon as round 39's t=+77 s, still
+  unexplained and not the crash cause -- no [HEAP-REPAIR] had
+  fired for ~150 s).
+
+### Why this is not a round-41 regression
+
+- Round 41 only widened the 26E380 repair gate to accept caller
+  26DDE0. The repair's write (nulling the back edge of node
+  0x00F8007E) is unchanged and was already proven safe in rounds
+  25-40. The crash happens AFTER the last cut, in prototype
+  loading -- a different code path driven by corrupt chunk data.
+  Round 41 did its job (15069 -> 15102) and revealed the next
+  corruption.
+
+### Fix
+
+1. Recursion guard on sub_0026DDE0 (new switch
+   `RECOMP_26DDE0_GUARD`, default 1; =0 skips the install):
+   a GOT entry-hook wrapper (JUMP_SLOT verified in the local
+   .so: GOT 0x394f330) with a thread-local depth counter, cap
+   128 re-entrant levels -- legitimate Lua chunk nesting is at
+   most a few dozen. When the cap trips, the wrapper SKIPS the
+   load and returns g_eax=0 with g_esp advanced by 16 (the
+   balanced return for a 3-arg callee: 3 args + retaddr;
+   verified by prologue/epilogue arithmetic, prologue -0x18,
+   epilogue +0x28, net +0x10 -- same rule as the 2DDEB0
+   wrapper's +8 for 1 arg). The return value is dead: all four
+   callers ignore eax after the call (sub_00267C40/267C70/
+   26E0B0 clean up without reading it; sub_002706B0 pushes it
+   to sub_002705A0, which never reads that stack slot --
+   verified by grep). The skipped constant slot stays
+   unloaded, so the cyclic nested function simply never loads
+   and the recursion unwinds instead of overflowing both
+   stacks. The normal path also saves/restores the callee-saved
+   guest registers and forces esp back to entry+16 if below it
+   (same rule as the 2E4780 wrapper). First 4 trips and first 4
+   calls are logged (`[26DDE0] recursion guard: ...`,
+   `[26DDE0] call #...`).
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2); `.so` contains the new
+  `[26DDE0]` strings; zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols; only the 6
+  pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26DDE0] recursion guard: depth 128 ... skipping load`
+   lines (first 4 trips), then icall past 15102 and NO SIGSEGV
+   -- the loader unwinds instead of overflowing.
+2. `[26DDE0] call #...` lines (first 4 calls) with
+   `espFix=+0` and `regsRestored=0`, proving the balanced
+   return accounting (+16) on the normal path.
+3. game_frames past 3.
+4. If the game instead freezes in the loader with icall stuck
+   and no guard lines, the recursion does not pass through
+   26DDE0 on that path and the guard needs a second hook point
+   (sub_002706B0 / sub_002708D0 both have JUMP_SLOTs).

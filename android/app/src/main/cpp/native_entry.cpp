@@ -1439,6 +1439,132 @@ static bool moh_2e4780_hook_install(void)
     return true;
 }
 
+/* Round 42: recursion guard for sub_0026DDE0 (the Lua chunk
+ * constant loader: it interns one constant per call via
+ * sub_0026E380, then dispatches on the constant-type tag).
+ *
+ * WHY (19:37 log, build 41, SIGSEGV): the game advanced past
+ * icall 15069 (the round-41 gate fix works -- the 26E380 repair
+ * fired three more times and icall reached 15102), then crashed
+ * with a HOST + GUEST stack overflow from runaway recursion in
+ * the loader: sub_0026DDE0 -> sub_0026EC00 -> sub_0026F430 ->
+ * sub_002708D0 -> sub_002706B0 -> sub_0026DDE0 (the backtrace
+ * names 26DDE0 twice, and the 2706B0->26DDE0 and 2708D0->2706B0
+ * edges are confirmed in recomp_0016.c). Proof it is runaway
+ * recursion, not merely deep nesting: guest esp collapsed
+ * 0x00F7F2A8 -> 0x00000028 between t=+180 s and t=+188 s (the
+ * 8 MB guest stack, 0x00780000..0x00F80000, fully consumed, then
+ * esp ran down through low guest memory and WRAPPED to
+ * 0xFFFF2D20 at crash time), while the host sp descended ~1 MB
+ * to 0x763D62CC40 and the fault address 0x763D62CF30 sits in the
+ * render thread's stack guard page (si_code=2 SEGV_ACCERR).
+ * A finite chunk cannot nest ~50k levels; only a cycle in the
+ * loaded prototype/constant data recurses forever. The exact
+ * cyclic structure is not proven from the log (the chunk being
+ * loaded is not identified); the strings interned just before
+ * the crash ("attempt to ", "concatenate", " a ") are fragments
+ * of a Lua error message, i.e. constants of the chunk under
+ * load.
+ *
+ * NOT a round-41 regression: round 41 only widened the 26E380
+ * repair gate to accept caller 26DDE0; the repair's write
+ * (nulling the back edge of node 0x00F8007E) is unchanged and
+ * was already proven safe in rounds 25-40, and the crash happens
+ * AFTER the last cut, in prototype loading -- a different code
+ * path driven by corrupt chunk data. Round 41 did its job (the
+ * game advanced 15069 -> 15102) and revealed the next
+ * corruption.
+ *
+ * THE FIX: a depth cap on re-entrant sub_0026DDE0 entries via
+ * the GOT hook (JUMP_SLOT verified in the local .so: GOT
+ * 0x394f330). Legitimate Lua chunk nesting is at most a few
+ * dozen levels; the cap is 128. When it trips, the wrapper
+ * SKIPS the load and returns g_eax=0 with g_esp advanced by 16
+ * -- the balanced return for a 3-arg callee (3 args + retaddr),
+ * verified by prologue/epilogue arithmetic (prologue -0x18,
+ * epilogue +0x28, net +0x10), the same rule as the 2DDEB0
+ * wrapper's +8 for 1 arg. The return value is dead: all four
+ * callers ignore eax after the call (sub_00267C40/267C70/26E0B0
+ * clean up without reading it; sub_002706B0 pushes it to
+ * sub_002705A0, which never reads that stack slot -- verified
+ * by grep). The skipped constant slot stays unloaded, so the
+ * cyclic nested function simply never loads and the recursion
+ * unwinds instead of overflowing both stacks; the chunk is
+ * corrupt anyway, so surviving the load is strictly better than
+ * the guaranteed SIGSEGV. Like the 2E4780 wrapper, the normal
+ * path also saves/restores the callee-saved guest registers
+ * and forces esp back to entry+16 if below it.
+ * Gated on RECOMP_26DDE0_GUARD (default 1): =0 skips the
+ * install. */
+static void (*g_26dde0_real_fn)(void) = nullptr;
+static __thread unsigned g_26dde0_depth = 0;
+static unsigned g_26dde0_guard_trips_logged = 0;
+static unsigned g_26dde0_calls_logged = 0;
+
+extern "C" void moh_26dde0_entry_hook(void)
+{
+    const uint32_t e = g_esp;
+    if (g_26dde0_depth >= 128u) {
+        if (g_26dde0_guard_trips_logged < 4) {
+            ++g_26dde0_guard_trips_logged;
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "[26DDE0] recursion guard: depth %u entry=0x%08X"
+                     " -- skipping load, eax=0 esp+16",
+                     g_26dde0_depth, e);
+            appendRuntimeLog(line);
+        }
+        g_eax = 0;
+        g_esp = e + 16u;
+        return;
+    }
+    const uint32_t saveEbx = g_ebx, saveEsi = g_esi,
+                   saveEdi = g_edi, saveEbp = g_ebp;
+    ++g_26dde0_depth;
+    if (g_26dde0_real_fn) g_26dde0_real_fn();
+    --g_26dde0_depth;
+    const uint32_t exitEsp = g_esp;
+    uint32_t espFixed = 0;
+    if (exitEsp < e + 16u) {
+        espFixed = (e + 16u) - exitEsp;
+        g_esp = e + 16u;
+    }
+    unsigned restored = 0;
+    if (g_ebx != saveEbx) { g_ebx = saveEbx; ++restored; }
+    if (g_esi != saveEsi) { g_esi = saveEsi; ++restored; }
+    if (g_edi != saveEdi) { g_edi = saveEdi; ++restored; }
+    if (g_ebp != saveEbp) { g_ebp = saveEbp; ++restored; }
+    if (g_26dde0_calls_logged < 4) {
+        ++g_26dde0_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26DDE0] call #%u entry=0x%08X exit=0x%08X"
+                 " espFix=+%u regsRestored=%u depth=%u",
+                 g_26dde0_calls_logged, e, exitEsp, espFixed,
+                 restored, g_26dde0_depth);
+        appendRuntimeLog(line);
+    }
+}
+
+static bool moh_26dde0_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_26DDE0_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[26DDE0] entry hook skipped"
+                         " (RECOMP_26DDE0_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "26DDE0", "sub_0026DDE0",
+        (uintptr_t)&moh_26dde0_entry_hook);
+    if (!real) return false;
+    g_26dde0_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Round 19: cap for the sub_000BF900 vertex count (arg2, see the
  * heartbeat). Default 65536 vertices -- far above any sane draw
  * batch, so a count above it can only be a garbage count. 0 disables
@@ -5958,6 +6084,11 @@ void initializeXboxRuntimeLocked() {
      * install only logs; the in-flight exit-write in the heartbeat
      * remains as the fallback for a call already grinding. */
     moh_bf900_hook_install();
+    /* Round 42: install the sub_0026DDE0 recursion-guard wrapper
+     * (PLT/GOT redirect) -- see moh_26dde0_hook_install above. A
+     * failed install only logs; the loader recursion then crashes
+     * as before with a host+guest stack overflow. */
+    moh_26dde0_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
