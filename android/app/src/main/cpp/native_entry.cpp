@@ -1476,42 +1476,83 @@ static bool moh_2e4780_hook_install(void)
  * corruption.
  *
  * THE FIX: a depth cap on re-entrant sub_0026DDE0 entries via
- * the GOT hook (JUMP_SLOT verified in the local .so: GOT
- * 0x394f330). Legitimate Lua chunk nesting is at most a few
- * dozen levels; the cap is 128. When it trips, the wrapper
- * SKIPS the load and returns g_eax=0 with g_esp advanced by 16
- * -- the balanced return for a 3-arg callee (3 args + retaddr),
- * verified by prologue/epilogue arithmetic (prologue -0x18,
- * epilogue +0x28, net +0x10), the same rule as the 2DDEB0
- * wrapper's +8 for 1 arg. The return value is dead: all four
- * callers ignore eax after the call (sub_00267C40/267C70/26E0B0
- * clean up without reading it; sub_002706B0 pushes it to
- * sub_002705A0, which never reads that stack slot -- verified
- * by grep). The skipped constant slot stays unloaded, so the
- * cyclic nested function simply never loads and the recursion
- * unwinds instead of overflowing both stacks; the chunk is
- * corrupt anyway, so surviving the load is strictly better than
- * the guaranteed SIGSEGV. Like the 2E4780 wrapper, the normal
- * path also saves/restores the callee-saved guest registers
- * and forces esp back to entry+16 if below it.
+ * the GOT hook (the slot is resolved by symbol name at install
+ * time -- local .so: 0x394F9F8, device install log: 0x394FA28;
+ * layouts differ per build, so no GOT address is hardcoded).
+ * Legitimate Lua chunk nesting is at most a few dozen levels.
+ * When it trips, the wrapper SKIPS the load and returns
+ * g_eax=0 with g_esp advanced by 16 -- the balanced return for
+ * a 3-arg callee (3 args + retaddr), verified by
+ * prologue/epilogue arithmetic (prologue -0x18, epilogue +0x28,
+ * net +0x10), the same rule as the 2DDEB0 wrapper's +8 for 1
+ * arg. The return value is dead: all four callers ignore eax
+ * after the call (sub_00267C40/267C70/26E0B0 clean up without
+ * reading it; sub_002706B0 pushes it to sub_002705A0, which
+ * never reads that stack slot -- verified by grep). The skipped
+ * constant slot stays unloaded, so the cyclic nested function
+ * simply never loads and the recursion unwinds instead of
+ * overflowing both stacks; the chunk is corrupt anyway, so
+ * surviving the load is strictly better than the guaranteed
+ * SIGSEGV. Like the 2E4780 wrapper, the normal path also
+ * saves/restores the callee-saved guest registers and forces
+ * esp back to entry+16 if below it.
  * Gated on RECOMP_26DDE0_GUARD (default 1): =0 skips the
- * install. */
+ * install. The cap is RECOMP_26DDE0_GUARD_DEPTH (default 64;
+ * =0 disables the trip, hook still logs).
+ *
+ * Round 43 (20:23 log, build 42, 938 s, NO crash): the guard
+ * did NOT trip at cap 128 -- zero guard lines, only one
+ * wrapper call (#1, t~78 s, a normal early return). The
+ * recursion is THROTTLED, not free-running: it advances ~1
+ * level per [26E380] repair firing (~7.5 s apart, 103 firings),
+ * because each level's loader spins on the same re-forming
+ * string-table cycle (node 0x00F8007E, identical garbage header
+ * hash 0x400F8 len 0 "DGK!.tenate." after every cut) and only
+ * the repair's cut lets it advance one step. Depth at log end
+ * is ~103 by firing count, just under 128 -- the user stopped
+ * the run ~3 min before the guard would have tripped. Host sp
+ * fell 332 KB over the session (first sample 0x763D53A5E0 ->
+ * last 0x763D4E76A0), non-monotonic (+/-3-6 KB per sample, i.e.
+ * partial unwinds). The guard is NOT bypassed: all four call
+ * sites to sub_0026DDE0 are PLT calls in the local .so
+ * (267C40 @0xB0B110, 267C70 @0xB0E1A4, 2706B0 @0xB5A414,
+ * 26E0B0 @0xB9126C), zero direct calls, and the CI workflow
+ * sets no LTO/-Bsymbolic/-fno-plt, so the device build binds
+ * the same way. Cap 128 was simply too high for a recursion
+ * that advances one level per ~7.5 s repair firing. Cap 64
+ * trips ~8 min into the run (depth 64 at ~64 firings) with a
+ * wide margin over legitimate chunk nesting (a few levels).
+ * Depth marks at 16/32/48 log the climb so the next log proves
+ * the depth model instead of inferring it from sp. */
 static void (*g_26dde0_real_fn)(void) = nullptr;
 static __thread unsigned g_26dde0_depth = 0;
 static unsigned g_26dde0_guard_trips_logged = 0;
 static unsigned g_26dde0_calls_logged = 0;
+static unsigned g_26dde0_marks_logged = 0;
+
+static unsigned moh_26dde0_guard_depth(void)
+{
+    static int cap = -1;
+    if (cap < 0) {
+        const char* v = getenv("RECOMP_26DDE0_GUARD_DEPTH");
+        cap = (v && *v) ? atoi(v) : 64;
+        if (cap < 0) cap = 0;
+    }
+    return (unsigned)cap;
+}
 
 extern "C" void moh_26dde0_entry_hook(void)
 {
     const uint32_t e = g_esp;
-    if (g_26dde0_depth >= 128u) {
+    const unsigned cap = moh_26dde0_guard_depth();
+    if (cap > 0 && g_26dde0_depth >= cap) {
         if (g_26dde0_guard_trips_logged < 4) {
             ++g_26dde0_guard_trips_logged;
             char line[256];
             snprintf(line, sizeof(line),
-                     "[26DDE0] recursion guard: depth %u entry=0x%08X"
-                     " -- skipping load, eax=0 esp+16",
-                     g_26dde0_depth, e);
+                     "[26DDE0] recursion guard: depth %u (cap %u)"
+                     " entry=0x%08X -- skipping load, eax=0 esp+16",
+                     g_26dde0_depth, cap, e);
             appendRuntimeLog(line);
         }
         g_eax = 0;
@@ -1521,6 +1562,16 @@ extern "C" void moh_26dde0_entry_hook(void)
     const uint32_t saveEbx = g_ebx, saveEsi = g_esi,
                    saveEdi = g_edi, saveEbp = g_ebp;
     ++g_26dde0_depth;
+    if ((g_26dde0_depth == 16u || g_26dde0_depth == 32u ||
+         g_26dde0_depth == 48u) &&
+        !(g_26dde0_marks_logged & (1u << (g_26dde0_depth / 16u)))) {
+        g_26dde0_marks_logged |= (1u << (g_26dde0_depth / 16u));
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26DDE0] depth %u (entry, cap %u)",
+                 g_26dde0_depth, cap);
+        appendRuntimeLog(line);
+    }
     if (g_26dde0_real_fn) g_26dde0_real_fn();
     --g_26dde0_depth;
     const uint32_t exitEsp = g_esp;

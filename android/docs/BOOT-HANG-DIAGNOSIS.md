@@ -5960,26 +5960,27 @@ moved on.
 
 1. Recursion guard on sub_0026DDE0 (new switch
    `RECOMP_26DDE0_GUARD`, default 1; =0 skips the install):
-   a GOT entry-hook wrapper (JUMP_SLOT verified in the local
-   .so: GOT 0x394f330) with a thread-local depth counter, cap
-   128 re-entrant levels -- legitimate Lua chunk nesting is at
-   most a few dozen. When the cap trips, the wrapper SKIPS the
-   load and returns g_eax=0 with g_esp advanced by 16 (the
-   balanced return for a 3-arg callee: 3 args + retaddr;
-   verified by prologue/epilogue arithmetic, prologue -0x18,
-   epilogue +0x28, net +0x10 -- same rule as the 2DDEB0
-   wrapper's +8 for 1 arg). The return value is dead: all four
-   callers ignore eax after the call (sub_00267C40/267C70/
-   26E0B0 clean up without reading it; sub_002706B0 pushes it
-   to sub_002705A0, which never reads that stack slot --
-   verified by grep). The skipped constant slot stays
-   unloaded, so the cyclic nested function simply never loads
-   and the recursion unwinds instead of overflowing both
-   stacks. The normal path also saves/restores the callee-saved
-   guest registers and forces esp back to entry+16 if below it
-   (same rule as the 2E4780 wrapper). First 4 trips and first 4
-   calls are logged (`[26DDE0] recursion guard: ...`,
-   `[26DDE0] call #...`).
+   a GOT entry-hook wrapper (slot resolved by symbol name at
+   install; local .so 0x394F9F8, device install log 0x394FA28 --
+   layouts differ per build, no address hardcoded) with a
+   thread-local depth counter, cap 128 re-entrant levels --
+   legitimate Lua chunk nesting is at most a few dozen. When
+   the cap trips, the wrapper SKIPS the load and returns g_eax=0
+   with g_esp advanced by 16 (the balanced return for a 3-arg
+   callee: 3 args + retaddr; verified by prologue/epilogue
+   arithmetic, prologue -0x18, epilogue +0x28, net +0x10 --
+   same rule as the 2DDEB0 wrapper's +8 for 1 arg). The return
+   value is dead: all four callers ignore eax after the call
+   (sub_00267C40/267C70/26E0B0 clean up without reading it;
+   sub_002706B0 pushes it to sub_002705A0, which never reads
+   that stack slot -- verified by grep). The skipped constant
+   slot stays unloaded, so the cyclic nested function simply
+   never loads and the recursion unwinds instead of overflowing
+   both stacks. The normal path also saves/restores the
+   callee-saved guest registers and forces esp back to entry+16
+   if below it (same rule as the 2E4780 wrapper). First 4 trips
+   and first 4 calls are logged (`[26DDE0] recursion guard:
+   ...`, `[26DDE0] call #...`).
 
 ### Verification
 
@@ -6004,3 +6005,124 @@ moved on.
    and no guard lines, the recursion does not pass through
    26DDE0 on that path and the guard needs a second hook point
    (sub_002706B0 / sub_002708D0 both have JUMP_SLOTs).
+
+## Round 43 (2026-12-08 20:23 log, build 42, 938 s, NO crash)
+
+### What the log proved
+
+- NO SIGSEGV, no FATAL signal, no Android exit records; the
+  session ran 20:08:00 -> 20:23:39 (~938 s). `game_frames` stayed
+  3, `render_frames` frozen at 777, `vblank` climbed (~54916),
+  `game_vb=0` throughout.
+- The round-42 guard did NOT trip: zero `[26DDE0] recursion
+  guard:` lines. Only one wrapper call logged: `[26DDE0] call
+  #1 entry=0x00F7F3F0 exit=0x00F7F3F4 espFix=+12
+  regsRestored=1 depth=0` at t~78 s -- a normal early return
+  (the load whose constants triggered the rehash; the game then
+  moved rehash -> free(), icall 14780 -> 15129).
+- The render thread spins inside `sub_0026DDE0` the whole late
+  session: all 112 `[SAMPLE]` lines name `caller
+  frameLR=sub_0026DDE0+0x2398` (return just after the `bl
+  sub_0026E380@plt` at 0xB0D55C), PC in `sub_0026E380`
+  (+0x65C..0x8B4) or the TLS helpers.
+- icall reached **25929** (t=+938 s), but it is worker-thread
+  icalls, not render progress: `last_icall` stays `0xFE000008`
+  (thunk slot 2 = `RtlLeaveCriticalSection`), `render_frames`
+  frozen, `game_frames=3`. Do not read 25929 as "past the
+  loader".
+- Host sp fell 339,776 B over the session (first sample
+  0x763D53A5E0 -> last 0x763D4E76A0, ~332 KB, ~360 B/s),
+  NON-monotonic: per-sample deltas min -3648 (sp ROSE ~3.6 KB)
+  and max +6496 -- partial unwinds happen.
+- The `[26E380]` repair fired 103 times (~every 7.5 s, gaps of
+  ~15 log lines). Every verify line shows the SAME re-formed
+  node: `verify node 0x00F8007E next 0x00F8007E after cut
+  (re-formed) hash 0x000400F8 len 0 "DGK!.tenate."` -- the cut
+  lands (the write succeeds) but the cycle is back by the next
+  beat with an IDENTICAL garbage header, so the lookup never
+  completes. The late `[26E380] bucket 516 head unreadable` /
+  `lookup str unreadable (len 6)` lines are stale-register
+  artifacts (heartbeat ecx/edx freeze while the thread spins
+  in pure guest code), not new failure modes.
+- Earlier phases re-proved: 57D0 exit-write, heap repair,
+  string-table cuts for "end"/"or" with rehash slots zeroed,
+  free() self-cut + register cut + live beats, null-head cut
+  (`obj head -> 0x00001008`).
+
+### Root cause (why the guard never tripped)
+
+- The recursion is THROTTLED, not free-running: it advances
+  ~1 level per `[26E380]` repair firing (~7.5 s), because each
+  level's loader spins on the re-forming 0x00F8007E cycle and
+  only the repair's cut lets it advance one step. Depth at log
+  end is ~103 by firing count -- just under the cap 128. The
+  user stopped the run ~3 min before the guard would have
+  tripped. (Per-level host cost from the 5 cycle-function
+  prologues is ~1.9 KB, which would imply ~175 levels; the
+  firing-count model (~103) is the one consistent with the
+  guard not tripping, and the cycle includes intermediate
+  frames -- 26F430 calls 267310/270390, 2706B0 calls 270630 --
+  that raise the true per-level cost toward ~3.2 KB.)
+- The guard is NOT bypassed. Proven by full disassembly census
+  of the local .so: exactly 4 call sites to `sub_0026DDE0`,
+  ALL PLT calls (267C40 @0xB0B110, 267C70 @0xB0E1A4, 2706B0
+  @0xB5A414, 26E0B0 @0xB9126C), ZERO direct `bl` to its entry
+  (0xB0B1C8) or +0x20. The CI workflow sets no LTO,
+  -Bsymbolic, -fno-plt or visibility flags (Debug build, same
+  NDK 27.2.12479018), so the device build binds the same way.
+  The wrapper fired once (call #1), proving the GOT hook is
+  installed and on the path. A second hook point (2706B0 /
+  2708D0) is therefore NOT needed -- the 26DDE0 hook cannot be
+  bypassed; its cap was simply too high for a recursion that
+  advances one level per ~7.5 s repair firing.
+- Correction to the round-42 record: the doc comment "GOT
+  0x394f330" was wrong. Local JUMP_SLOT for 26DDE0 is
+  0x394F9F8 (symbol at 0xB0B1C8); the device install log said
+  0x394FA28 (in local layout that address is sub_00267D70's
+  slot). Device function addresses are +0x20
+  vs local, GOT slots +0x30 for the checked symbols. The
+  local .so and the device .so have different link layouts:
+  local disassembly/readelf proves code STRUCTURE (PLT vs
+  direct), never device ADDRESSES. Always resolve device PCs
+  via a measured shift from a known symbol in THAT log.
+
+### Fix
+
+1. Cap lowered 128 -> 64 via new env var
+   `RECOMP_26DDE0_GUARD_DEPTH` (default 64; =0 disables the
+   trip, hook still logs; set to 128 to restore round-42
+   behavior). `RECOMP_26DDE0_GUARD=0` still skips the install
+   entirely. Rationale: legitimate Lua chunk nesting is a few
+   levels; 64 keeps a wide margin and trips ~8 min into the
+   run (depth 64 at ~64 repair firings) instead of ~16 min,
+   before the host stack falls ~400 KB. The trip action is
+   unchanged (skip the load, eax=0, esp+16; return value dead).
+2. Depth telemetry: the wrapper now logs `[26DDE0] depth N
+   (entry, cap C)` the first time depth reaches 16, 32 and 48,
+   so the next log PROVES the depth model instead of inferring
+   it from host sp. The guard-trip line now also prints the cap.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2); `.so` contains the
+  new `[26DDE0] depth` strings; zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols; only the 6
+  pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite
+  from round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26DDE0] depth 16`, `depth 32`, `depth 48` lines, then
+   `[26DDE0] recursion guard: depth 64 (cap 64) ... skipping
+   load`, then icall past 15102 (render thread, not just
+   workers) and NO SIGSEGV -- the loader unwinds.
+2. `game_frames` past 3, and the next freeze/crash point if the
+   chunk's missing constants break the game later (a NEW point
+   is progress -- same as every previous round).
+3. If the depth marks never appear and the thread still spins
+   in 26DDE0 with no guard trip, the depth model is wrong and
+   the next step is a second hook point (2706B0/2708D0) or a
+   host-sp-based trip -- do not just lower the cap again
+   without evidence.
