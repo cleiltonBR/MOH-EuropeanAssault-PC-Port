@@ -261,6 +261,14 @@ uint32_t* g_hb_ebp = nullptr;
  * different (second?) heap. Read through this pointer by the heartbeat
  * only when frozen inside the allocator. */
 uint32_t* g_hb_ebx = nullptr;
+/* Round 31: guest esi/edi -- the sub_001B9FC5 free-list insert's walk
+ * cursors (esi walks the +0x10 chain, edi the +0x14 chain). The
+ * heartbeat reads the live cursor through these pointers and, as a
+ * fallback when the chain cannot be cut in memory, writes the cursor
+ * to the terminator's predecessor so the walk's next load exits. Same
+ * hand-over as g_hb_ebx above. */
+uint32_t* g_hb_esi = nullptr;
+uint32_t* g_hb_edi = nullptr;
 
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
@@ -1444,6 +1452,23 @@ static bool moh_26e380_repair_enabled(void)
     static int enabled = -1;
     if (enabled < 0) {
         const char* v = getenv("RECOMP_26E380_REPAIR");
+        enabled = (v && *v) ? atoi(v) : 1;
+    }
+    return enabled != 0;
+}
+
+/* Round 31: the sub_001B9FC5 free-list insert repair (see the
+ * heartbeat). Default 1 (on) -- it only fires on a frozen beat with
+ * the sampler naming the insert (or its caller sub_001BA030) and the
+ * address-ordered free-list chain verified live to cycle or run into
+ * garbage, and it breaks the chain at its back edge (memory cut to a
+ * terminator the walk already handles, register cut as fallback);
+ * 0 disables it (diagnostic-only). */
+static bool moh_1b9fc5_repair_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_1B9FC5_REPAIR");
         enabled = (v && *v) ? atoi(v) : 1;
     }
     return enabled != 0;
@@ -3726,6 +3751,400 @@ void heartbeatThreadMain() {
                         }
                     }
                 }
+                /* Round 31: the sub_001B9FC5 free-list insert freeze.
+                 * The 10:03 log's breakthrough (rehash completed,
+                 * icall 14050 -> 14407) ends in a NEW freeze at icall
+                 * 14407 (~263 s, 30 beats): the thread spins in
+                 * sub_001B9FC5 (loop loc_001B9FF4, recomp_0012.c:55155-
+                 * 55159; sampled PCs +0x4B0-0x4EC map to lines
+                 * 55157-55162) under caller sub_001BA030 (frameLR
+                 * 0x001BB9A8, a vtable-destructor in the 001BB993
+                 * family), holding a new CS 0x81000050 at depth 1
+                 * while worker 1010 waits on it. Registers: eax=
+                 * 0xC1C488CA, ecx=0x83911200, edx=0xFFFFFFFF.
+                 *
+                 * What these functions are (recomp_0012.c): 001BA030
+                 * is the game's free(): it takes the pointer being
+                 * freed, computes the block (ebx = ptr-16), looks up
+                 * the bin head in the global 64-entry table at
+                 * 0x5247F8 by (MEM8(block+2) & 0x3F), enters the heap
+                 * lock (sub_001C01C3; blocked_caller 0x001C01D1 is
+                 * the return inside it), unlinks neighbouring free
+                 * blocks for coalescing (tests the 0x40 "in free
+                 * list" bit at +3, writes 'BO' 0x424F), then calls
+                 * 001B9FC5 to insert the block into the free list.
+                 * 001B9FC5 inserts block ecx into the ADDRESS-
+                 * ORDERED doubly-linked free list: links at +0x10
+                 * (successor, higher address) and +0x14 (predecessor,
+                 * lower address), the bin head holding first at +0x20
+                 * and last at +0x24, with the sentinel at head+0x10
+                 * (its +0x10 is first, its +0x14 is last). It picks
+                 * a direction from the midpoint of [first, last]:
+                 * ecx <= midpoint walks +0x10 from first (loc_001B9FF4:
+                 * esi = MEM32(esi+0x10); while (ecx > esi) repeat),
+                 * ecx > midpoint walks +0x14 from last (loc_001B9FE8).
+                 * The loop has NO null check -- it exits only when it
+                 * loads a node whose address is on the far side of
+                 * ecx (or the sentinel, which a healthy list keeps
+                 * above every block). At the freeze ecx=0x83911200
+                 * <= mid=0xC1C488CA, so the thread is in the +0x10
+                 * walk; edx=-1 is the cdq of (last-first), i.e. the
+                 * head's range is INVERTED (last < first), and the
+                 * midpoint 0xC1C488CA is nowhere near any block --
+                 * the head's first/last fields are corrupt (or the
+                 * bin byte is wrong and this is the wrong bin's head).
+                 *
+                 * This is NOT the CRT heap's bin-0 flink the auditor
+                 * reports at the same instant (bin 0 flink 0x00F801B6,
+                 * +12 corrupt bins): the auditor walks the CRT heap
+                 * (0x00F81000, 128 bins at +0x180, links at +0/+4)
+                 * while 001B9FC5 walks the GAME heap's address-ordered
+                 * list (64-bin global table at 0x5247F8, links at
+                 * +0x10/+0x14, blocks at 0x839xxxxx). Two different
+                 * heaps, same 0x00F800xx garbage family -- the
+                 * corruption writer sprays both. The 002BED7C frameLR
+                 * samples (11x) are the EARLIER allocator phase
+                 * (002BED7C is the game's malloc wrapper calling
+                 * sub_001F2CC5), not this freeze.
+                 *
+                 * The repair traces the walk's chain live from the
+                 * head (bin from MEM8(block+2), head from the table,
+                 * first/last from head+0x20/+0x24), bounded 64 with
+                 * a visited set, mirroring the game's walk exactly
+                 * (exit when a node reaches the far side of the
+                 * block). If the trace finds a cycle, the MEMORY cut
+                 * re-points the back edge (the link closing the cycle)
+                 * to a terminator the walk already handles: the last
+                 * node (if on the far side of the block), else the
+                 * sentinel (if on the far side), else the block itself
+                 * (self-cut: the walk exits at once with esi=block;
+                 * the insert then splices it in, leaving a self-loop
+                 * the same repair fixes on the next freeze -- kick the
+                 * can, clearly logged). The cut is once per episode:
+                 * unlike the rehash cut (round 30), this loop only
+                 * READS links, so a cut on a chain the walk revisits
+                 * (a cycle) lands permanently. A linear walk into
+                 * garbage never revisits the cut point, so for a
+                 * non-cyclic trace the REGISTER cut is the fallback:
+                 * it writes the walk cursor (esi for +0x10, edi for
+                 * +0x14, via the g_hb_esi/g_hb_edi hand-over) to the
+                 * terminator's predecessor, so the walk's next load
+                 * returns the terminator and exits; it retries every
+                 * frozen beat (the loop overwrites the cursor each
+                 * iteration, same race as the 26E380 register cut)
+                 * and is skipped for a few beats after a memory cut
+                 * to let that land. Both cuts validate the terminator
+                 * live (far side of the block, 4-aligned, not in the
+                 * traced chain, predecessor link readable) and never
+                 * write into a bin head, the CRT heap header, or the
+                 * head struct. If the trace terminates normally the
+                 * walk should have exited on its own, so no cut fires
+                 * -- the diagnostic alone decides the next round.
+                 * RECOMP_1B9FC5_REPAIR=0 disables it
+                 * (diagnostic-only). */
+                static bool b9fc5DiagLogged = false;
+                static bool b9fc5MemCutDone = false;
+                static bool b9fc5RegCutLogged = false;
+                if (frozenSamples == 0) {
+                    b9fc5DiagLogged = false;
+                    b9fc5MemCutDone = false;
+                    b9fc5RegCutLogged = false;
+                }
+                if (frozenSamples >= 3 &&
+                    (strcmp(samplePcFunc, "sub_001B9FC5") == 0 ||
+                     strcmp(sampleFunc, "sub_001BA030") == 0) &&
+                    moh_1b9fc5_repair_enabled() && g_hb_ecx &&
+                    g_hb_eax) {
+                    const uint32_t block = *g_hb_ecx;
+                    const uint32_t mid = *g_hb_eax;
+                    const uint32_t curEdx =
+                        g_hb_edx ? *g_hb_edx : 0;
+                    if (block != 0 && (block & 3u) == 0) {
+                        uint32_t hdr0 = 0;
+                        uint32_t head = 0, first = 0, last = 0;
+                        bool headOk = false;
+                        uint32_t bin = 0;
+                        if (heapMem32(block, &hdr0)) {
+                            bin = (hdr0 >> 16) & 0x3Fu;
+                            headOk =
+                                heapMem32(0x5247F8u + bin * 4u, &head) &&
+                                head != 0 &&
+                                heapMem32(head + 0x20u, &first) &&
+                                heapMem32(head + 0x24u, &last);
+                        }
+                        const uint32_t sentinel = head + 0x10u;
+                        /* Direction the game took: ecx <= midpoint
+                         * walks +0x10 from first, else +0x14 from
+                         * last. The walk exits when a node reaches
+                         * the far side of the block. */
+                        const bool asc = block <= mid;
+                        const uint32_t linkOff = asc ? 0x10u : 0x14u;
+                        const uint32_t predOff = asc ? 0x14u : 0x10u;
+                        const uint32_t start = asc ? first : last;
+                        uint32_t visited[64];
+                        uint32_t nvis = 0;
+                        uint32_t cur = start;
+                        int cyc = 0, term = 0, unrd = 0, toolong = 0;
+                        uint32_t repeat = 0, badNode = 0;
+                        if (headOk) {
+                            while (nvis < 64u) {
+                                if (asc ? (cur >= block)
+                                        : (cur <= block)) {
+                                    term = 1;
+                                    break;
+                                }
+                                uint32_t i = 0;
+                                for (; i < nvis; ++i)
+                                    if (visited[i] == cur)
+                                        break;
+                                if (i < nvis) {
+                                    cyc = 1;
+                                    repeat = cur;
+                                    break;
+                                }
+                                if ((cur & 3u) != 0) {
+                                    unrd = 1;
+                                    badNode = cur;
+                                    break;
+                                }
+                                visited[nvis++] = cur;
+                                uint32_t nx = 0;
+                                if (!heapMem32(cur + linkOff, &nx)) {
+                                    unrd = 1;
+                                    badNode = cur;
+                                    break;
+                                }
+                                cur = nx;
+                            }
+                            if (!cyc && !term && !unrd &&
+                                nvis >= 64u)
+                                toolong = 1;
+                        }
+                        if (!b9fc5DiagLogged) {
+                            b9fc5DiagLogged = true;
+                            char dline[512];
+                            if (!headOk) {
+                                snprintf(dline, sizeof(dline),
+                                         "[1B9FC5] bin %u head"
+                                         " unreadable (block 0x%08X,"
+                                         " mid 0x%08X) -- no trace",
+                                         bin, block, mid);
+                            } else {
+                                int n = snprintf(
+                                    dline, sizeof(dline),
+                                    "[1B9FC5] bin %u head 0x%08X"
+                                    " first 0x%08X last 0x%08X"
+                                    " sentinel 0x%08X block 0x%08X"
+                                    " mid 0x%08X edx 0x%08X dir %s"
+                                    " range %s -- chain %s: %u nodes [",
+                                    bin, head, first, last, sentinel,
+                                    block, mid, curEdx,
+                                    asc ? "+0x10" : "+0x14",
+                                    (int32_t)(last - first) < 0
+                                        ? "inverted"
+                                        : "ok",
+                                    cyc     ? "cycle"
+                                    : term    ? "terminates"
+                                    : unrd    ? "garbage"
+                                    : toolong ? "too long"
+                                              : "?",
+                                    nvis);
+                                for (uint32_t i = 0;
+                                     i < nvis && i < 8u; ++i)
+                                    n += snprintf(
+                                        dline + n, sizeof(dline) - n,
+                                        "%s0x%08X", i ? " " : "",
+                                        visited[i]);
+                                if (nvis > 8u)
+                                    n += snprintf(dline + n,
+                                                  sizeof(dline) - n,
+                                                  " ...");
+                                n += snprintf(dline + n,
+                                              sizeof(dline) - n, "]");
+                                if (cyc)
+                                    n += snprintf(dline + n,
+                                                  sizeof(dline) - n,
+                                                  " repeat 0x%08X",
+                                                  repeat);
+                                if (unrd)
+                                    n += snprintf(dline + n,
+                                                  sizeof(dline) - n,
+                                                  " bad 0x%08X",
+                                                  badNode);
+                                (void)n;
+                            }
+                            appendRuntimeLog(dline);
+                        }
+                        /* Terminator: a node the walk already
+                         * handles -- on the far side of the block,
+                         * 4-aligned, not in the traced chain, with a
+                         * readable predecessor link (the insert reads
+                         * it right after the exit). Last first, then
+                         * the sentinel, then the block itself
+                         * (self-cut, see above). */
+                        uint32_t termNode = 0;
+                        int termKind = 0; /* 1=last 2=sentinel 3=self */
+                        if (headOk && (cyc || unrd)) {
+                            uint32_t far = asc ? last : first;
+                            const bool farSide =
+                                asc ? (far >= block) : (far <= block);
+                            bool farInChain = false;
+                            for (uint32_t i = 0; i < nvis; ++i)
+                                if (visited[i] == far)
+                                    farInChain = true;
+                            uint32_t farPred = 0;
+                            if (farSide && (far & 3u) == 0 &&
+                                !farInChain &&
+                                heapMem32(far + predOff, &farPred)) {
+                                termNode = far;
+                                termKind = 1;
+                            } else if ((asc ? (sentinel >= block)
+                                           : (sentinel <= block))) {
+                                bool senInChain = false;
+                                for (uint32_t i = 0; i < nvis; ++i)
+                                    if (visited[i] == sentinel)
+                                        senInChain = true;
+                                uint32_t senPred = 0;
+                                if (!senInChain &&
+                                    heapMem32(sentinel + predOff,
+                                            &senPred)) {
+                                    termNode = sentinel;
+                                    termKind = 2;
+                                }
+                            }
+                            if (termNode == 0) {
+                                /* Self-cut: the block itself is the
+                                 * terminator (block >= block). Only
+                                 * when its far-side link is a known
+                                 * list node, so the insert's edi/esi
+                                 * after the exit is valid. */
+                                uint32_t selfFar = 0;
+                                if (heapMem32(block + predOff,
+                                              &selfFar) &&
+                                    (selfFar & 3u) == 0) {
+                                    bool selfOk = false;
+                                    if (selfFar == first ||
+                                        selfFar == last ||
+                                        selfFar == sentinel)
+                                        selfOk = true;
+                                    for (uint32_t i = 0;
+                                         i < nvis && !selfOk; ++i)
+                                        if (visited[i] == selfFar)
+                                            selfOk = true;
+                                    if (selfOk) {
+                                        termNode = block;
+                                        termKind = 3;
+                                    }
+                                }
+                            }
+                        }
+                        /* Memory cut (cycle only -- a linear walk
+                         * into garbage never revisits the cut point):
+                         * re-point the back edge to the terminator.
+                         * The back edge is the last traced node's
+                         * link (cycle: it points at the repeat; the
+                         * walk revisits it every lap). Never write
+                         * into the head struct, the sentinel, or the
+                         * CRT heap header. */
+                        if (headOk && cyc && termNode != 0 &&
+                            !b9fc5MemCutDone) {
+                            const uint32_t back = visited[nvis - 1];
+                            const bool backOk =
+                                back != 0 && back != sentinel &&
+                                back != head &&
+                                !(back >= head && back < head + 0x28u) &&
+                                !(lastKnownHeapBase != 0 &&
+                                  back + linkOff >= lastKnownHeapBase &&
+                                  back + linkOff <
+                                      lastKnownHeapBase + 0x580u);
+                            if (backOk &&
+                                heapMem32Write(back + linkOff,
+                                               termNode)) {
+                                b9fc5MemCutDone = true;
+                                char cline[256];
+                                snprintf(cline, sizeof(cline),
+                                         "[1B9FC5] back edge 0x%08X"
+                                         " -> 0x%08X (terminator %s)"
+                                         " -- memory cut",
+                                         back, termNode,
+                                         termKind == 1   ? "last"
+                                         : termKind == 2 ? "sentinel"
+                                                         : "self");
+                                appendRuntimeLog(cline);
+                            } else if (!b9fc5MemCutDone) {
+                                char cline[256];
+                                snprintf(cline, sizeof(cline),
+                                         "[1B9FC5] back edge 0x%08X"
+                                         " memory cut DECLINED (%s)",
+                                         back,
+                                         backOk ? "no write"
+                                                : "back edge unsafe");
+                                appendRuntimeLog(cline);
+                                b9fc5MemCutDone = true;
+                            }
+                        } else if (headOk && (cyc || unrd) &&
+                                   termNode == 0 &&
+                                   !b9fc5MemCutDone) {
+                            b9fc5MemCutDone = true;
+                            char cline[256];
+                            snprintf(cline, sizeof(cline),
+                                     "[1B9FC5] cut DECLINED (no"
+                                     " terminator: last 0x%08X"
+                                     " sentinel 0x%08X block 0x%08X)",
+                                     last, sentinel, block);
+                            appendRuntimeLog(cline);
+                        }
+                        /* Register-cut fallback: teleport the walk
+                         * cursor to the terminator's predecessor, so
+                         * the next load returns the terminator and
+                         * exits. Only when a real terminator exists
+                         * (not the self-cut -- it needs no cursor
+                         * move) and the memory cut did not resolve
+                         * the freeze (declined, or still frozen a few
+                         * beats after it fired). Retried every frozen
+                         * beat; the loop overwrites the cursor each
+                         * iteration, same race as the 26E380 register
+                         * cut. */
+                        if (headOk && (cyc || unrd || term) &&
+                            termNode != 0 && termKind != 3 &&
+                            !(b9fc5MemCutDone && frozenSamples < 8) &&
+                            ((asc && g_hb_esi) ||
+                             (!asc && g_hb_edi))) {
+                            /* pred = terminator's predecessor; the
+                             * walk's next load from pred must return
+                             * a far-side node, and that node's far
+                             * link must be readable (the insert reads
+                             * it right after the exit). */
+                            uint32_t pred = 0, loaded = 0, farLink = 0;
+                            const bool predOk =
+                                heapMem32(termNode + predOff, &pred) &&
+                                pred != 0 && (pred & 3u) == 0 &&
+                                heapMem32(pred + linkOff, &loaded) &&
+                                (asc ? (loaded >= block)
+                                     : (loaded <= block)) &&
+                                (loaded & 3u) == 0 &&
+                                heapMem32(loaded + predOff, &farLink);
+                            if (predOk) {
+                                if (asc)
+                                    *g_hb_esi = pred;
+                                else
+                                    *g_hb_edi = pred;
+                                if (!b9fc5RegCutLogged) {
+                                    b9fc5RegCutLogged = true;
+                                    char rline[256];
+                                    snprintf(rline, sizeof(rline),
+                                             "[1B9FC5] register"
+                                             " cut: %s -> pred 0x%08X"
+                                             " (next 0x%08X) --"
+                                             " retrying each beat",
+                                             asc ? "esi" : "edi",
+                                             pred, loaded);
+                                    appendRuntimeLog(rline);
+                                }
+                            }
+                        }
+                    }
+                }
 #else
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
@@ -4464,6 +4883,8 @@ void initializeXboxRuntimeLocked() {
     g_hb_edx = &g_edx;
     g_hb_ebp = &g_ebp;
     g_hb_ebx = &g_ebx;
+    g_hb_esi = &g_esi;
+    g_hb_edi = &g_edi;
     /* Round 7: install the PC sampler on this (render) thread before
      * entry() runs, so the heartbeat can ask the thread for its actual
      * host PC when it spins in pure guest code. SIGUSR1 is unused by

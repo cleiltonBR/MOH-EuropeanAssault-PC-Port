@@ -4518,3 +4518,146 @@ XBE/assets/generated code.
    memory-cut line, the write is not landing and the next round
    escalates (register cut with a computed new bucket, or a
    heap-allocator fix).
+
+## Round 31 (2026-12-08) — rehash completed (icall 14407); new freeze in the game's free-list insert sub_001B9FC5
+
+### What the 10:21 log proved (session ~467 s, no crash)
+
+- The round 30 memory cut FIRED (line 326: `[26E380] rehash cursor
+  0x00F8007E self-loop (garbage) -- memory cut, retrying each beat
+  (new bucket 27)`) and the rehash COMPLETED: icall jumped 14050 ->
+  **14407** (new high, +357 past the old 14099), first seen at
+  t=+204.276s. The string-table interning and grow are DONE -- the
+  game is past them.
+- New freeze from t=+204.276s (~263 s, 30 beats): icall frozen at
+  14407, game_frames stuck at 3, esp=0x00F7F324, eax=0xC1C488CA,
+  ecx=0x83911200, edx=0xFFFFFFFF, blocked_caller=0x001C01D1,
+  blocked_cs=0x81000050 (a NEW critical section -- not the heap lock
+  0x00F81610, not the game CS 0x83912EF0), depth 1, cs_enters=1087 /
+  leaves=1085. Samples: frameLR sub_001BA030+0x1978 (21x), PCs
+  sub_001B9FC5+0x4B0-0x4EC (6x, a tight ~60-byte loop), PC
+  sub_002BED7C+0x2F4 (10x, but all from the EARLIER allocator phase,
+  t=+26s to ~+135s -- 002BED7C is the game's malloc wrapper, not this
+  freeze). Thread 1003 spins in pure guest code while HOLDING CS
+  0x81000050; worker 1010 waits on it; the deadlock detector fired
+  (6s/20s).
+- At the exact freeze start the auditor reported bin 0 first flink
+  out of range at 0x00F81180 value 0x00F801B6 (+12 more corrupt bins
+  2,4,5,6) and HEAP-TRACE: bin 0 flink leaves the heap at 0x00F81180
+  -> 0x00F801B6 (0 hops, ends misaligned flink 0x00000004).
+
+### What 001B9FC5 / 001BA030 do (recomp_0012.c)
+
+- `sub_001BA030` (recomp_0012.c:55190, 378 bytes, thiscall) is the
+  game's free(): it takes the pointer being freed, computes the
+  block (ebx = ptr-16), looks up the bin head in the global 64-entry
+  table at 0x5247F8 by (MEM8(block+2) & 0x3F), enters the heap lock
+  (sub_001C01C3; blocked_caller 0x001C01D1 is the return inside it),
+  unlinks neighbouring free blocks for coalescing (tests the 0x40
+  "in free list" bit at +3, writes 'BO' 0x424F), then calls 001B9FC5
+  to insert the block into the free list. The game was freeing a
+  block at 0x83911200 (freed pointer 0x83911210). The frameLR
+  0x001BB9A8 is approximate -- it lies inside sub_001BB993, a
+  vtable-destructor-family function, and no generated call pushes it
+  as a return address; the direct evidence is the PC in 001B9FC5
+  plus the call from 001BA030 at loc_001BA150.
+- `sub_001B9FC5` (recomp_0012.c:55111, 85 bytes) inserts block ecx
+  into the ADDRESS-ORDERED doubly-linked free list: links at +0x10
+  (successor, higher address) and +0x14 (predecessor, lower
+  address); the bin head holds first at +0x20 and last at +0x24,
+  with the sentinel at head+0x10 (its +0x10 is first, its +0x14 is
+  last). It picks a direction from the midpoint of [first, last]:
+  ecx <= midpoint walks +0x10 from first (loc_001B9FF4, lines
+  55155-55159: esi = MEM32(esi+0x10); while (ecx > esi) repeat),
+  ecx > midpoint walks +0x14 from last (loc_001B9FE8). The loop has
+  NO null check -- it exits only when it loads a node whose address
+  is on the far side of ecx (or the sentinel, which a healthy list
+  keeps above every block).
+- Freeze registers decode: ecx=0x83911200 <= mid=0xC1C488CA, so the
+  thread is in the +0x10 walk; edx=-1 is the cdq of (last-first),
+  i.e. the head's range is INVERTED (last < first), and the midpoint
+  0xC1C488CA is nowhere near any block -- the head's first/last
+  fields are corrupt (or the bin byte is wrong and this is the wrong
+  bin's head).
+- This is NOT the CRT heap's bin-0 flink the auditor reports at the
+  same instant: the auditor walks the CRT heap (0x00F81000, 128 bins
+  at +0x180, links at +0/+4) while 001B9FC5 walks the GAME heap's
+  address-ordered list (64-bin global table at 0x5247F8, links at
+  +0x10/+0x14, blocks at 0x839xxxxx). Two different heaps, same
+  0x00F800xx garbage family -- the corruption writer sprays both.
+  The `[1B9FC5]` trace (below) is the deciding diagnostic for the
+  game heap's list; if it does not name the writer, that is stated,
+  not guessed.
+
+### Fix
+
+`native_entry.cpp` only (+ doc); Windows untouched; no
+XBE/assets/generated code.
+
+1. New switch `RECOMP_1B9FC5_REPAIR` (default 1, helper
+   `moh_1b9fc5_repair_enabled()` next to
+   `moh_26e380_repair_enabled()`); `=0` disables the repair
+   (diagnostic-only).
+2. New `g_hb_esi` / `g_hb_edi` hand-over (same pattern as
+   `g_hb_ebx`): the heartbeat reads/writes the insert's walk
+   cursors through them for the register-cut fallback.
+3. Heartbeat repair block (after the rehash repair, gated on
+   `frozenSamples >= 3` and the sampler naming `sub_001B9FC5` or
+   `sub_001BA030`):
+   - Traces the walk's chain live from the head (bin from
+     MEM8(block+2), head from the table at 0x5247F8, first/last
+     from head+0x20/+0x24), bounded 64 with a visited set,
+     mirroring the game's walk exactly (exit when a node reaches
+     the far side of the block). Logs once per episode:
+     `[1B9FC5] bin/head/first/last/sentinel/block/mid/dir/range --
+     chain <cycle|terminates|garbage|too long>: N nodes [...]`.
+   - Memory cut (cycle only -- a linear walk into garbage never
+     revisits the cut point): re-points the back edge (the link
+     closing the cycle) to a terminator the walk already handles
+     -- last (if on the far side of the block), else the sentinel
+     (if on the far side), else the block itself (self-cut: the
+     walk exits at once with esi=block; the insert splices it in,
+     leaving a self-loop the same repair fixes on the next
+     freeze). Once per episode; the terminator must be 4-aligned,
+     not in the traced chain, with a readable predecessor link.
+     Never writes into the head struct, the sentinel, or the CRT
+     heap header [heapBase, heapBase+0x580).
+   - Register-cut fallback (retried every frozen beat, logged
+     once): when the memory cut was declined, or the freeze
+     persists a few beats after it, writes the walk cursor (esi
+     for +0x10, edi for +0x14) to the terminator's predecessor,
+     verified live that the next load from it is a far-side node
+     whose far link is readable -- so the walk's next load exits.
+     This is what unblocks the non-cyclic (linear-garbage) case,
+     where the walk is already past the back edge. Skipped for a
+     few beats after a memory cut to let that land; never used
+     for the self-cut (it needs no cursor move).
+   - If the trace terminates normally (a node satisfies the exit
+     comparison) or no terminator exists, it logs and declines --
+     no cut fires.
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  contains the new `[1B9FC5]` strings, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1B9FC5] bin ... head ... first ... last ... sentinel ...
+   block ... mid ... dir +0x10 range inverted -- chain ...` -- the
+   trace, which names the chain shape and the head's fields (the
+   root-cause diagnostic for the game heap's free list).
+2. `[1B9FC5] back edge ... -> ... (terminator ...) -- memory cut`
+   or `[1B9FC5] register cut: esi -> pred ... -- retrying each
+   beat`.
+3. The insert completing: `icall_count` past 14407, `game_frames`
+   past 3, and either the menu / D3D sync line or the next spinning
+   function (with its samples).
+4. If it freezes again in 001B9FC5 with the same block and no cut
+   line, the trace says why (no terminator / trace terminates) and
+   the next round escalates (heap-allocator fix, or a different
+   insert-path repair).
