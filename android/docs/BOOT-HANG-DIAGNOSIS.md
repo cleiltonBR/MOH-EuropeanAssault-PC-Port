@@ -4027,3 +4027,129 @@ XBE/assets/generated code.
 3. If it freezes again with `[26E380] chain not self-looped`, the
    spin is NOT a 1-cycle -- the reported cursor/next values decide
    the next round.
+
+## Round 27 (2026-12-08): the round 26 repair never fired -- its block was nested inside the heap-base gate, and blocked_cs changed
+
+### The log (00:03, 743 s, no crash)
+
+The sequence repeated identically up to the allocator (57D0 grind,
+exit-write, `D:\data\game.cfg`, `version.xml`, `game.xml`,
+`D:\DATA\LOADING\START.XSH` open, BF900, limiter returns,
+`game_frames` 0 -> 3, allocator freeze, rescue ~t=+77 s; icall 2804
+-> 13886 -> 13923 -> 13929). A second heap repair fired ~t=+184 s
+(`bin 0: cut cycle at 0x00F811E0 (re-enters 0x00F811C8)`, 19 fixes
+across 10 bins): the walk had followed the 2-cycle the round 25
+rescue's fake exit re-linked (eax oscillating 0x00F811C8 <->
+0x00F811E0 for ~100 s); the repair cut it and the thread left the
+allocator ~4 s later (icall 13929 at t=+188 s). The heap gate
+re-armed because icall advanced -- the round 26 detector fix working
+as designed. Zero `[26E380]` lines in the whole log.
+
+New freeze, t=+188.2 s to +743.8 s (59 heartbeats, ~555 s): icall
+13929 frozen, `game_frames` stuck at 3, registers constant
+(esp 0x00F7F3DC, eax 0x00F811B8, ecx 6, edx 0x104153C6),
+`blocked_caller=0x001ED67C` (inside `sub_001ED659+0x23`, a
+KeWaitForMultipleObjects wait helper), `blocked_cs=0x83912EF0`,
+ord 234, holder_tid = waiter_tid = 1010,
+`owner_site=0x001C01D1` (inside `sub_001C01C3+0xE`, a 15-byte
+indirect-call stub for the CS import). Samples name `sub_0026E380`
+(offsets 0x648-0x6A0 and 0x864-0x8B4) with a NEW caller
+`sub_0026BD60+0x4E0` in all 55 samples; zero mentions of
+`sub_00270B60` anywhere.
+
+### Why the gate never opened (refutes the round 26 caller hypothesis)
+
+The round 25/26 repair block sits INSIDE the
+`if (heapBase && heapBasePlausible(heapBase))` block in
+`heartbeatThreadMain` (brace depth 5 vs the `if` at depth 4,
+`native_entry.cpp:2733`). `heapBase` comes from
+`moh_heap_resolve_base(blocked_cs)`, and `blocked_cs` is
+`g_moh_blocked_cs_va` -- whichever thread last blocked, not the
+render thread. In this run, after the allocator exit, a WORKER
+thread's wait overwrote it with a game CS (0x83912EF0), so the
+resolve returned 0 (no word in the +-0x1000 window around
+0x83912970 equals the CS address; a `CRITICAL_SECTION`'s fields
+never self-reference) and the whole block -- heap audit, heap
+repair, rescue AND the 26E380 repair -- never executed for the
+entire freeze. The round 26 "gate requires the 00270B60 caller"
+hypothesis is REFUTED: 8 samples (lines 333, 340, 372, 375, 386,
+410, 449, 476) have the PC inside `sub_0026E380`'s body with
+`frozenSamples` 3..270, so `samplePcFunc` was `"sub_0026E380"` (the
+same `dladdr` result the `[SAMPLE]` line prints) and the PC
+condition would have opened the gate -- the block simply never
+ran. In rounds 25-26 `blocked_cs` stayed at the heap lock
+(0x00F81610) through the 0026E380 freeze, so the block ran and the
+gate opened. DEADLOCK lines confirm `frozenSamples` climbed to
+~270 in the new freeze, and zero `[HEAP]`/`[HEAP-CYCLE]` lines
+appear after t=+188 s.
+
+### What the current spin is
+
+The same walk loop (`loc_0026E3D1 <-> loc_0026E3E5`,
+`recomp_0016.c:34401-34426`; shift +0x30 measured from this log's
+`sub_001F2CC5` anchor, cross-checked on `sub_0026E380`,
+`sub_0026BD60`, `sub_002BED7C`). The caller changed because
+`sub_002687B0` calls the two interning batches back-to-back:
+`sub_0026BD60` (15 names from 0x34B1C4, esi 0x54..0x90) first,
+then `sub_00270B60` (21 names from 0x34B660). This run froze in
+the FIRST batch and never reached the second (icall 13929 <
+14024/14048); the corruption is nondeterministic, so different
+runs freeze at different batches. Cursor eax=0x00F811B8 =
+heap+0x1B8 = the CRT heap's bin-7 head; ecx=6 is bucket 6
+(`(18-1) & 0x104153C6 = 6`); edx=0x104153C6 is the hash. The
+bucket-6 chain wandered into the heap header, and an empty bin's
+flink is a self-pointer by design (flink == head), so the walk
+spins forever; the cursor is constant across 59 beats, so it is a
+1-cycle. The heartbeat's "blocked in KeWaitForMultipleObjects"
+is a stale record about worker thread 1010 (a normal 10 s-timeout
+wait while holding game CS 0x83912EF0); the render thread (1003,
+guest-CPU owner) is spinning in the walk -- samples are the live
+truth, the blocked fields are not.
+
+### The fix (`native_entry.cpp` only; Windows untouched)
+
+1. The 26E380 repair (verify + gate) is hoisted out of the
+   heap-base block into the heartbeat's main scope, so it fires
+   whenever frozen in the lookup, whatever `blocked_cs` names.
+   The gate also accepts the second interning caller
+   `sub_0026BD60` (frameLR or PC).
+2. The heap block falls back to a latched `lastKnownHeapBase`
+   (set only when a base passes the lock-slot invariant +
+   plausibility) when the fresh resolve returns 0, so the heap
+   repair/rescue are protected from the same overwrite.
+3. A node inside the heap header `[heapBase, heapBase+0x580)`
+   is never memory-cut: writing 0 to the bin-7 head would break
+   bin 7's free list (the allocator's search at
+   `loc_001F303F`/`loc_001F3117` follows the flink; 0 leads it to
+   read `MEM16(0xFFFFFFF8)`). It is cut in the REGISTER instead
+   (`*g_hb_eax = 0`, repeated every frozen beat until progress --
+   the round 24 rescue pattern); the heap is untouched, the
+   corrupt link stays, so the next lookup in the same bucket
+   re-freezes and the repair fires again (one lookup per cycle).
+   A node outside the header is cut in memory as before.
+   A failed memory write is now logged instead of silently
+   latching the gate. `RECOMP_26E380_REPAIR=0` still disables it.
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  96,032,000 bytes contains the new `[26E380] heap-head ...`
+  and `... cut FAILED` strings, zero undefined `xbox_`/`recomp_`/
+  `ohci_`/`apu_` symbols.
+- Host heap-audit suite 105/105 (unchanged `heap_audit.c`;
+  case 20 covers exactly this root cause: resolve returns no
+  base when `blocked_cs` is not a heap lock).
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380] heap-head self-loop at node 0x00F811B8 (bin 7 head,
+   empty-bin marker) -- register cursor cut, heap untouched` on
+   the freeze, then the freeze breaking: `game_frames` past 3,
+   `icall_count` past 13929 (one lookup per repair cycle if the
+   next lookup in bucket 6 re-freezes on the same node).
+2. If it freezes again with `[26E380] chain not self-looped`,
+   the spin is NOT a 1-cycle -- the reported cursor/next values
+   decide the next round.
+3. `sub_00270B60`'s 21-name batch (or the next spinning function)
+   if the game gets past `sub_0026BD60`'s 15 names.

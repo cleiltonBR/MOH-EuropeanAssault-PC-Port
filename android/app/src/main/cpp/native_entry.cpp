@@ -1583,6 +1583,14 @@ void heartbeatThreadMain() {
     uint32_t lastSeenCaller = 0;
     uint32_t lastSeenCs = 0;
     uint64_t lastSeenIcallCount = 0;
+    /* Round 27: the last heap base validated by the lock-slot
+     * invariant (see the heap block below). g_moh_blocked_cs_va
+     * tracks whichever thread last blocked, not the render thread,
+     * so a worker's wait on a game CS can make the fresh resolve
+     * return 0 even though the heap never moved (0x00F81000 all
+     * run); the heap block falls back to this, and the hoisted
+     * 26E380 repair uses it to recognise a heap-header node. */
+    static uint32_t lastKnownHeapBase = 0;
     /* Round 13: name of the guest function the PC sampler last resolved
      * the render thread to be spinning in (frameLR first, x30 fallback),
      * written by logSample below. The heartbeat uses it as ground truth
@@ -2714,13 +2722,19 @@ void heartbeatThreadMain() {
         {
             const uint32_t naiveBase = g_moh_blocked_cs_va
                 ? g_moh_blocked_cs_va - 0x580u : 0;
-            const uint32_t heapBase = g_moh_blocked_cs_va
+            /* Round 27: fall back to the latched base when the fresh
+             * resolve fails (see lastKnownHeapBase above) -- the
+             * heap never moves, only the last-blocking thread does. */
+            uint32_t heapBase = g_moh_blocked_cs_va
                 ? moh_heap_resolve_base(heapRead32Adapter, nullptr,
                                         g_moh_blocked_cs_va)
                 : 0;
+            const bool freshBase = heapBase != 0;
+            if (!freshBase)
+                heapBase = lastKnownHeapBase;
             static bool heapBaseLogged = false;
-            if (heapBase && naiveBase && heapBase != naiveBase &&
-                !heapBaseLogged) {
+            if (freshBase && heapBase && naiveBase &&
+                heapBase != naiveBase && !heapBaseLogged) {
                 heapBaseLogged = true;
                 char bline[192];
                 snprintf(bline, sizeof(bline),
@@ -2731,6 +2745,7 @@ void heartbeatThreadMain() {
                 appendRuntimeLog(bline);
             }
             if (heapBase && heapBasePlausible(heapBase)) {
+                lastKnownHeapBase = heapBase;
                 const uint32_t mapped =
                     (uint32_t)xbox_GetMappedSize();
                 /* One confirmed-change logger shared by both audits. */
@@ -2952,179 +2967,6 @@ void heartbeatThreadMain() {
                         }
                     }
                 }
-                /* Round 25: string-table chain repair
-                 * (sub_0026E380). The game builds a string hash table
-                 * in sub_002687B0 (allocates the 144-byte table, then
-                 * sub_00270B60 interns 21 names from the table at
-                 * 0x34B660, one sub_0026E380 call each). The lookup
-                 * hashes the string, takes bucket (count-1) & hash,
-                 * then walks the bucket chain at loc_0026E3D1 <->
-                 * loc_0026E3E5 (recomp_0016.c:34401-34426) following
-                 * MEM32(eax) until null, when it inserts a fresh
-                 * entry (sub_0026E2E0) -- the walk's own "not found"
-                 * exit. The round 24 device log froze there for 828 s
-                 * (icall 14048, game_frames 3): 86 identical
-                 * heartbeats with eax=0x00F8007E, ecx=0xB (bucket 11),
-                 * edx=0x3246B (hash), sample PCs at lines 34401
-                 * (length check), 34423 (advance) and 34426
-                 * (loop-back). A constant cursor across 86 beats
-                 * means the chain's next pointer is a self-loop:
-                 * MEM32(eax) == eax, so the walk never reaches null.
-                 * (The node address is below the CRT heap and only
-                 * 2-aligned -- the pointer itself is corrupt, a
-                 * member of the same garbage-data family as the
-                 * round-13 counter, the round-18 -1 pointer and the
-                 * heap free lists; which write put it there is not
-                 * established.)
-                 *
-                 * Fix: when frozen with the sampler naming the
-                 * lookup, verify the self-loop LIVE (read the
-                 * cursor's next pointer through heapMem32 and require
-                 * it to equal the cursor) and cut it by writing the
-                 * chain terminator 0 -- the walk then takes its own
-                 * "not found" exit and inserts a fresh entry, exactly
-                 * as for a string genuinely absent from the table.
-                 * A MEMORY write, not a register write: the round 24
-                 * rescue showed a register write into a call-free
-                 * loop races with the loop's own advance (the walk
-                 * re-reads the node from guest memory every
-                 * iteration, so a memory cut cannot be overwritten by
-                 * it). The gate also accepts the caller sub_00270B60
-                 * (the frameLR names it in every sample of the
-                 * freeze); the live self-loop check is the real gate,
-                 * so a freeze elsewhere in the caller's tree cannot
-                 * trigger a cut. Once per freeze episode: after the
-                 * cut the self-loop check fails, so it cannot re-fire
-                 * on the same node; a still-frozen next log then
-                 * proves the spin was NOT a self-looped chain (the
-                 * "not self-looped" / "unreadable" lines say which).
-                 * RECOMP_26E380_REPAIR=0 disables it. It never
-                 * touches the heap lock, and never returns a corrupt
-                 * entry: the lookup inserts a fresh one.
-                 *
-                 * Round 26 CORRECTS the once-per-episode reasoning
-                 * above. The 22:07 log (3572 s, no crash) proves the
-                 * cut fired once at t=+387 s (node 0x00F8007E) and the
-                 * game advanced 48 icalls (13976 -> 14024), then
-                 * froze AGAIN for 3160 s in the SAME function at the
-                 * SAME cursor node (eax=0x00F8007E, bucket 11) with a
-                 * DIFFERENT hash (edx 0x3246B -> 0x162B): a second
-                 * lookup, re-formed self-loop. Both sample clusters
-                 * resolve to the SAME walk loop (shift +0x20 measured
-                 * from this log's 57D0 anchor; 0x648-0x6A0 ->
-                 * recomp_0016.c:34398-34402, 0x864-0x8B4 ->
-                 * :34420-34425), so it is not a different loop; and
-                 * the link IS at node+0 (loc_0026E3E5: eax =
-                 * MEM32(eax)), so the cut wrote to the right slot.
-                 * The loop re-formed between the cut and the next
-                 * lookup -- the only code in that window is the
-                 * insert (sub_0026E2E0) and its allocator/grow. The
-                 * grow/rehash (sub_0026E240) was traced and CANNOT
-                 * re-form it with the cut in place: it visits each
-                 * node once and reads the next pointer BEFORE
-                 * overwriting it, so a cut node is stored once with
-                 * next = the new bucket head, never itself. The
-                 * insert's own link (new->next = old head) re-forms
-                 * it only if malloc returned the old head's own
-                 * address; the remaining candidates are the
-                 * allocator's free-list maintenance (the heap free
-                 * lists demonstrably contain 0x00F800xx words) or
-                 * the still-unknown garbage writer firing in that
-                 * window. Which one is NOT established from this log
-                 * -- it has no post-cut read of the node.
-                 *
-                 * Two defects, both fixed here. (1) The repair never
-                 * re-fired: the freeze detector compared the last
-                 * icall ADDRESS (0x00000000 before AND after the
-                 * cut), not the icall COUNT, so the 48-icall advance
-                 * never reset frozenSamples and chainRepairLogged
-                 * stayed latched. The detector now includes
-                 * g_icall_count (see heartbeatThreadMain), so real
-                 * progress ends the episode and every per-episode
-                 * gate re-arms for the next freeze. (2) No post-cut
-                 * verification: after a cut, chainVerifyNode records
-                 * the node, and when the thread re-freezes on it the
-                 * heartbeat reads it once and logs whether the cut
-                 * stuck (next 0), the loop re-formed (next == node),
-                 * or something else -- the next log is decisive about
-                 * the writer's timing. Each re-formation is cut
-                 * again, so the game advances one lookup per repair
-                 * cycle instead of freezing. */
-                static bool chainRepairLogged = false;
-                static uint32_t chainVerifyNode = 0;
-                if (frozenSamples == 0)
-                    chainRepairLogged = false;
-                /* Round 26: post-cut verification read. Fires once,
-                 * when the thread has re-frozen on the cut node: the
-                 * value read here is what the writer left behind
-                 * after the cut, before the repair below cuts it
-                 * again. If the cursor moved elsewhere, the node is
-                 * stale and is dropped without logging. */
-                if (chainVerifyNode != 0 && frozenSamples >= 3 &&
-                    g_hb_eax && *g_hb_eax == chainVerifyNode) {
-                    uint32_t vnext = 0;
-                    const bool vok = heapMem32(chainVerifyNode, &vnext);
-                    char vline[192];
-                    if (vok)
-                        snprintf(vline, sizeof(vline),
-                                 "[26E380] verify node 0x%08X next"
-                                 " 0x%08X after cut (%s)",
-                                 chainVerifyNode, vnext,
-                                 vnext == chainVerifyNode
-                                     ? "re-formed"
-                                     : (vnext == 0 ? "cut stuck"
-                                                   : "other"));
-                    else
-                        snprintf(vline, sizeof(vline),
-                                 "[26E380] verify node 0x%08X"
-                                 " unreadable after cut",
-                                 chainVerifyNode);
-                    appendRuntimeLog(vline);
-                    chainVerifyNode = 0;
-                } else if (chainVerifyNode != 0 && frozenSamples >= 3 &&
-                           g_hb_eax && *g_hb_eax != chainVerifyNode) {
-                    chainVerifyNode = 0;
-                }
-                if (!chainRepairLogged && frozenSamples >= 3 &&
-                    (strcmp(sampleFunc, "sub_0026E380") == 0 ||
-                     strcmp(samplePcFunc, "sub_0026E380") == 0 ||
-                     strcmp(sampleFunc, "sub_00270B60") == 0 ||
-                     strcmp(samplePcFunc, "sub_00270B60") == 0) &&
-                    moh_26e380_repair_enabled() && g_hb_eax) {
-                    const uint32_t curEax = *g_hb_eax;
-                    uint32_t next = 0;
-                    chainRepairLogged = true;
-                    if (curEax != 0 && heapMem32(curEax, &next)) {
-                        if (next == curEax) {
-                            if (heapMem32Write(curEax, 0)) {
-                                char cline[192];
-                                snprintf(cline, sizeof(cline),
-                                         "[26E380] chain self-loop at"
-                                         " node 0x%08X cut -> null"
-                                         " (lookup will insert)",
-                                         curEax);
-                                appendRuntimeLog(cline);
-                                /* Round 26: remember the node so the
-                                 * next re-freeze on it verifies what
-                                 * the cut left behind (see above). */
-                                chainVerifyNode = curEax;
-                            }
-                        } else {
-                            char cline[192];
-                            snprintf(cline, sizeof(cline),
-                                     "[26E380] chain not self-looped:"
-                                     " cursor 0x%08X next 0x%08X"
-                                     " (no cut)", curEax, next);
-                            appendRuntimeLog(cline);
-                        }
-                    } else {
-                        char cline[192];
-                        snprintf(cline, sizeof(cline),
-                                 "[26E380] cursor 0x%08X unreadable"
-                                 " (no cut)", curEax);
-                        appendRuntimeLog(cline);
-                    }
-                }
                 /* Round 10: one-time dump of the heap header words and
                  * every bin-head flink, on the first beat the heap is
                  * known. The [HEAP] line alone cannot say whether the
@@ -3175,6 +3017,200 @@ void heartbeatThreadMain() {
                 }
             }
         }
+                /* Round 27: the string-table chain repair, HOISTED out
+                 * of the heap-base block above. Round 25 put it there
+                 * ("next to the heap rescue"), and it worked while the
+                 * thread's last kernel call still named the heap lock
+                 * (blocked_cs 0x00F81610, so heapBase resolved and the
+                 * block ran). The 00:03 log proves it never ran once
+                 * blocked_cs changed: after the allocator exit a
+                 * WORKER thread's wait overwrote
+                 * g_moh_blocked_cs_va with a game CS (0x83912EF0), so
+                 * moh_heap_resolve_base returned 0 (no word in the
+                 * +-0x1000 window around 0x83912970 equals the CS
+                 * address -- a CRITICAL_SECTION's fields never
+                 * self-reference), the `if (heapBase && ...)` was
+                 * false, and the whole block -- heap audit, heap
+                 * repair, rescue AND this repair -- never executed
+                 * for the entire 555 s freeze, even though 8 samples
+                 * named sub_0026E380 as the PC function with
+                 * frozenSamples 3..270. The round-26 "gate requires
+                 * the 00270B60 caller" hypothesis is REFUTED by those
+                 * samples: the PC condition (samplePcFunc ==
+                 * sub_0026E380) would have opened the gate -- the
+                 * block simply never ran. This repair needs no heap
+                 * state (heapMem32 / heapMem32Write work on any
+                 * mapped guest address), so it lives here, in the
+                 * heartbeat's main scope, and fires whenever frozen
+                 * in the lookup, whatever blocked_cs names. The gate
+                 * also accepts the second interning caller
+                 * sub_0026BD60 (15 names from 0x34B1C4, called by
+                 * sub_002687B0 just before sub_00270B60's 21 names).
+                 *
+                 * Round 27 also handles a heap-header node. This
+                 * log's cursor is eax=0x00F811B8 = heap+0x1B8, the
+                 * CRT heap's bin-7 head: the bucket-6 chain wandered
+                 * into the heap header, and an empty bin's flink is
+                 * a self-pointer by design (flink == head), so the
+                 * walk spins forever. Writing 0 there would break
+                 * bin 7's free list (the allocator's search at
+                 * loc_001F303F / loc_001F3117 follows the flink; 0
+                 * leads it to read MEM16(0xFFFFFFF8)) -- so a node
+                 * inside the heap header [heapBase, heapBase+0x580)
+                 * is cut in the REGISTER instead: *g_hb_eax = 0,
+                 * repeated every frozen beat until progress (the
+                 * round-24 rescue pattern -- the write wins in the
+                 * window between the walk's advance store and its
+                 * loop-back test). The heap is untouched; the
+                 * corrupt link stays, so the next lookup in the same
+                 * bucket re-freezes and the repair fires again (one
+                 * lookup per cycle, as in round 26). A node OUTSIDE
+                 * the header is cut in memory as before (permanent
+                 * for that chain). The live self-loop check is the
+                 * real gate in both paths; a failed memory write is
+                 * now logged instead of silently latching the gate.
+                 * RECOMP_26E380_REPAIR=0 disables it. It never
+                 * touches the heap lock, and never returns a corrupt
+                 * entry: the lookup inserts a fresh one. */
+                static bool chainRepairLogged = false;
+                static uint32_t chainVerifyNode = 0;
+                static bool chainRegCutLogged = false;
+                if (frozenSamples == 0) {
+                    chainRepairLogged = false;
+                    chainRegCutLogged = false;
+                }
+                /* Round 26: post-cut verification read. Fires once,
+                 * when the thread has re-frozen on the cut node: the
+                 * value read here is what the writer left behind
+                 * after the cut, before the repair below cuts it
+                 * again. If the cursor moved elsewhere, the node is
+                 * stale and is dropped without logging. */
+                if (chainVerifyNode != 0 && frozenSamples >= 3 &&
+                    g_hb_eax && *g_hb_eax == chainVerifyNode) {
+                    uint32_t vnext = 0;
+                    const bool vok = heapMem32(chainVerifyNode, &vnext);
+                    char vline[192];
+                    if (vok)
+                        snprintf(vline, sizeof(vline),
+                                 "[26E380] verify node 0x%08X next"
+                                 " 0x%08X after cut (%s)",
+                                 chainVerifyNode, vnext,
+                                 vnext == chainVerifyNode
+                                     ? "re-formed"
+                                     : (vnext == 0 ? "cut stuck"
+                                                   : "other"));
+                    else
+                        snprintf(vline, sizeof(vline),
+                                 "[26E380] verify node 0x%08X"
+                                 " unreadable after cut",
+                                 chainVerifyNode);
+                    appendRuntimeLog(vline);
+                    chainVerifyNode = 0;
+                } else if (chainVerifyNode != 0 && frozenSamples >= 3 &&
+                           g_hb_eax && *g_hb_eax != chainVerifyNode) {
+                    chainVerifyNode = 0;
+                }
+                if (frozenSamples >= 3 &&
+                    (strcmp(sampleFunc, "sub_0026E380") == 0 ||
+                     strcmp(samplePcFunc, "sub_0026E380") == 0 ||
+                     strcmp(sampleFunc, "sub_00270B60") == 0 ||
+                     strcmp(samplePcFunc, "sub_00270B60") == 0 ||
+                     strcmp(sampleFunc, "sub_0026BD60") == 0 ||
+                     strcmp(samplePcFunc, "sub_0026BD60") == 0) &&
+                    moh_26e380_repair_enabled() && g_hb_eax) {
+                    const uint32_t curEax = *g_hb_eax;
+                    uint32_t next = 0;
+                    if (curEax != 0 && heapMem32(curEax, &next)) {
+                        if (next == curEax) {
+                            /* Round 27: a node inside the heap header
+                             * is a heap structure (here the bin-7
+                             * head, an empty-bin self-pointer), not a
+                             * string entry -- never write 0 to it.
+                             * Cut the walk's cursor register instead;
+                             * the write repeats every frozen beat
+                             * until the walk exits. */
+                            if (lastKnownHeapBase != 0 &&
+                                curEax >= lastKnownHeapBase &&
+                                curEax < lastKnownHeapBase + 0x580u) {
+                                *g_hb_eax = 0;
+                                if (!chainRegCutLogged) {
+                                    chainRegCutLogged = true;
+                                    char rline[256];
+                                    if (curEax >= lastKnownHeapBase +
+                                                     0x180u &&
+                                        ((curEax -
+                                          (lastKnownHeapBase + 0x180u)) %
+                                         8u) == 0)
+                                        snprintf(rline, sizeof(rline),
+                                                 "[26E380] heap-head"
+                                                 " self-loop at node"
+                                                 " 0x%08X (bin %u"
+                                                 " head, empty-bin"
+                                                 " marker) -- register"
+                                                 " cursor cut, heap"
+                                                 " untouched",
+                                                 curEax,
+                                                 (curEax -
+                                                  (lastKnownHeapBase +
+                                                   0x180u)) / 8u);
+                                    else
+                                        snprintf(rline, sizeof(rline),
+                                                 "[26E380] heap-head"
+                                                 " self-loop at node"
+                                                 " 0x%08X (heap header"
+                                                 " +0x%03X) -- register"
+                                                 " cursor cut, heap"
+                                                 " untouched",
+                                                 curEax,
+                                                 curEax -
+                                                     lastKnownHeapBase);
+                                    appendRuntimeLog(rline);
+                                }
+                            } else if (!chainRepairLogged) {
+                                chainRepairLogged = true;
+                                if (heapMem32Write(curEax, 0)) {
+                                    char cline[192];
+                                    snprintf(cline, sizeof(cline),
+                                             "[26E380] chain self-loop at"
+                                             " node 0x%08X cut -> null"
+                                             " (lookup will insert)",
+                                             curEax);
+                                    appendRuntimeLog(cline);
+                                    /* Round 26: remember the node so the
+                                     * next re-freeze on it verifies what
+                                     * the cut left behind (see above). */
+                                    chainVerifyNode = curEax;
+                                } else {
+                                    /* Round 27: a failed write used to
+                                     * latch the gate silently (the log
+                                     * line was inside the success
+                                     * branch only). Say so. */
+                                    char cline[192];
+                                    snprintf(cline, sizeof(cline),
+                                             "[26E380] chain self-loop at"
+                                             " node 0x%08X cut FAILED"
+                                             " (no write)", curEax);
+                                    appendRuntimeLog(cline);
+                                }
+                            }
+                        } else if (!chainRepairLogged) {
+                            chainRepairLogged = true;
+                            char cline[192];
+                            snprintf(cline, sizeof(cline),
+                                     "[26E380] chain not self-looped:"
+                                     " cursor 0x%08X next 0x%08X"
+                                     " (no cut)", curEax, next);
+                            appendRuntimeLog(cline);
+                        }
+                    } else if (!chainRepairLogged) {
+                        chainRepairLogged = true;
+                        char cline[192];
+                        snprintf(cline, sizeof(cline),
+                                 "[26E380] cursor 0x%08X unreadable"
+                                 " (no cut)", curEax);
+                        appendRuntimeLog(cline);
+                    }
+                }
 #else
         snprintf(line, sizeof(line),
                  "Heartbeat: t=+%lld.%03llds runtime_stage=%d render_frames=%llu"
