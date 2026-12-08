@@ -3958,3 +3958,72 @@ XBE/assets/generated code.
    cursor/next values) decide the next round.
    `D3D/NV2A synchronization installed` once the game reaches
    its first `D3D_BlockOnTime`.
+
+## Round 26 (2026-12-07): the round 25 cut fired once, the loop re-formed, and the repair never re-fired
+
+### What the 22:07 log proves
+
+- The cut fired exactly once (`[26E380] chain self-loop at node
+  0x00F8007E cut -> null`, t=+387 s) and the game advanced 48 icalls
+  (13976 -> 14024) in ~3 s: the first lookup exited and inserted.
+- Then it froze AGAIN for 3160 s (316 heartbeats, t=+390.5 s to
+  +3572.7 s) in the same function at the SAME cursor node
+  (eax=0x00F8007E, bucket 11) with a DIFFERENT hash (edx 0x3246B ->
+  0x162B): a second string's lookup, re-formed self-loop. No crash;
+  allocator exit is now fast (~14 s vs 200 s in round 24).
+- Both sample clusters resolve to the SAME walk loop (shift +0x20,
+  measured from this log's 57D0 anchor: 0x648-0x6A0 ->
+  recomp_0016.c:34398-34402, 0x864-0x8B4 -> :34420-34425), so it is
+  not a different loop. The link IS at node+0 (loc_0026E3E5:
+  `eax = MEM32(eax)`), so the cut wrote to the right slot.
+- The grow/rehash (`sub_0026E240`) was traced and CANNOT re-form the
+  loop with the cut in place: it visits each node once and reads the
+  next pointer BEFORE overwriting it, so a cut node is stored once
+  with next = the new bucket head, never itself. The insert's own
+  link (`new->next = old head`) re-forms it only if malloc returned
+  the old head's own address. Remaining candidates: the allocator's
+  free-list maintenance (the heap free lists demonstrably contain
+  0x00F800xx words) or the still-unknown garbage writer firing in
+  the ~4 s window between the cut and the next lookup. Which one is
+  NOT established -- this log has no post-cut read of the node.
+
+### Why the repair never re-fired (the real defect)
+
+- The freeze detector compared the last icall ADDRESS
+  (`last_icall=0x00000000` before AND after the cut), not the icall
+  COUNT. The 48-icall advance was invisible to it, so
+  `frozenSamples` never reset to 0 and `chainRepairLogged` stayed
+  latched after its first fire. The detector now includes
+  `g_icall_count` in the freeze signature, so real progress ends the
+  episode and every once-per-episode gate (chain repair, heap
+  repair/rescue, BF900/57D0 diagnostics) re-arms for the next
+  freeze.
+- Also added a post-cut verification read: after a cut, the node is
+  remembered, and when the thread re-freezes on it the heartbeat
+  reads it once and logs `[26E380] verify node ... next ... after
+  cut (re-formed|cut stuck|other)` before cutting again. Each
+  re-formation is cut again, so the game advances one lookup per
+  repair cycle instead of freezing.
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  96,030,816 bytes contains the new `[26E380] verify` strings,
+  zero undefined `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- No host-suite change: the detector condition is one extra
+  comparison on already-read state; the repair/verify are gated
+  on heartbeat state and reuse the tested `heapMem32` /
+  `heapMem32Write` helpers; verification is the device log.
+
+### What the next log should show
+
+1. `[26E380] verify node 0x00F8007E next 0x00F8007E after cut
+   (re-formed)` -- or `next 0x00000000 (cut stuck)` / another value
+   -- on the re-freeze, followed by a second `chain self-loop ...
+   cut -> null`.
+2. Then the freeze breaking per cut: `game_frames` past 3,
+   `icall_count` past 14024 (one lookup per repair cycle if the
+   loop re-forms on every insert into bucket 11).
+3. If it freezes again with `[26E380] chain not self-looped`, the
+   spin is NOT a 1-cycle -- the reported cursor/next values decide
+   the next round.

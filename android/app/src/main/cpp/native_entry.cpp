@@ -1569,11 +1569,20 @@ static int heapWrite32Adapter(uint32_t va, uint32_t value, void* ctx)
  * stopped just after it returns. */
 void heartbeatThreadMain() {
     /* Consecutive samples with no guest progress (same last icall, same
-     * blocked call, same CS). Three samples = 6 s frozen. */
+     * blocked call, same CS, same icall count). Three samples = 6 s
+     * frozen. Round 26: the count is part of the signature. Before,
+     * only the last icall ADDRESS was compared -- and a thread that
+     * advances 48 icalls through a stretch whose last recorded icall
+     * target stays 0 (the 22:07 log: last_icall=0x00000000 before AND
+     * after the round-25 cut) never reset frozenSamples, so every
+     * once-per-episode gate (chain repair, heap repair, BF900/57D0
+     * diagnostics) stayed latched after its first fire and could never
+     * re-arm for the next freeze. */
     uint32_t frozenSamples = 0;
     uint32_t lastSeenIcall = 0;
     uint32_t lastSeenCaller = 0;
     uint32_t lastSeenCs = 0;
+    uint64_t lastSeenIcallCount = 0;
     /* Round 13: name of the guest function the PC sampler last resolved
      * the render thread to be spinning in (frameLR first, x30 fallback),
      * written by logSample below. The heartbeat uses it as ground truth
@@ -1749,13 +1758,15 @@ void heartbeatThreadMain() {
         const int cpuWaiting = cpuOn ? xbox_GuestCpuWaiting() : 0;
         if (g_icall_count > 0 && lastIcall == lastSeenIcall &&
             g_moh_blocked_caller == lastSeenCaller &&
-            g_moh_blocked_cs_va == lastSeenCs) {
+            g_moh_blocked_cs_va == lastSeenCs &&
+            g_icall_count == lastSeenIcallCount) {
             ++frozenSamples;
         } else {
             frozenSamples = 0;
             lastSeenIcall = lastIcall;
             lastSeenCaller = g_moh_blocked_caller;
             lastSeenCs = g_moh_blocked_cs_va;
+            lastSeenIcallCount = g_icall_count;
             /* Round 21: the [BF900] frozen line is per freeze
              * episode, not per boot -- a new freeze after an
              * unblock must log its own live ebx/arg2 again. */
@@ -2989,10 +3000,91 @@ void heartbeatThreadMain() {
                  * "not self-looped" / "unreadable" lines say which).
                  * RECOMP_26E380_REPAIR=0 disables it. It never
                  * touches the heap lock, and never returns a corrupt
-                 * entry: the lookup inserts a fresh one. */
+                 * entry: the lookup inserts a fresh one.
+                 *
+                 * Round 26 CORRECTS the once-per-episode reasoning
+                 * above. The 22:07 log (3572 s, no crash) proves the
+                 * cut fired once at t=+387 s (node 0x00F8007E) and the
+                 * game advanced 48 icalls (13976 -> 14024), then
+                 * froze AGAIN for 3160 s in the SAME function at the
+                 * SAME cursor node (eax=0x00F8007E, bucket 11) with a
+                 * DIFFERENT hash (edx 0x3246B -> 0x162B): a second
+                 * lookup, re-formed self-loop. Both sample clusters
+                 * resolve to the SAME walk loop (shift +0x20 measured
+                 * from this log's 57D0 anchor; 0x648-0x6A0 ->
+                 * recomp_0016.c:34398-34402, 0x864-0x8B4 ->
+                 * :34420-34425), so it is not a different loop; and
+                 * the link IS at node+0 (loc_0026E3E5: eax =
+                 * MEM32(eax)), so the cut wrote to the right slot.
+                 * The loop re-formed between the cut and the next
+                 * lookup -- the only code in that window is the
+                 * insert (sub_0026E2E0) and its allocator/grow. The
+                 * grow/rehash (sub_0026E240) was traced and CANNOT
+                 * re-form it with the cut in place: it visits each
+                 * node once and reads the next pointer BEFORE
+                 * overwriting it, so a cut node is stored once with
+                 * next = the new bucket head, never itself. The
+                 * insert's own link (new->next = old head) re-forms
+                 * it only if malloc returned the old head's own
+                 * address; the remaining candidates are the
+                 * allocator's free-list maintenance (the heap free
+                 * lists demonstrably contain 0x00F800xx words) or
+                 * the still-unknown garbage writer firing in that
+                 * window. Which one is NOT established from this log
+                 * -- it has no post-cut read of the node.
+                 *
+                 * Two defects, both fixed here. (1) The repair never
+                 * re-fired: the freeze detector compared the last
+                 * icall ADDRESS (0x00000000 before AND after the
+                 * cut), not the icall COUNT, so the 48-icall advance
+                 * never reset frozenSamples and chainRepairLogged
+                 * stayed latched. The detector now includes
+                 * g_icall_count (see heartbeatThreadMain), so real
+                 * progress ends the episode and every per-episode
+                 * gate re-arms for the next freeze. (2) No post-cut
+                 * verification: after a cut, chainVerifyNode records
+                 * the node, and when the thread re-freezes on it the
+                 * heartbeat reads it once and logs whether the cut
+                 * stuck (next 0), the loop re-formed (next == node),
+                 * or something else -- the next log is decisive about
+                 * the writer's timing. Each re-formation is cut
+                 * again, so the game advances one lookup per repair
+                 * cycle instead of freezing. */
                 static bool chainRepairLogged = false;
+                static uint32_t chainVerifyNode = 0;
                 if (frozenSamples == 0)
                     chainRepairLogged = false;
+                /* Round 26: post-cut verification read. Fires once,
+                 * when the thread has re-frozen on the cut node: the
+                 * value read here is what the writer left behind
+                 * after the cut, before the repair below cuts it
+                 * again. If the cursor moved elsewhere, the node is
+                 * stale and is dropped without logging. */
+                if (chainVerifyNode != 0 && frozenSamples >= 3 &&
+                    g_hb_eax && *g_hb_eax == chainVerifyNode) {
+                    uint32_t vnext = 0;
+                    const bool vok = heapMem32(chainVerifyNode, &vnext);
+                    char vline[192];
+                    if (vok)
+                        snprintf(vline, sizeof(vline),
+                                 "[26E380] verify node 0x%08X next"
+                                 " 0x%08X after cut (%s)",
+                                 chainVerifyNode, vnext,
+                                 vnext == chainVerifyNode
+                                     ? "re-formed"
+                                     : (vnext == 0 ? "cut stuck"
+                                                   : "other"));
+                    else
+                        snprintf(vline, sizeof(vline),
+                                 "[26E380] verify node 0x%08X"
+                                 " unreadable after cut",
+                                 chainVerifyNode);
+                    appendRuntimeLog(vline);
+                    chainVerifyNode = 0;
+                } else if (chainVerifyNode != 0 && frozenSamples >= 3 &&
+                           g_hb_eax && *g_hb_eax != chainVerifyNode) {
+                    chainVerifyNode = 0;
+                }
                 if (!chainRepairLogged && frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_0026E380") == 0 ||
                      strcmp(samplePcFunc, "sub_0026E380") == 0 ||
@@ -3012,6 +3104,10 @@ void heartbeatThreadMain() {
                                          " (lookup will insert)",
                                          curEax);
                                 appendRuntimeLog(cline);
+                                /* Round 26: remember the node so the
+                                 * next re-freeze on it verifies what
+                                 * the cut left behind (see above). */
+                                chainVerifyNode = curEax;
                             }
                         } else {
                             char cline[192];
