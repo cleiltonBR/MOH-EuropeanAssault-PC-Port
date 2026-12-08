@@ -5663,3 +5663,106 @@ moved on.
    `[1D2AA0]` null-head probe/cut lines (round 38's cut is still
    untested).
 4. game_frames past 3.
+
+## Round 40 (2026-12-08) — the 18:04 log proves round 39 (no SIGABRT) but the round-38 null-head cut never fired: dirty scratch [0x1000]=0x00100100
+
+### Log (2026-12-08 18:04:35, build 39, single session, 628 lines, ~915 s, no crash)
+
+- No FATAL NATIVE SIGNAL, no crash marker, no exit record: the
+  app ran the full session. **Round 39 proven for the crash:**
+  no SIGABRT past t=+107 s (the 16:50 crash point).
+- **Zero `[APU-GUARD]` lines.** The guards never tripped in this
+  run -- the APU voice path never saw a bad guest value this time
+  (run-to-run variation; the 16:50 session hit it at ~107 s).
+  The guards are therefore still unproven as "would have fired",
+  but the no-crash goal is met for this run.
+- Timeline (icall): 2807 (t=+20 s, 57D0 phase) -> 13991 (t=+28 s,
+  allocator freeze, unblocked in ~8 s -- round 37 proven again)
+  -> 14154 (t=+52 s, string-table/rehash phase; 21 rehash buckets
+  zeroed, sample in sub_0026E240+0x8B4 at t=+83 s; rehash
+  completed in ~30-40 s, not ~220 s starved -- round 38's widened
+  gates proven improved) -> 14503 (t=+93 s, free() freeze;
+  1B9FC5 self-cut, back-edge cut, register cut, live beat mem#1/
+  reg#1 then mem#2/reg#3 -- round 36 proven again) -> 14551 ->
+  14611 (t=+117 s, in sub_001D2AA0). game_frames=3 throughout.
+- The game then froze in sub_001D2AA0 at icall 14611 for ~798 s
+  until the log was pulled. The render thread spins in the walk
+  (samples in sub_001D2AA0+0x2xx..0x8xx and in
+  `__emutls_get_address`/`pthread_getspecific` with caller frame
+  sub_001D2B50+0x19C).
+
+### Why the null-head cut never fired
+
+- The probe fired once (t=+125 s):
+  `[1D2AA0] null-head probe: VA0 0x10010000 obj 0x83978600 o28
+  0x00000001 scratch[0x1000]=0x00100100 [0x1004]=0x00000000 stack
+  savedEsi 0x83978600 ret 0x001D2B60 arg 0x83978600`.
+- Round 38's cut gate required the live VA-0 word to equal the
+  frozen header AND the scratch to read clean (s0==0 && s4==0).
+  VA0 0x10010000 == frozen eax 0x10010000, [0x1004]==0 -- but
+  **[0x1000]=0x00100100, not zero**. The cut was blocked by its
+  own clean-scratch gate for the whole ~790 s freeze (the probe
+  is latched once per episode and the episode never ends while
+  icall is frozen, so no re-probe either).
+- The walk itself (recomp_0013.c:37477, sub_001D2AA0) is now fully
+  understood: `esi = MEM32(object)`; return at once if
+  `MEM32(esi)==0`; else loop `header = MEM32(esi)`, stride =
+  header & 0xFFFF, `next = MEM32(esi + stride*4)`, `esi +=
+  stride*4`, loop while next != 0; release branch when
+  (header & 0xFFFF0000)==0xB0000. With esi=0 and MEM32(0)=
+  0x10010000 the stride is 0 and the next word is nonzero, so
+  the loop never exits. Zeroing VA 0 unblocks the current spin
+  (next lap reads eax=MEM32(0)=0 and falls through to return);
+  seeding MEM32(object) matters for the next call and for
+  001D2B50's post-walk `MEM32(object)-=4` (recomp_0013.c:37633):
+  head becomes W-4, esi=W-4, eax=MEM32(W-4), then the indirect
+  release call through MEM32(0x37DB6C) with (esi, eax).
+- The `[DEADLOCK?]` line naming CS 0x00382804 "held by thread
+  1009 (took it at guest 0x001EFE62, depth 1)" is the detector
+  reporting the last thunk call's CS, not a second blocker: the
+  render thread's last thunk was RtlLeaveCriticalSection
+  (ordinal 294), which cannot block, and the samples prove it is
+  spinning in pure guest code in 001D2AA0. Noted as a secondary
+  observation: if the game unblocks past 1D2AA0 and then stalls
+  on CS 0x00382804, that becomes the next diagnosis.
+
+### Fix
+
+1. 1D2AA0 null-head scratch scan (same `RECOMP_1D2AA0_REPAIR`
+   switch): instead of the hardcoded 0x1004 seed, scan W in
+   0x1004..0x1100 and take the first W with MEM32(W)==0 AND
+   MEM32(W-4)==0. The walk only needs such a pair: the next call
+   returns at once (MEM32(W)==0), and the post-walk lands on
+   W-4, whose word is 0, so the release callback gets a
+   zero-filled object -- the same shape round 38 designed for
+   W=0x1004. Nothing in the scratch is ever written (round 38
+   zeroed 0x1000..0x1040); the only writes are MEM32(object)=W
+   and VA 0=0, so a dirty [0x1000] can no longer block the cut.
+2. The probe now also dumps the 16 scratch words 0x1000..0x103C
+   (`[1D2AA0] null-head scratch:`), once per episode, so the
+   next log shows what actually lives in the scratch.
+3. New decline line `[1D2AA0] null-head NO SCRATCH: ...` (once
+   per episode) if no zero pair exists in 0x1004..0x1100.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2); `.so` (96,079,824
+  bytes) contains the new `[1D2AA0] null-head cut:` /
+  `null-head scratch:` / `null-head NO SCRATCH:` strings; zero
+  undefined `xbox_`/`recomp_`/`ohci_`/`apu_` symbols; only the
+  6 pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1D2AA0] null-head cut: VA0 0x10010000 -> 0, obj head ->
+   0x... (verify obj ... VA0 0x00000000 w 0x00000000 w-4
+   0x00000000)` -- and icall past 14611 (or a crash report
+   naming the release callback, which would be the next fixable
+   step -- the callback runs with a zero-filled object).
+2. `[1D2AA0] null-head scratch:` naming the 16 scratch words
+   (0x1000 should still read 0x00100100; the chosen seed W is
+   logged in the cut line).
+3. game_frames past 3.

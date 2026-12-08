@@ -4823,10 +4823,12 @@ void heartbeatThreadMain() {
                  * round. */
                 static bool d2aa0DiagLogged = false;
                 static bool d2aa0NullProbeLogged = false;
+                static bool d2aa0NullNoScratchLogged = false;
                 static uint32_t d2aa0CutCount = 0;
                 if (frozenSamples == 0) {
                     d2aa0DiagLogged = false;
                     d2aa0NullProbeLogged = false;
+                    d2aa0NullNoScratchLogged = false;
                     d2aa0CutCount = 0;
                 }
                 if (frozenSamples >= 3 &&
@@ -4899,28 +4901,32 @@ void heartbeatThreadMain() {
                     } else if (objHead == 0 && snapNode == 0 &&
                                frozenEax != 0 &&
                                (frozenEax & 0xFFFFu) == 0) {
-                        /* Round 38: null-head case (see the comment
-                         * above). The walk loaded esi=0 from a NULL
-                         * head and spins on MEM32(0); the frozen
-                         * header IS the null page's stale word.
-                         * Probe once per episode, then cut: seed
-                         * the object at a zeroed scratch word so
-                         * 001D2B50's post-walk MEM32(object)-=4
-                         * lands readable, and only then zero VA 0
-                         * (the walk can exit the instant VA 0 is
-                         * zeroed, so the object must already be
-                         * seeded). heapMem32 rejects va<4 by design
-                         * (NULL guard), so VA 0 is read/written
-                         * directly through the memory offset -- the
-                         * walk itself reads MEM32(0) every lap
-                         * without faulting, so the address is
-                         * mapped. The cut only fires when the live
-                         * VA-0 word equals the frozen header and
-                         * the scratch reads clean. */
+                        /* Round 40: null-head case, scratch scan
+                         * (round 38's cut never fired: the 18:04
+                         * log's probe showed scratch[0x1000] =
+                         * 0x00100100, so the hardcoded 0x1004 seed
+                         * was blocked by its own clean-scratch gate
+                         * and the walk spun ~790 s. The walk only
+                         * needs a seed word W with MEM32(W)==0 and
+                         * MEM32(W-4)==0: the next call returns at
+                         * once (MEM32(W)==0), and 001D2B50's
+                         * post-walk MEM32(object)-=4 lands on W-4,
+                         * whose word is 0, so the release callback
+                         * gets a zero-filled object -- the same
+                         * shape round 38 designed for W=0x1004.
+                         * Scan W in 0x1004..0x1100 and take the
+                         * first qualifying pair; nothing in the
+                         * scratch is ever written, so a dirty
+                         * [0x1000] can no longer block the cut.
+                         * heapMem32 rejects va<4 by design (NULL
+                         * guard), so VA 0 is read/written directly
+                         * through the memory offset -- the walk
+                         * itself reads MEM32(0) every lap without
+                         * faulting, so the address is mapped. */
                         const uintptr_t memBase =
                             static_cast<uintptr_t>(0u) +
                             xbox_GetMemoryOffset();
-                        uint32_t v0 = 0, o28 = 0, s0 = 0, s4 = 0;
+                        uint32_t v0 = 0, o28 = 0;
                         uint32_t stEsi = 0, stRet = 0, stArg = 0;
                         bool v0Ok = false;
                         if (memBase != 0) {
@@ -4931,8 +4937,14 @@ void heartbeatThreadMain() {
                             v0Ok = true;
                         }
                         (void)heapMem32(object + 0x28u, &o28);
-                        (void)heapMem32(0x1000u, &s0);
-                        (void)heapMem32(0x1004u, &s4);
+                        /* Scratch scan: 65 words, 0x1000..0x1100. */
+                        uint32_t scr[65];
+                        bool scrOk[65];
+                        for (int i = 0; i < 65; ++i) {
+                            scr[i] = 0xFFFFFFFFu;
+                            scrOk[i] = heapMem32(0x1000u + 4u * (uint32_t)i,
+                                                 &scr[i]);
+                        }
                         if (g_hb_esp) {
                             const uint32_t sp = *g_hb_esp;
                             (void)heapMem32(sp + 12u, &stEsi);
@@ -4949,24 +4961,40 @@ void heartbeatThreadMain() {
                                      " [0x1004]=0x%08X stack"
                                      " savedEsi 0x%08X ret 0x%08X"
                                      " arg 0x%08X",
-                                     v0, object, o28, s0, s4,
+                                     v0, object, o28, scr[0], scr[1],
                                      stEsi, stRet, stArg);
                             appendRuntimeLog(pline);
+                            char sline[256];
+                            snprintf(sline, sizeof(sline),
+                                     "[1D2AA0] null-head scratch:"
+                                     " %08X %08X %08X %08X %08X"
+                                     " %08X %08X %08X %08X %08X"
+                                     " %08X %08X %08X %08X %08X"
+                                     " %08X",
+                                     scr[0], scr[1], scr[2], scr[3],
+                                     scr[4], scr[5], scr[6], scr[7],
+                                     scr[8], scr[9], scr[10], scr[11],
+                                     scr[12], scr[13], scr[14],
+                                     scr[15]);
+                            appendRuntimeLog(sline);
                         }
-                        if (v0Ok && v0 == frozenEax && s0 == 0 &&
-                            s4 == 0) {
-                            bool ok = true;
-                            for (uint32_t a = 0x1000u; a < 0x1040u;
-                                 a += 4u)
-                                ok = heapMem32Write(a, 0) && ok;
-                            ok = heapMem32Write(object, 0x1004u) &&
-                                 ok;
+                        uint32_t seedW = 0;
+                        for (int i = 1; i < 65; ++i) {
+                            if (scrOk[i] && scrOk[i - 1] &&
+                                scr[i] == 0 && scr[i - 1] == 0) {
+                                seedW = 0x1000u + 4u * (uint32_t)i;
+                                break;
+                            }
+                        }
+                        if (v0Ok && v0 == frozenEax && seedW != 0) {
+                            bool ok = heapMem32Write(object, seedW);
                             if (memBase != 0)
                                 *reinterpret_cast<volatile uint32_t*>(
                                      memBase) = 0;
                             else
                                 ok = false;
-                            uint32_t vObj = 0, v0b = 0, s0b = 0;
+                            uint32_t vObj = 0, v0b = 0, vW = 0,
+                                     vWm4 = 0;
                             const bool verObj =
                                 heapMem32(object, &vObj);
                             if (memBase != 0) {
@@ -4975,22 +5003,35 @@ void heartbeatThreadMain() {
                                            memBase),
                                        sizeof(v0b));
                             }
-                            (void)heapMem32(0x1000u, &s0b);
+                            (void)heapMem32(seedW, &vW);
+                            (void)heapMem32(seedW - 4u, &vWm4);
                             ++d2aa0CutCount;
                             char dline[256];
                             snprintf(dline, sizeof(dline),
                                      "[1D2AA0] null-head cut: VA0"
                                      " 0x%08X -> 0, obj head ->"
-                                     " 0x1004 (verify obj 0x%08X"
-                                     " VA0 0x%08X scratch 0x%08X%s)"
-                                     " #%u",
-                                     frozenEax, vObj, v0b, s0b,
+                                     " 0x%08X (verify obj 0x%08X"
+                                     " VA0 0x%08X w 0x%08X"
+                                     " w-4 0x%08X%s) #%u",
+                                     frozenEax, seedW, vObj, v0b, vW,
+                                     vWm4,
                                      !ok ? " WRITE FAILED"
-                                     : (verObj && vObj == 0x1004u &&
-                                        v0b == 0 && s0b == 0)
+                                     : (verObj && vObj == seedW &&
+                                        v0b == 0 && vW == 0 &&
+                                        vWm4 == 0)
                                          ? ""
                                          : " STALE",
                                      d2aa0CutCount);
+                            appendRuntimeLog(dline);
+                        } else if (v0Ok && v0 == frozenEax &&
+                                   !d2aa0NullNoScratchLogged) {
+                            d2aa0NullNoScratchLogged = true;
+                            char dline[256];
+                            snprintf(dline, sizeof(dline),
+                                     "[1D2AA0] null-head NO SCRATCH:"
+                                     " VA0 0x%08X obj 0x%08X no zero"
+                                     " pair in 0x1004..0x1100",
+                                     v0, object);
                             appendRuntimeLog(dline);
                         }
                     } else if (!d2aa0DiagLogged) {
