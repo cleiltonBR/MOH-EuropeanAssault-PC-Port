@@ -4038,6 +4038,193 @@ void heartbeatThreadMain() {
                                 }
                             }
                         }
+                        /* Round 32: the no-terminator cycle (10:35
+                         * log). The trace proved a 5-node cycle with
+                         * every node below the block (0x83911200):
+                         * [0x00000310 0x81048BA0 0x83844ABC
+                         * 0x83890E84 0x81000020] repeat 0x00000310.
+                         * last (0x83890E84) and the sentinel are both
+                         * IN the cycle, so neither can terminate the
+                         * walk; and the block itself failed the
+                         * self-cut validation above because its
+                         * far-side link MEM32(block+0x14) is stale --
+                         * free() never writes the block's free-list
+                         * links before the insert, so it is not a
+                         * known list node, and the insert's
+                         * MEM32(edi+0x10)=block after the exit would
+                         * be a wild write.
+                         *
+                         * Why the walk cannot exit on its own: the
+                         * forward (+0x10) walk exits only when it
+                         * loads a node >= block (loc_001B9FF4:
+                         * esi=MEM32(esi+0x10); while (ecx > esi)
+                         * repeat -- recomp_0012.c:55157-55162, so
+                         * the exit test is ecx <= esi, NOT
+                         * strictly-greater: loading the block itself
+                         * DOES exit). Every node in the cycle is
+                         * below the block, and the direction was
+                         * chosen wrong: first (0x00000310) is
+                         * garbage, so (last-first) is negative as a
+                         * signed 32-bit value, cdq sets edx=-1, and
+                         * the signed halving yields the garbage
+                         * midpoint 0xC1C488CA, above every real
+                         * block -- so the walk went forward when it
+                         * should have gone backward (a backward walk
+                         * from last exits at once: last < block). A
+                         * null terminator is NOT an option: this
+                         * walk has no null test, so loading
+                         * MEM32(0+0x10) would fault. A node from
+                         * ANOTHER bin is NOT an option either: the
+                         * insert splices the block between the exit
+                         * node's neighbours, so it would corrupt
+                         * that bin's list.
+                         *
+                         * The safe cut for this shape, three writes,
+                         * once per episode, in this order:
+                         *  (1) stage the insert's far-side link:
+                         *      MEM32(block+0x14) = pred, the highest
+                         *      validated chain node below the block
+                         *      (0x83890E84 here). The block's +0x14
+                         *      is stale, and the insert reads it as
+                         *      edi right after the exit, then writes
+                         *      MEM32(edi+0x10)=block -- so it must
+                         *      be a known node in THIS bin first.
+                         *  (2) repair the head's range:
+                         *      MEM32(head+0x20) = lowest (the lowest
+                         *      validated chain node) and
+                         *      MEM32(head+0x24) = block (the new
+                         *      highest). These ARE the sentinel's
+                         *      links (sentinel=head+0x10, so
+                         *      head+0x20=sentinel+0x10=first and
+                         *      head+0x24=sentinel+0x14=last) -- the
+                         *      same fields the game's own insert
+                         *      writes on every end-insert, now set
+                         *      to their semantically correct values.
+                         *  (3) break the cycle: MEM32(pred+0x10) =
+                         *      block -- the back edge (last's next,
+                         *      which pointed at the sentinel). The
+                         *      walk's next lap loads the block and
+                         *      exits (block <= block). A seq-cst
+                         *      fence sits between the preparatory
+                         *      writes and (3): the walk can only
+                         *      reach the block through (3), so (1)
+                         *      and (2) must be visible first.
+                         * Without (2), the midpoint stays
+                         * garbage-high and every future walk in this
+                         * bin goes forward into the block's
+                         * self-loop (below) -- a freeze this repair
+                         * could not then fix, because a block
+                         * self-loop's back edge is the block itself.
+                         * With (2), the midpoint is
+                         * (lowest+block)/2, future walks take the
+                         * correct direction, and the next insert
+                         * that exits at the block rewrites the
+                         * block's links, healing the self-loop.
+                         * The insert leaves the block self-looped
+                         * (MEM32(block+0x10)=esi=block and
+                         * MEM32(block+0x14)=block -- loc_001B9FFE
+                         * with esi=block); that is unavoidable --
+                         * no node above the block exists in this
+                         * bin, so the walk can only exit at the
+                         * block itself. Residual window, stated
+                         * honestly: a later free in this bin of a
+                         * block with address in (midpoint, block)
+                         * takes the backward walk and spins on the
+                         * block's self-looped +0x14; the same trace
+                         * will diagnose it and the next round can
+                         * add a post-insert fixup of the block's
+                         * links. The head lock byte (+0x38), the
+                         * table pointer and the head address itself
+                         * are never touched. Validated nodes only:
+                         * a chain node counts as a free-list block
+                         * when MEM16(node)==0x4246 ('FB', written
+                         * by the insert itself) and
+                         * (MEM8(node+2)&0x3F)==bin, 4-aligned,
+                         * below the block, and >= 0x80000000 (the
+                         * game-heap range -- this also rejects the
+                         * garbage first 0x310 and the sentinel,
+                         * whose "header" is the head struct
+                         * itself). Ascending walk only -- a
+                         * descending no-terminator cycle falls
+                         * through to the DECLINED branch below. */
+                        if (headOk && cyc && asc && termNode == 0 &&
+                            !b9fc5MemCutDone) {
+                            uint32_t pred = 0, lowest = 0;
+                            for (uint32_t i = 0; i < nvis; ++i) {
+                                const uint32_t node = visited[i];
+                                if (node == sentinel ||
+                                    node == head ||
+                                    (node & 3u) != 0 ||
+                                    node < 0x80000000u ||
+                                    node >= block)
+                                    continue;
+                                uint32_t hw = 0;
+                                if (!heapMem32(node, &hw))
+                                    continue;
+                                if ((hw & 0xFFFFu) != 0x4246u)
+                                    continue;
+                                if (((hw >> 16) & 0x3Fu) != bin)
+                                    continue;
+                                if (lowest == 0 || node < lowest)
+                                    lowest = node;
+                                if (node > pred)
+                                    pred = node;
+                            }
+                            if (pred != 0 && lowest != 0 &&
+                                pred < block && lowest <= pred) {
+                                const bool staged =
+                                    heapMem32Write(block + predOff,
+                                                   pred);
+                                const bool headFixed =
+                                    staged &&
+                                    heapMem32Write(head + 0x20u,
+                                                   lowest) &&
+                                    heapMem32Write(head + 0x24u,
+                                                   block);
+                                std::atomic_thread_fence(
+                                    std::memory_order_seq_cst);
+                                const bool cut =
+                                    headFixed &&
+                                    heapMem32Write(pred + linkOff,
+                                                   block);
+                                b9fc5MemCutDone = true;
+                                char cline[512];
+                                if (cut) {
+                                    snprintf(
+                                        cline, sizeof(cline),
+                                        "[1B9FC5] self-cut: staged"
+                                        " block+0x14=0x%08X, head"
+                                        " first 0x%08X last"
+                                        " 0x%08X, back edge"
+                                        " 0x%08X -> block 0x%08X"
+                                        " -- memory cut + head"
+                                        " repair",
+                                        pred, lowest, block, pred,
+                                        block);
+                                } else {
+                                    snprintf(
+                                        cline, sizeof(cline),
+                                        "[1B9FC5] self-cut DECLINED"
+                                        " (write failed: staged=%d"
+                                        " head=%d cut=%d)",
+                                        staged ? 1 : 0,
+                                        headFixed ? 1 : 0,
+                                        cut ? 1 : 0);
+                                }
+                                appendRuntimeLog(cline);
+                            } else {
+                                b9fc5MemCutDone = true;
+                                char cline[256];
+                                snprintf(
+                                    cline, sizeof(cline),
+                                    "[1B9FC5] self-cut DECLINED"
+                                    " (no validated pred/lowest:"
+                                    " pred 0x%08X lowest 0x%08X,"
+                                    " %u nodes traced)",
+                                    pred, lowest, nvis);
+                                appendRuntimeLog(cline);
+                            }
+                        }
                         /* Memory cut (cycle only -- a linear walk
                          * into garbage never revisits the cut point):
                          * re-point the back edge to the terminator.

@@ -4661,3 +4661,142 @@ XBE/assets/generated code.
    line, the trace says why (no terminator / trace terminates) and
    the next round escalates (heap-allocator fix, or a different
    insert-path repair).
+
+## Round 32 (2026-12-08) — the 5-node cycle with no terminator; the self-cut + head repair
+
+### The 10:35 log: the round 31 trace fired and is decisive
+
+- Same sequence to the rehash (57D0 grind icall 2827 -> exit-write
+  -> data files -> BF900 -> limiter -> allocator freeze, repair and
+  rescue -> string-table lookups "end", "or" -> rehash, 21 slots
+  zeroed, memory cut new bucket 27). icall 2827 -> 13955 -> 14037
+  -> 14072 -> 14105 -> **14454** (new high, +47 past 14407 -- the
+  game did a little more work before hitting the same deterministic
+  freeze: same block 0x83911200, same registers).
+- The trace (lines 341-342):
+  `[1B9FC5] bin 0 head 0x81000010 first 0x00000310 last 0x83890E84
+  sentinel 0x81000020 block 0x83911200 mid 0xC1C488CA edx 0xFFFFFFFF
+  dir +0x10 range inverted -- chain cycle: 5 nodes [0x00000310
+  0x81048BA0 0x83844ABC 0x83890E84 0x81000020] repeat 0x00000310`
+  and `[1B9FC5] cut DECLINED (no terminator: last 0x83890E84
+  sentinel 0x81000020 block 0x83911200)`.
+- Final freeze (30 beats): icall 14454, game_frames 3, eax
+  0xC1C488CA, ecx 0x83911200, edx 0xFFFFFFFF, CS 0x81000050 held at
+  depth 1, cs 1099/1097. Samples name sub_001B9FC5+0x4C0/0x4D0
+  (file offsets 0x2C8874C/0x2C8875C -> recomp_0012.c:55159, the
+  loc_001B9FF4 loop) with frameLR sub_001BA030+0x1978.
+
+### Why the block failed as terminator, and why the walk cannot exit
+
+- The forward (+0x10) walk exits only when it loads a node >=
+  block (loc_001B9FF4: `esi = MEM32(esi + 0x10); while (ecx > esi)
+  repeat` -- recomp_0012.c:55157-55162). The exit test is
+  `ecx <= esi`, NOT strictly-greater: loading the block itself DOES
+  exit. So the block did not fail on the exit test.
+- It failed on the insert that follows the exit. After the walk
+  exits with esi, the insert does `edi = MEM32(esi + 0x14)` and
+  then `MEM32(edi + 0x10) = ecx` (loc_001B9FFE,
+  recomp_0012.c:55164-55171). With esi = block, edi is the block's
+  own stale +0x14 link -- free() never writes the block's free-list
+  links before the insert (confirmed in the sub_001BA030
+  disassembly: it writes [ebx+8]/[ebx+0xc]/[ebx+2] for coalescing,
+  never [ebx+0x10]/[ebx+0x14]) -- and round 31's validation found
+  that stale value is not a known list node (not first/last/
+  sentinel, not in the traced chain). Letting the insert write
+  through it would be a wild write. That is the exact reason.
+- The direction was chosen wrong, which is why the walk is in this
+  shape at all: first (0x00000310) is garbage, so (last - first)
+  is negative as a signed 32-bit value, cdq sets edx = -1, and the
+  signed halving yields the garbage midpoint 0xC1C488CA, above every
+  real block -- so the walk went forward when it should have gone
+  backward (a backward walk from last exits at once: last < block).
+- Ruled out explicitly: a null terminator (this walk has no null
+  test -- loading MEM32(0 + 0x10) would fault); a node from another
+  bin (the insert splices the block between the exit node's
+  neighbours, so it would corrupt that bin's list); a register cut
+  to an exit value (no exit value exists except the block itself,
+  and the memory cut below already puts the block in the chain).
+- What the trace's fields mean, corrected: [head+0x20] and
+  [head+0x24] ARE the sentinel's links (sentinel = head + 0x10, so
+  head+0x20 = sentinel+0x10 = first = lowest block, head+0x24 =
+  sentinel+0x14 = last = highest block). There are no separate
+  first/last fields. 0x81048BA0 in the chain is not a bin head (it
+  does not fall on the head stride from 0x81000010); whether it is
+  a free block or control data is decided live by the validation
+  below. No evidence about other bins: the trace only covers bin 0
+  (the frozen walk's bin).
+
+### The fix: self-cut + head repair (RECOMP_1B9FC5_REPAIR, no new switch)
+
+Three writes, once per episode, in this order, gated on the trace
+proving the shape (ascending cycle, no round-31 terminator, all
+traced nodes below the block):
+
+1. Stage the insert's far-side link: `MEM32(block + 0x14) = pred`,
+   the highest validated chain node below the block (0x83890E84
+   here). The block's +0x14 is stale; the insert reads it as edi
+   right after the exit and writes `MEM32(edi + 0x10) = block`, so
+   it must be a known node in THIS bin first.
+2. Repair the head's range: `MEM32(head + 0x20) = lowest` (lowest
+   validated chain node, 0x83844ABC here) and `MEM32(head + 0x24)
+   = block` (the new highest). These are the same fields the
+   game's own insert writes on every end-insert, now set to their
+   semantically correct values. Without this, the midpoint stays
+   garbage-high and every future walk in this bin goes forward
+   into the block's self-loop -- a freeze this repair could not
+   then fix, because a block self-loop's back edge is the block
+   itself. With it, the midpoint is (lowest + block) / 2, future
+   walks take the correct direction, and the next insert that
+   exits at the block rewrites the block's links, healing the
+   self-loop.
+3. Break the cycle: `MEM32(pred + 0x10) = block` -- the back edge
+   (last's next, which pointed at the sentinel). The walk's next
+   lap loads the block and exits (block <= block). A seq-cst fence
+   sits between the preparatory writes and this cut: the walk can
+   only reach the block through this cut, so (1) and (2) must be
+   visible first.
+
+Validated nodes only: a chain node counts as a free-list block
+when `MEM16(node) == 0x4246` ('FB', written by the insert itself)
+and `(MEM8(node + 2) & 0x3F) == bin`, 4-aligned, below the block,
+and >= 0x80000000 (the game-heap range -- this also rejects the
+garbage first 0x310 and the sentinel, whose "header" is the head
+struct itself). Nothing is hardcoded to bin 0: bin, head and chain
+all come from the frozen walk. Ascending walk only -- a descending
+no-terminator cycle falls through to the existing DECLINED branch.
+
+The insert leaves the block self-looped (`MEM32(block + 0x10) =
+esi = block` and `MEM32(block + 0x14) = block` -- loc_001B9FFE
+with esi = block); that is unavoidable, because no node above the
+block exists in this bin, so the walk can only exit at the block
+itself. Residual window, stated honestly: a later free in this
+bin of a block with address in (midpoint, block) takes the
+backward walk and spins on the block's self-looped +0x14; the same
+trace will diagnose it and the next round can add a post-insert
+fixup of the block's links. The head lock byte (+0x38), the table
+pointer and the head address itself are never touched.
+
+### Verification
+
+- Local NDK build exit 0; `.so` (96,059,936 bytes) contains the
+  new `[1B9FC5] self-cut ...` strings, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols. (The build's terminal
+  output was lost to a service restart mid-build; the fresh .so +
+  .o timestamps and the strings in the .so are the verification.)
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1B9FC5] self-cut: staged block+0x14=0x83890E84, head first
+   0x83844ABC last 0x83911200, back edge 0x83890E84 -> block
+   0x83911200 -- memory cut + head repair` (or a DECLINED variant
+   naming which write failed or that no pred/lowest validated).
+2. The free completing: `icall_count` past 14454, `game_frames`
+   past 3, and either the menu / D3D sync line or the next spinning
+   function (with its samples).
+3. If it freezes again in 001B9FC5, the trace decides the next
+   round: a 1-node cycle at the block means the residual
+   (midpoint, block) window above; any other shape is a new
+   diagnosis.
