@@ -1474,6 +1474,26 @@ static bool moh_1b9fc5_repair_enabled(void)
     return enabled != 0;
 }
 
+/* Round 33: the sub_001D2AA0 zero-stride chain-walk repair (see the
+ * heartbeat). Default 1 (on) -- it only fires on a frozen beat with
+ * the sampler naming the walk (or its caller sub_001D2B50) and the
+ * walked node's header verified live to have a zero low 16 bits
+ * (stride 0: the advance reads the header itself and never moves),
+ * and it writes 0 to the header -- the walk's own exit value, so the
+ * advance reads 0 and 001D2AA0 returns. Never writes the object
+ * itself (the node==object case is declined: sub_001D2B50 subtracts
+ * 4 from MEM32(object) after the walk returns), a bin head, or the
+ * CRT heap header; 0 disables it (diagnostic-only). */
+static bool moh_1d2aa0_repair_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_1D2AA0_REPAIR");
+        enabled = (v && *v) ? atoi(v) : 1;
+    }
+    return enabled != 0;
+}
+
 extern "C" void sub_000BF900(void);
 
 /* Round 19: entry hook for sub_000BF900 (game_render) through the
@@ -3845,10 +3865,15 @@ void heartbeatThreadMain() {
                 static bool b9fc5DiagLogged = false;
                 static bool b9fc5MemCutDone = false;
                 static bool b9fc5RegCutLogged = false;
+                /* Round 33: frozenSamples at the first memory-cut
+                 * attempt of this episode -- the register cut waits
+                 * one beat after it (see below). */
+                static uint32_t b9fc5MemCutFrozen = 0;
                 if (frozenSamples == 0) {
                     b9fc5DiagLogged = false;
                     b9fc5MemCutDone = false;
                     b9fc5RegCutLogged = false;
+                    b9fc5MemCutFrozen = 0;
                 }
                 if (frozenSamples >= 3 &&
                     (strcmp(samplePcFunc, "sub_001B9FC5") == 0 ||
@@ -4232,9 +4257,36 @@ void heartbeatThreadMain() {
                          * link (cycle: it points at the repeat; the
                          * walk revisits it every lap). Never write
                          * into the head struct, the sentinel, or the
-                         * CRT heap header. */
-                        if (headOk && cyc && termNode != 0 &&
-                            !b9fc5MemCutDone) {
+                         * CRT heap header.
+                         * Round 33: retried EVERY frozen beat, not
+                         * once per episode. The round-32 log proved
+                         * the once-per-episode latch is defeated by
+                         * the global icall counter: worker threads
+                         * advance icall (+43) while the render thread
+                         * is still frozen, which resets frozenSamples
+                         * and re-arms the latch, so the cut fired
+                         * twice in one episode -- and the first cut
+                         * did not unblock the walk (the trace re-read
+                         * [back+linkOff] live at the second cut and
+                         * still found the self-loop). No guest writer
+                         * (the walk is read-only -- recomp_0012.c
+                         * loc_001B9FE8/loc_001B9FF4 -- and the
+                         * insert's five writes never touch the back
+                         * edge for this exit) and no heartbeat writer
+                         * can revert it, so the log cannot say whether
+                         * the first write failed to land or was
+                         * reverted. The cut now verifies itself: after
+                         * the store it re-reads the slot and logs the
+                         * value (STALE if it is not the terminator),
+                         * so the next log distinguishes "write did not
+                         * stick" from "write reverted later". The
+                         * write is idempotent (same address, same
+                         * value), so retrying is safe. The round-32
+                         * self-cut (termNode==0) is a separate block
+                         * above and stays once per episode: it rewrites
+                         * head first/last, which must not repeat after
+                         * the free completes. */
+                        if (headOk && cyc && termNode != 0) {
                             const uint32_t back = visited[nvis - 1];
                             const bool backOk =
                                 back != 0 && back != sentinel &&
@@ -4244,21 +4296,32 @@ void heartbeatThreadMain() {
                                   back + linkOff >= lastKnownHeapBase &&
                                   back + linkOff <
                                       lastKnownHeapBase + 0x580u);
-                            if (backOk &&
+                            uint32_t verify = 0;
+                            const bool wrote =
+                                backOk &&
                                 heapMem32Write(back + linkOff,
-                                               termNode)) {
+                                               termNode) &&
+                                heapMem32(back + linkOff, &verify);
+                            if (wrote) {
+                                if (!b9fc5MemCutDone)
+                                    b9fc5MemCutFrozen = frozenSamples;
                                 b9fc5MemCutDone = true;
                                 char cline[256];
                                 snprintf(cline, sizeof(cline),
                                          "[1B9FC5] back edge 0x%08X"
                                          " -> 0x%08X (terminator %s)"
-                                         " -- memory cut",
+                                         " -- memory cut (verify"
+                                         " 0x%08X%s)",
                                          back, termNode,
                                          termKind == 1   ? "last"
                                          : termKind == 2 ? "sentinel"
-                                                         : "self");
+                                                         : "self",
+                                         verify,
+                                         verify == termNode ? ""
+                                                            : " STALE");
                                 appendRuntimeLog(cline);
                             } else if (!b9fc5MemCutDone) {
+                                b9fc5MemCutFrozen = frozenSamples;
                                 char cline[256];
                                 snprintf(cline, sizeof(cline),
                                          "[1B9FC5] back edge 0x%08X"
@@ -4287,14 +4350,26 @@ void heartbeatThreadMain() {
                          * exits. Only when a real terminator exists
                          * (not the self-cut -- it needs no cursor
                          * move) and the memory cut did not resolve
-                         * the freeze (declined, or still frozen a few
-                         * beats after it fired). Retried every frozen
-                         * beat; the loop overwrites the cursor each
-                         * iteration, same race as the 26E380 register
-                         * cut. */
+                         * the freeze (declined, or still frozen after
+                         * it fired). Retried every frozen beat; the
+                         * loop overwrites the cursor each iteration,
+                         * same race as the 26E380 register cut.
+                         * Round 33: it waits ONE beat after the first
+                         * memory-cut attempt (frozenSamples <=
+                         * b9fc5MemCutFrozen), not eight. The old
+                         * "< 8" suppression waited ~16 s before the
+                         * second channel could join, and the round-32
+                         * log proved the first memory cut can fail to
+                         * take effect -- the register cut is the
+                         * fallback for exactly that case, so delaying
+                         * it eight beats defeats it. One beat is
+                         * enough for a landed memory cut to unblock
+                         * the walk (icall advances, frozenSamples
+                         * resets, and neither cut fires again). */
                         if (headOk && (cyc || unrd || term) &&
                             termNode != 0 && termKind != 3 &&
-                            !(b9fc5MemCutDone && frozenSamples < 8) &&
+                            !(b9fc5MemCutDone &&
+                              frozenSamples <= b9fc5MemCutFrozen) &&
                             ((asc && g_hb_esi) ||
                              (!asc && g_hb_edi))) {
                             /* pred = terminator's predecessor; the
@@ -4330,6 +4405,109 @@ void heartbeatThreadMain() {
                                 }
                             }
                         }
+                    }
+                }
+                /* Round 33: sub_001D2AA0 zero-stride chain walk
+                 * (recomp_0013.c:37472-37557, original 0x001D2AA0-
+                 * 0x001D2AFE, 94 bytes). Called from sub_001D2B50
+                 * (the Release/destructor: if MEM32(object+0x28)!=0
+                 * it calls 001D2AA0, then MEM32(object)-=4 and an
+                 * indirect call through MEM32(0x37DB6C)); 001D2B50
+                 * is called from sub_002D7CA0, which releases the
+                 * global object at 0x523624. 001D2AA0 walks a
+                 * child-pointer chain: esi=MEM32(arg); each node
+                 * header MEM32(esi) splits into high word (compared
+                 * to 0xB0000, the releasable-child marker) and low 16
+                 * bits edi (child index/stride); advance is
+                 * eax=MEM32(esi+edi*4), esi+=edi*4, loop while eax.
+                 * The 2026-12-08 11:49 log froze here at icall 14537
+                 * (game_frames 3) with eax=0x10010000: the header's
+                 * low 16 bits are 0, so edi=0, the advance reads
+                 * MEM32(esi+0) -- the header itself, non-zero -- and
+                 * esi+=0: a zero-stride self-loop. Sample PCs (shift
+                 * +0x20, confirmed by the 57D0, 1D2B50 and 1D2AA0
+                 * anchors) resolve to the loop head
+                 * (recomp_0013.c:37510, loc_001D2AB2) and the advance
+                 * (37546-37549, loc_001D2AEF); no sample ever lands
+                 * in the release branch (high word 0x1001 never
+                 * equals 0xB0000). ecx=0x83978600 is the object
+                 * being released, edx=0x83949B00 another game-heap
+                 * object pointer. Same corrupt-chain family as
+                 * 26E380/1B9FC5, not a counter wait or a lock (the
+                 * deadlock detector's owner record is empty -- an
+                 * unbalanced leave -- so its blocked record names no
+                 * holder).
+                 * The repair writes 0 to the walked node's header
+                 * -- the walk's own exit value: the advance then
+                 * reads 0 and 001D2AA0 returns, and 001D2B50
+                 * continues with the game's own post-walk path.
+                 * Gated on the sampler naming the walk (or its
+                 * caller), frozen, and the header verified LIVE each
+                 * beat (non-zero, low 16 bits zero); declined when
+                 * the node is the object itself (001D2B50 later
+                 * does MEM32(object)-4, so zeroing the object's
+                 * first field would fault), unaligned, unreadable,
+                 * or inside the CRT heap header. Retried every
+                 * frozen beat (like the round-30 rehash cut) until
+                 * the walk advances. Never writes a bin head, the
+                 * CRT heap header, the string table, or the 1B9FC5
+                 * state. RECOMP_1D2AA0_REPAIR=0 disables it
+                 * (diagnostic-only). */
+                static bool d2aa0DiagLogged = false;
+                static uint32_t d2aa0CutCount = 0;
+                if (frozenSamples == 0) {
+                    d2aa0DiagLogged = false;
+                    d2aa0CutCount = 0;
+                }
+                if (frozenSamples >= 3 &&
+                    (strcmp(samplePcFunc, "sub_001D2AA0") == 0 ||
+                     strcmp(sampleFunc, "sub_001D2AA0") == 0 ||
+                     strcmp(sampleFunc, "sub_001D2B50") == 0) &&
+                    moh_1d2aa0_repair_enabled() && g_hb_esi &&
+                    g_hb_ecx) {
+                    const uint32_t node = *g_hb_esi;
+                    const uint32_t object = *g_hb_ecx;
+                    uint32_t hdr = 0;
+                    const bool nodeOk =
+                        node != 0 && (node & 3u) == 0 &&
+                        node != object &&
+                        !(lastKnownHeapBase != 0 &&
+                          node >= lastKnownHeapBase &&
+                          node < lastKnownHeapBase + 0x580u) &&
+                        heapMem32(node, &hdr);
+                    if (nodeOk && hdr != 0 && (hdr & 0xFFFFu) == 0) {
+                        uint32_t verify = 0;
+                        const bool wrote =
+                            heapMem32Write(node, 0) &&
+                            heapMem32(node, &verify);
+                        ++d2aa0CutCount;
+                        char dline[256];
+                        snprintf(dline, sizeof(dline),
+                                 "[1D2AA0] zero-stride cut: node"
+                                 " 0x%08X hdr 0x%08X object 0x%08X"
+                                 " -- wrote 0 (verify 0x%08X%s)"
+                                 " #%u",
+                                 node, hdr, object, verify,
+                                 !wrote ? " WRITE FAILED"
+                                 : verify == 0 ? ""
+                                               : " STALE",
+                                 d2aa0CutCount);
+                        appendRuntimeLog(dline);
+                    } else if (!d2aa0DiagLogged) {
+                        d2aa0DiagLogged = true;
+                        char dline[256];
+                        snprintf(dline, sizeof(dline),
+                                 "[1D2AA0] zero-stride cut DECLINED"
+                                 " (node 0x%08X hdr 0x%08X object"
+                                 " 0x%08X%s%s%s)",
+                                 node, hdr, object,
+                                 !nodeOk ? " node bad" : "",
+                                 nodeOk && hdr == 0
+                                     ? " header already 0" : "",
+                                 nodeOk && hdr != 0 &&
+                                 (hdr & 0xFFFFu) != 0
+                                     ? " not zero-stride" : "");
+                        appendRuntimeLog(dline);
                     }
                 }
 #else

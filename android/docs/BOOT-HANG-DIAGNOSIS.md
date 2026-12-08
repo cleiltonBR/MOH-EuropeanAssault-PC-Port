@@ -4800,3 +4800,141 @@ pointer and the head address itself are never touched.
    round: a 1-node cycle at the block means the residual
    (midpoint, block) window above; any other shape is a new
    diagnosis.
+
+## Round 33 (2026-12-08) — the self-cut worked; the backward-walk cut fired twice; new freeze in sub_001D2AA0 (zero-stride chain walk)
+
+### The 11:49 log: the round 32 self-cut worked, the predicted residual happened
+
+- Same sequence to the rehash (57D0 grind icall 2823 -> exit-write
+  -> data files -> BF900 -> limiter -> allocator freeze, repair and
+  rescue -> string-table lookups "end", "or" -> rehash, 21 slots
+  zeroed, memory cut new bucket 27). icall 2823 -> 13927 -> 13991
+  -> 14040 -> 14063 -> 14408 -> 14432 -> 14475 -> **14537** (new high).
+- The self-cut fired (lines 354-355) and the free completed. Note
+  the head repair set first to **0x81048BA0**, not 0x83844ABC as round
+  32 predicted -- the live validation chose 0x81048BA0 as the lowest
+  validated node, so 0x81048BA0 IS a valid free block (FB-marked,
+  correct bin).
+- The predicted residual happened (lines 366-367, 378-379): the next
+  free in bin 0, block 0x83910980 (just below 0x83911200), took the
+  BACKWARD walk (dir +0x14, range ok) and hit the block's self-loop
+  (1-node cycle [0x83911200]); the back-edge cut
+  (`0x83911200 -> 0x81048BA0`) fired TWICE in the same frozen episode
+  (t=+229s and t=+237s, icall frozen at 14475 throughout) and only the
+  second unblocked the walk (game advanced to 14537 at t=+239.2s).
+
+### Why the first backward-walk cut did not take (and why it re-fired)
+
+- The RE-FIRE is proven. `b9fc5MemCutDone` resets when
+  `frozenSamples == 0`, and `frozenSamples` resets whenever the
+  GLOBAL `g_icall_count` changes -- worker threads advance it even
+  while the render thread is frozen. The +43 worker burst at t=+231s
+  (14432 -> 14475) reset the episode, re-armed the latch, and the
+  repair fired again at t=+237s when frozenSamples reached 3. The
+  once-per-episode latch is defeated by the global counter: any worker
+  progress resets the episode while the render thread is still frozen.
+- The FIRST CUT's failure to take effect is NOT provable from the
+  log, and the report says so honestly. The trace at the second cut
+  re-read `[0x83911200+0x14]` LIVE and still found the self-loop, so
+  the first cut's value did not persist to t=+237s. But no writer can
+  produce that: the walk is read-only (recomp_0012.c
+  loc_001B9FE8/loc_001B9FF4 -- pure loads, exit test only), the
+  insert's five writes + `MEM16(block)=0x4246` never touch
+  `[0x83911200+0x14]` for this exit (edi=0x81048BA0, esi=0x83844ABC),
+  a second free(0x83910980) would exit at once on the cut value (so
+  no double-free re-freeze), and no heartbeat repair writes
+  0x83911214 (self-cut gated on termNode==0; heap/26E380/allocator
+  repairs touch other ranges). And the self-cut staging PROVES
+  `heapMem32Write` to `[0x83911200+0x14]` IS guest-visible (the
+  B-insert read the staged pred as its edi). So the log cannot
+  distinguish "write did not land" from "write reverted by an
+  unidentified writer".
+- Reliability fix (this round): the ordinary back-edge cut now
+  retries EVERY frozen beat (idempotent -- same address, same value),
+  verifies itself by re-reading the slot after the store and logging
+  the value (`STALE` if it is not the terminator), and the register
+  cut joins from the NEXT beat instead of after eight
+  (`frozenSamples <= b9fc5MemCutFrozen` instead of `< 8` -- the old
+  suppression waited ~16 s before the second channel could join, and
+  this log proved the first memory cut can fail to take effect). The
+  round-32 self-cut (termNode==0) stays once per episode: it rewrites
+  head first/last, which must not repeat after the free completes.
+  The next log's verify values distinguish "write did not stick" from
+  "write reverted later".
+
+### The new freeze: sub_001D2AA0 under sub_001D2B50, icall 14537
+
+- From t=+239.2s (~151 s, 19 beats): icall frozen at 14537,
+  game_frames 3, esp=0x00F7F36C, eax=0x10010000, ecx=0x83978600,
+  edx=0x83949B00, last_icall=0x002D7CA0 (a real guest address),
+  stack_ret=0x001D2B60,0x002D7CB2,0x002BE3FC,0x00040290. The deadlock
+  detector fired repeatedly but its CS owner record is EMPTY
+  (unbalanced leave) -- stale/unreliable, as in earlier rounds.
+- PC resolution (shift +0x20, confirmed by THREE anchors: 57D0+0xC7C
+  file offset 0x23158D0, 1D2B50+0x19C file offset 0x23EB204,
+  1D2AA0+0x7D4 file offset 0x23010C8; local .so function starts
+  0x2314C34 / 0x23EB048 / 0x23008D4). addr2line on the local .so:
+  001D2AA0+0x304 -> recomp_0013.c:37510 (loop head, loc_001D2AB2);
+  +0x794/0x7AC/0x7D4 -> 37546 (advance, loc_001D2AEF); +0x804 ->
+  37549 (loop-back); 001D2B50+0x19C -> 37633 (the call site).
+- What the functions do (recomp_0013.c:37472-37557, 37611+;
+  recomp_0020.c:22310+): sub_002D7CA0 releases the global object at
+  0x523624 (`ecx = MEM32(0x523624)`, calls 001D2B50, then an indirect
+  call through MEM32(0x37DB6C)). sub_001D2B50 is the
+  Release/destructor: if MEM32(object+0x28)!=0 it calls 001D2AA0,
+  then MEM32(object)-=4 and an indirect call. sub_001D2AA0 walks a
+  child-pointer chain: esi=MEM32(arg); each node header MEM32(esi)
+  splits into high word (compared to 0xB0000, the releasable-child
+  marker) and low 16 bits edi (child index/stride); advance is
+  eax=MEM32(esi+edi*4), esi+=edi*4, loop while eax!=0.
+- The loop: the header is 0x10010000 (constant heartbeat eax), so
+  edi = 0x10010000 & 0xFFFF = 0 -- a ZERO-STRIDE self-loop. The
+  advance reads MEM32(esi+0), the header itself (non-zero), and
+  esi+=0, forever. The high word 0x1001 never equals 0xB0000, so the
+  release branch never fires (no sample PC ever lands in
+  0x001D2AC8-0x001D2AE6). ecx=0x83978600 is the object being released
+  (001D2B50's esi=ecx; 002D7CA0 loads it from 0x523624),
+  edx=0x83949B00 another game-heap object pointer. Same corrupt-chain
+  family as 26E380/1B9FC5 -- not a counter/bitmask wait and not a lock.
+- Fix (new switch `RECOMP_1D2AA0_REPAIR`, default 1): heartbeat-gated
+  (frozenSamples>=3, sampler naming 001D2AA0 or its caller 001D2B50),
+  live-verified each beat (node non-zero, 4-aligned, header non-zero
+  with low 16 bits zero), writes 0 to the walked node's header -- the
+  walk's own exit value, so the advance reads 0 and 001D2AA0 returns
+  and 001D2B50 continues with the game's own post-walk path. Retried
+  every frozen beat until the walk advances; post-write verify read
+  logged (STALE / WRITE FAILED if it does not stick). Declined when
+  the node IS the object itself (001D2B50 later does MEM32(object)-4,
+  so zeroing the object's first field would fault), when unaligned or
+  unreadable, or inside the CRT heap header. Never writes a bin head,
+  the string table, or the 1B9FC5 state. A register cut cannot work
+  here (the stride is re-derived from the header every lap), so the
+  memory cut is the only channel.
+
+### Verification
+
+- Local NDK build exit 0 (full build, all targets); `.so`
+  (96,063,608 bytes) contains the new `[1D2AA0] zero-stride cut ...`
+  and `RECOMP_1D2AA0_REPAIR` strings and the new `[1B9FC5] back edge
+  ... -- memory cut (verify ...)` format, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[1D2AA0] zero-stride cut: node 0x........ hdr 0x10010000 object
+   0x83978600 -- wrote 0 (verify 0x00000000) #1` (or a DECLINED
+   variant naming which guard failed), then `icall_count` past 14537,
+   `game_frames` past 3, and either the menu / D3D sync line or the
+   next spinning function (with its samples).
+2. If it freezes again in 001D2AA0 with the same node/header, the
+   verify value decides the next round: `verify 0x10010000 STALE`
+   means the write does not stick (write-path problem); a verify of 0
+   with the walk still frozen means the node is re-populated or the
+   sampler's esi is stale.
+3. If it freezes again in 001B9FC5, the back-edge lines now carry
+   `(verify 0x........)` -- a STALE there proves the write-path
+   problem for the game-heap list too, and a `[1B9FC5] register cut:`
+   line shows the second channel joining.
