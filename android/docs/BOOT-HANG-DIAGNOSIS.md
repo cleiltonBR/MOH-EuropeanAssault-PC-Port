@@ -4401,3 +4401,120 @@ XBE/assets/generated code.
 3. If it freezes in the rehash again: `[26E380] rehash bucket %u slot
    ... zeroed` lines and either a `rehash cursor ... register cut` or
    a `cut DECLINED` line, which decides the next round.
+
+## Round 30 (2026-12-08) — rehash memory cut; slot re-population explained
+
+### Log evidence (session 09:13, 816+ s, no crash)
+
+- Same sequence to the allocator; rescue fired; game reached the
+  SECOND interning batch (`00270B60` samples). icall 2796 -> 13890 ->
+  13972 -> 14011 -> 14059 (55 beats frozen).
+- Round 29's slot-zeroing FIRED in the lookup: bucket 11 zeroed twice
+  (strings `"end"` at 0x00349778 -- new address range -- and `"or"`,
+  hash 0x162B), head 0x00F8007E both times. Verify line: node
+  0x00F8007E next 0x00F8007E after cut (re-formed).
+- Rehash repair ran: 21 slots zeroed (0x00F8007E in 18 buckets,
+  0x00F8006C in buckets 6 and 30, 0x00F811A0 in buckets 3 and 25).
+- Then: `[26E380] rehash cursor 0x00F8007E cut DECLINED (MEM32(8) != 0
+  -- new bucket unknown)`. Final freeze: icall 14059, game_frames 3,
+  eax=edx=0x00F8007E, ecx=0x1B (27), esp=0x00F7F39C, cs balanced
+  1058/1058, samples in `sub_0026E240+0x7B0..0x8E0`, frameLR
+  `sub_0026E2E0+0x1100` -- same grow/rehash loop as round 28, lower
+  icall is per-run rescue-timing variation, not a regression.
+
+### Why the rehash loop spins (code, recomp_0016.c:34147-34153)
+
+Each inner-loop iteration: `next=MEM32(eax)`, `newBucket=
+MEM32(eax+8)&(newCount-1)`, `MEM32(eax)=newBucketHead`,
+`MEM32(newBucket)=eax`, `eax=next`, loop while `next!=0`. Once the
+garbage node is already the head of its new bucket (planted there by
+an earlier old bucket holding the same node), every iteration reads
+next=node, writes next=node, writes newBucket=node -- a fixed point,
+never 0. (The first old bucket holding the node exits after 2
+iterations; every later one spins forever.)
+
+### Why the register cut was declined, and the safe cut
+
+`MEM32(8)` is the rehash's hash read applied to a null node: forcing
+eax=0 runs an iteration with node address 0 (hash from MEM32(8),
+next from MEM32(0)), so the round 29 gate needs MEM32(8)==0 to
+confine the write to new bucket 0. This run MEM32(8)!=0, hence the
+decline. The MEMORY cut does not touch eax: it writes 0 to the
+self-looping node's own next field, and the loop reads MEM32(eax) at
+the top of every iteration, so the next iteration reads edx=0 and
+exits. Gate: cursor self-looping (MEM32(cursor)==cursor, re-read
+live) and garbage (below heap base or misaligned, never a header
+address). A self-loop has nothing after it, so the write orphans no
+valid entry, and the node was already linked into the new bucket by
+the current iteration. The cut repeats every frozen beat: a single
+write races the loop's own MEM32(eax)=newHead store, which re-plants
+the self-loop, so one write has only ~even odds of landing between
+that store and the loop's next MEM32(eax) read; retrying each beat
+breaks the fixed point within a few beats. The exit iteration
+re-plants the node as its new bucket's head (self-looping again) --
+the loop still exits, because eax becomes 0. That new-bucket head is
+left for the lookup repair (its index, MEM32(cursor+8) &
+(2*oldCount-1), is logged). Non-self-looping cursors keep the round
+29 register cut. `RECOMP_26E380_REPAIR=0` disables it.
+
+### Why bucket 11's slot keeps coming back as 0x00F8007E
+
+The writes land (proven: heapMem32Write is a direct volatile write
+through the host mapping, it returned true, and the "end" walk exited
+afterwards -- the walk can only exit by reading 0 there). The slot
+is re-populated by GUEST code: the only writers of a bucket slot are
+the insert (`slot = newNode`, recomp_0016.c insert tail) and the
+heartbeat's zeroing (= 0); the rehash writes only NEW-array slots.
+Between the two lookup events the only guest code running is the
+render thread's insert/batch path, and no heap repair ran there. So
+the "end" insert's HeapAlloc returned 0x00F8007E: the node
+allocation is HeapAlloc(heap, len+0x11) via sub_00270A10 ->
+sub_002BEDCF -> sub_002BEDA3, and the heap's free lists are proven
+corrupt (auditor: bin 0 flink leaves the heap at 0x00F800A6 /
+0x00F801B6), so the allocator hands out the same bogus block
+repeatedly -- which also explains 0x00F8007E in 18 of 32 slots. The
+node self-loop is re-formed the same way: a later insert into a
+bucket whose old head is 0x00F8007E writes node->next = old head =
+0x00F8007E while the node itself IS 0x00F8007E (the rehash inner
+loop's 2nd iteration does the same thing by construction). Bottom
+line: slot-zeroing frees each frozen walk but cannot be permanent
+while HeapAlloc re-plants the node -- the root cause is the heap
+free-list corruption, a later round's investigation, not the string
+table. This round unblocks the rehash; it does not fix the allocator.
+
+### Fix
+
+`native_entry.cpp` only (+ doc); Windows untouched; no
+XBE/assets/generated code.
+
+1. Rehash memory cut (see above): self-looping garbage cursor ->
+   MEM32(cursor)=0, retried every frozen beat, logged once per
+   episode with the new bucket index. Register cut kept as fallback
+   for non-self-looping cursors (MEM32(8)==0 gate unchanged).
+2. Slot scan unchanged (once per episode, 21 slots in this log).
+
+### Verification
+
+- Local NDK build exit 0 (only pre-existing warnings); `.so`
+  contains the new `[26E380] rehash cursor 0x%08X self-loop
+  (garbage) -- memory cut` string, zero undefined
+  `xbox_`/`recomp_`/`ohci_`/`apu_` symbols.
+- `heap_audit.c` unchanged this round, so the 113/113 suite from
+  round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380] rehash cursor 0x00F8007E self-loop (garbage) -- memory
+   cut, retrying each beat (new bucket 27)` (bucket = MEM32(cursor+8)
+   & 63 = 0x1B).
+2. The rehash completing: `icall_count` past 14059, `game_frames`
+   past 3, and either the menu / D3D sync line or the next spinning
+   function (with its samples).
+3. If it freezes on a lookup afterwards with a head of 0x00F8007E in
+   the NEW bucket 27, that is the expected leftover -- the lookup
+   repair zeroes that slot then.
+4. If it freezes in the rehash again with the same cursor and no
+   memory-cut line, the write is not landing and the next round
+   escalates (register cut with a computed new bucket, or a
+   heap-allocator fix).

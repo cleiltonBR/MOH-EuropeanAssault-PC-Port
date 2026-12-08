@@ -3557,25 +3557,65 @@ void heartbeatThreadMain() {
                  * zeroing). The old array is discarded after the
                  * rehash, so zeroing an old slot is always safe.
                  *
-                 * The current inner loop is only broken by the
-                 * register cut below, and only when the eax=0
-                 * iteration is confined to new bucket 0: forcing
-                 * eax=0 runs one more inner iteration (ecx =
-                 * MEM32(8) & (newCount-1), edx = MEM32(0) = 0),
-                 * which writes the new bucket head to address 0 and
-                 * 0 into that new bucket. MEM32(8) == 0 puts ecx at
-                 * 0, so the only new bucket touched is bucket 0 (its
-                 * entries, if any, are orphaned and the lookup
-                 * re-inserts them as duplicates); otherwise the cut
-                 * is declined and logged -- the slot-zeroing above
-                 * still stands, so the next boot's lookup episodes
-                 * clear the buckets before the insert runs. Never
+                 * Round 30: the current inner loop is broken by a
+                 * MEMORY cut, not the register cut. The 09:28 log
+                 * froze at icall 14059 with eax=edx=0x00F8007E and
+                 * the register cut DECLINED (MEM32(8) != 0). That
+                 * gate does not apply here: the register cut forces
+                 * eax=0, which runs an iteration with node address 0
+                 * (hash from MEM32(8), next from MEM32(0)), so it
+                 * needs MEM32(8)==0 to confine the write to new
+                 * bucket 0. The memory cut never touches eax -- it
+                 * writes 0 to the self-looping node's own next
+                 * field, and the loop reads MEM32(eax) at the top
+                 * of every iteration, so the next iteration reads
+                 * edx=0 and exits. Gate: the cursor must be
+                 * self-looping (MEM32(cursor)==cursor, re-read
+                 * live) and garbage (below the heap base or
+                 * misaligned, never a heap-header address). A
+                 * self-loop has nothing after it, so the write
+                 * orphans no valid entry, and the node was already
+                 * linked into the new bucket by the current
+                 * iteration. The cut repeats every frozen beat: a
+                 * single write races the loop's own MEM32(eax)=
+                 * newHead store, which re-plants the self-loop, so
+                 * one write has only ~even odds of landing between
+                 * that store and the loop's next MEM32(eax) read;
+                 * retrying each beat breaks the fixed point within
+                 * a few beats. The exit iteration re-plants the node
+                 * as its new bucket's head (self-looping again) --
+                 * the loop still exits, because eax becomes 0. That
+                 * new-bucket head is left for the lookup repair: the
+                 * next lookup hashing there freezes, traces the
+                 * 1-node cycle, zeroes the slot (garbage head) and
+                 * memory-cuts the node, exactly as rounds 28-29 did.
+                 * The new bucket index (MEM32(cursor+8) &
+                 * (2*oldCount-1) -- the grow doubles) is logged so
+                 * the next log can confirm the node reappears there.
+                 * Why the loop spins: each iteration does next=
+                 * MEM32(eax), newBucket=MEM32(eax+8)&mask, MEM32(eax)
+                 * =newBucketHead, MEM32(newBucket)=eax, eax=next.
+                 * Once the garbage node is already the head of its
+                 * new bucket (planted there by an earlier old bucket
+                 * holding the same node), every iteration reads
+                 * next=node, writes next=node, writes newBucket=node
+                 * -- a fixed point, never 0. Non-self-looping
+                 * cursors keep the round 29 register cut. Never
                  * writes to a bin head, never touches the heap.
                  * RECOMP_26E380_REPAIR=0 disables it with the
                  * lookup repair. */
                 static bool rehashRepairDone = false;
-                if (frozenSamples == 0)
+                static bool rehashMemCutLogged = false;
+                static bool rehashCursorLogged = false;
+                if (frozenSamples == 0) {
                     rehashRepairDone = false;
+                    rehashMemCutLogged = false;
+                    rehashCursorLogged = false;
+                }
+                /* Round 30: the slot scan stays once per episode;
+                 * the cursor cut below runs every frozen beat (it
+                 * races the loop's own re-planting store -- see the
+                 * comment above) and is logged once per path. */
                 if (frozenSamples >= 3 && !rehashRepairDone &&
                     strcmp(samplePcFunc, "sub_0026E240") == 0 &&
                     moh_26e380_repair_enabled() && g_hb_ebx) {
@@ -3606,32 +3646,6 @@ void heartbeatThreadMain() {
                                 appendRuntimeLog(zline);
                             }
                         }
-                        if (g_hb_eax && *g_hb_eax != 0) {
-                            const uint32_t curEax = *g_hb_eax;
-                            uint32_t w8 = 0, curNext = 0;
-                            char rline[256];
-                            if (heapMem32(8u, &w8) && w8 == 0 &&
-                                heapMem32(curEax, &curNext)) {
-                                *g_hb_eax = 0;
-                                snprintf(rline, sizeof(rline),
-                                         "[26E380] rehash cursor 0x%08X"
-                                         " (next 0x%08X%s) -- register"
-                                         " cut, new bucket 0 only",
-                                         curEax, curNext,
-                                         curNext == curEax
-                                             ? ", self-loop"
-                                             : "");
-                                appendRuntimeLog(rline);
-                            } else {
-                                snprintf(rline, sizeof(rline),
-                                         "[26E380] rehash cursor 0x%08X"
-                                         " cut DECLINED (MEM32(8) != 0"
-                                         " -- new bucket unknown);"
-                                         " slots above still zeroed",
-                                         curEax);
-                                appendRuntimeLog(rline);
-                            }
-                        }
                     } else {
                         char rline[192];
                         snprintf(rline, sizeof(rline),
@@ -3641,6 +3655,76 @@ void heartbeatThreadMain() {
                         appendRuntimeLog(rline);
                     }
                     rehashRepairDone = true;
+                }
+                if (frozenSamples >= 3 &&
+                    strcmp(samplePcFunc, "sub_0026E240") == 0 &&
+                    moh_26e380_repair_enabled() && g_hb_eax &&
+                    *g_hb_eax != 0) {
+                    const uint32_t curEax = *g_hb_eax;
+                    uint32_t w8 = 0, curNext = 0;
+                    char rline[256];
+                    const bool hdr =
+                        lastKnownHeapBase != 0 &&
+                        curEax >= lastKnownHeapBase &&
+                        curEax < lastKnownHeapBase + 0x580u;
+                    const bool garb =
+                        (curEax & 7u) != 0 ||
+                        (lastKnownHeapBase != 0 &&
+                         curEax < lastKnownHeapBase);
+                    if (!hdr && garb &&
+                        heapMem32(curEax, &curNext) &&
+                        curNext == curEax) {
+                        /* Self-looping garbage node: memory cut,
+                         * retried every frozen beat (see above). */
+                        const bool wrote = heapMem32Write(curEax, 0);
+                        if (!rehashMemCutLogged) {
+                            rehashMemCutLogged = true;
+                            char btxt[32];
+                            uint32_t hashField = 0, oc = 0;
+                            (void)heapMem32(curEax + 8u, &hashField);
+                            if (g_hb_ebx && *g_hb_ebx != 0 &&
+                                heapMem32(*g_hb_ebx + 8u, &oc) &&
+                                oc != 0 && oc <= 1024u &&
+                                (oc & (oc - 1u)) == 0)
+                                snprintf(btxt, sizeof(btxt), "%u",
+                                         hashField & (2u * oc - 1u));
+                            else
+                                snprintf(btxt, sizeof(btxt), "?");
+                            snprintf(rline, sizeof(rline),
+                                     "[26E380] rehash cursor 0x%08X"
+                                     " self-loop (garbage) -- memory"
+                                     " cut%s, retrying each beat (new"
+                                     " bucket %s)",
+                                     curEax,
+                                     wrote ? "" : " FAILED (no write)",
+                                     btxt);
+                            appendRuntimeLog(rline);
+                        }
+                    } else if (!rehashCursorLogged) {
+                        if (heapMem32(8u, &w8) && w8 == 0 &&
+                            heapMem32(curEax, &curNext)) {
+                            rehashCursorLogged = true;
+                            *g_hb_eax = 0;
+                            snprintf(rline, sizeof(rline),
+                                     "[26E380] rehash cursor 0x%08X"
+                                     " (next 0x%08X%s) -- register"
+                                     " cut, new bucket 0 only",
+                                     curEax, curNext,
+                                     curNext == curEax
+                                         ? ", self-loop"
+                                         : "");
+                            appendRuntimeLog(rline);
+                        } else {
+                            rehashCursorLogged = true;
+                            snprintf(rline, sizeof(rline),
+                                     "[26E380] rehash cursor 0x%08X"
+                                     " cut DECLINED (MEM32(8) != 0"
+                                     " -- new bucket unknown);"
+                                     " slots above still zeroed",
+                                     curEax);
+                            appendRuntimeLog(rline);
+                        }
+                    }
                 }
 #else
         snprintf(line, sizeof(line),
