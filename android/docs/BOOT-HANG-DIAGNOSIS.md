@@ -6837,3 +6837,106 @@ the buf so the next log discriminates.
    longjmp), the buf value in the line says so -- that is the next
    widening, not a reason to revert.
 
+## Round 49: KeBugCheck returns 0, the game runs on, host stack overflows (09:21 log, build 48, 450 lines, CRASH)
+
+### What the 09:21 log proved about round 48: refusal FIRED, game still crashed
+
+- Round 48 PROVEN: `[LONGJMP] refusing garbage buf 0x206E6924
+  value=1 (readable=0 esp=0x00000000 eip=0x00000000) -- skipping
+  guest longjmp` fired once (line 435, t~+186 s). The wild jump to
+  the garbage buf did NOT happen -- no second `[LONGJMP] no slot`
+  line, no RtlUnwind wild execution. NOT a round-48 regression:
+  the fix did exactly what it was designed to do; the crash moved
+  one link downstream.
+- Old repairs re-proven on the way: allocator ~8 s, 26E380 repair
+  fired for "end" (t~+46 s, icall 13985 -> 14037) and "or"
+  (icall 14037 -> 14072), rehash slots zeroed, `[26DDE0] call #1
+  entry=0x00F7F3F0 exit=0x00F7F3F4 espFix=+0 regsRestored=1`
+  (round 46), 1B9FC5 self-cut + register cut unblocked free()
+  twice, 1D2AA0 null-head cut fired (#1), 26E380 repair fired for
+  "attempt to " via 26DDE0 and "concatenate" via 26DD90 (round 47
+  gate). `[NEG1]` fired 1x. `game_frames` stayed 3,
+  `render_frames` frozen at 726.
+- CRASH: `FATAL NATIVE SIGNAL: B` (SIGSEGV, status 11, pid 7659)
+  in the previous session; the current session never started the
+  game (`moh-crash-previous.marker` present).
+
+### KeBugCheck proven a third time -- and this time it precedes the crash
+
+- Heartbeats at t=+187.809 s and +189.810 s (icall frozen at
+  15159) show `last_icall=0xFE0001D8`, `blocked_caller=0x002BE455`,
+  `blocked_ord=95`, `blocked_slot=118`, `blocked_cs=0x00535804`,
+  `owner_site=0x002C35FB` -- the game called KeBugCheck(0) a third
+  time, same caller as the 05:30 and 07:58 logs. The bridge printed
+  and returned 0.
+- Proven from generated code (recomp_0016.c:22946): the panic path
+  is `luaD_throw` (`sub_0026A530`): `L->errorJmp == NULL`, so the
+  throw falls through to the panic-function icall plus
+  `sub_002BE46B` -> `sub_002BE3A7` finalizers -> KeBugCheck(0).
+  After KeBugCheck returns, `sub_002BE3A7` runs its epilogue
+  (`sub_002C0947`, a `leave`-style restore) and returns, and
+  `luaD_throw` falls through 16 `int3` padding bytes -- the game
+  never expects to return from the panic function -- and returns
+  normally to its caller. The game then runs on in a state it had
+  declared unrecoverable.
+- The crash follows immediately: icall 15159 -> 18795 (~3600
+  icalls in <2 s after the last heartbeat), then SIGSEGV.
+  `fault_addr=0x763D04EFD8`, `si_code=2` (SEGV_ACCERR),
+  `pc=0x798B510768` in libc (base 0x798B443000, offset 0xCD768 --
+  nearly the same offset as the round-47 crash, 0xCD85C, i.e. the
+  same libc function entered with the stack already exhausted).
+  Host `sp=0x763D04EE70`, ~1,005,120 bytes below the render
+  thread's normal `sp` (~0x763D1442F0): the host stack fell ~1MB
+  to the guard page. Guest `esp=0x00F66ABC`, ~105KB below the
+  normal top (0x00F7FFF0). `host_bt` resolves (local .so, build
+  48) to `fatalSignalHandler` <- `moh_neg1_read_emulated` <-
+  libc frames <- `recomp_unimpl` <- `aa2_data_callback`; the
+  backtrace is the signal handler's own and is not fully reliable
+  after a stack overflow. The exact function behind the final
+  ~3600 icalls is NOT provable from this log (no samples after
+  +189.8 s, crash icall ring all zeros, and the burst never went
+  through the 26DDE0 wrapper -- no depth marks, no guard trips,
+  only call #1). What IS proven is the link that matters:
+  KeBugCheck returned, the game executed ~3600 more icalls, and
+  the stack overflowed. The bridge's own comment already admits
+  it: returning 0 lets execution "carry on into whatever the bug
+  check was there to prevent, so the real failure surfaced later
+  somewhere unrelated."
+
+### The fix (this round)
+
+Halt on KeBugCheck (deferred since round 46, now with the log
+proof that the return precedes the crash). In `bridge_KeBugCheck`
+and `bridge_KeBugCheckEx`
+(`source/xboxrecomp-0.16.0/src/kernel/kernel_bridge.c`), new
+switch `RECOMP_KEBUGCHECK_HALT` (default 1; `=0` restores the old
+print-and-return). When on (Android only): the line is mirrored
+to moh-runtime.log via the existing `moh_bridge_logf` -- stderr
+alone is not in the ZIP -- then the calling (render/guest-main)
+thread is parked with `Sleep(INFINITE)`, which retries nanosleep
+after EINTR, so the SIGUSR1 sampler cannot cut the park short.
+The heartbeat watchdog (a separate thread) keeps printing the
+frozen state, and the app stays alive to share the log. No lock
+is held at the park: both log calls have returned. Windows
+behavior is untouched (`xbox_KeBugCheck` there already exits the
+process).
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`); `.so`
+  contains the new `[KERNEL] KeBugCheck halt` string; only the
+  pre-existing warnings.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[KERNEL] *** KeBugCheck: code=0x00000000 ***` followed by
+   `[KERNEL] KeBugCheck halt: parking guest thread` around
+   t~+190 s, then NO SIGSEGV: the game frozen (icall stuck,
+   `game_frames` still 3) instead of a crash. That is the
+   expected outcome for this round -- the halt is the proof, and
+   the next step is whatever the game was throwing about, now
+   visible without a crash on top.
+2. If the halt line never appears and a SIGSEGV still happens,
+   the crash came from a path that never reaches KeBugCheck --
+   that refutes this round's theory, not the halt.

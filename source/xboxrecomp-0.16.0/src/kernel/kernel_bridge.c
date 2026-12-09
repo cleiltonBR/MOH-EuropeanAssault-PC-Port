@@ -2862,22 +2862,73 @@ static void bridge_KeDelayExecutionThread(void)
  * carried on into whatever the bug check was there to prevent, so the real
  * failure surfaced later somewhere unrelated. Report the code and stop
  * pretending the call succeeded.
+ *
+ * Round 49 (Android): halt instead of returning. On a real Xbox KeBugCheck
+ * never returns (BSOD); the old bridge printed and returned 0, and the
+ * 09:21 log (build 48) proves what that costs: after the round-48 longjmp
+ * refusal the game called KeBugCheck(0) (heartbeat +187.8s:
+ * blocked_caller 0x002BE455, ord 95), the bridge returned 0, luaD_throw
+ * fell through its int3 padding and returned normally, and ~3600 icalls
+ * later the render thread's host stack overflowed (sp -1MB to the guard
+ * page, SEGV_ACCERR, SIGSEGV; pc in libc at nearly the same offset as
+ * the round-47 crash). The halt is gated on RECOMP_KEBUGCHECK_HALT
+ * (default 1; =0 restores print-and-return). The halt line is mirrored
+ * to moh-runtime.log -- stderr alone is not in the ZIP -- and the
+ * calling thread is parked with Sleep(INFINITE), which retries nanosleep
+ * after EINTR, so the SIGUSR1 sampler cannot cut it short. The heartbeat
+ * watchdog (a separate thread) keeps printing the frozen state and the
+ * app stays alive to share the log. Windows behavior is untouched
+ * (xbox_KeBugCheck there already exits the process).
  */
+#ifdef __ANDROID__
+static void moh_kebugcheck_halt(void)
+{
+    /* No lock is held here: both log calls above have returned. */
+    for (;;) Sleep(0xFFFFFFFFu); /* INFINITE */
+}
+#endif
+
 static void bridge_KeBugCheck(void)
 {
-    fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
-            STACK_ARG(0));
+    uint32_t code = STACK_ARG(0);
+    fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n", code);
     fflush(stderr);
+#ifdef __ANDROID__
+    moh_bridge_logf("[KERNEL] *** KeBugCheck: code=0x%08X ***", code);
+    {
+        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
+        if (!e || strcmp(e, "0") != 0) {
+            moh_bridge_logf("[KERNEL] KeBugCheck halt: parking guest thread "
+                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)");
+            moh_kebugcheck_halt();
+        }
+    }
+#endif
     g_eax = 0;
 }
 
 static void bridge_KeBugCheckEx(void)
 {
+    uint32_t code = STACK_ARG(0);
     fprintf(stderr, "  [KERNEL] *** KeBugCheckEx: code=0x%08X "
             "(0x%08X, 0x%08X, 0x%08X, 0x%08X) ***\n",
-            STACK_ARG(0), STACK_ARG(1), STACK_ARG(2),
+            code, STACK_ARG(1), STACK_ARG(2),
             STACK_ARG(3), STACK_ARG(4));
     fflush(stderr);
+#ifdef __ANDROID__
+    moh_bridge_logf("[KERNEL] *** KeBugCheckEx: code=0x%08X "
+                    "(0x%08X, 0x%08X, 0x%08X, 0x%08X) ***",
+                    code, STACK_ARG(1), STACK_ARG(2),
+                    STACK_ARG(3), STACK_ARG(4));
+    {
+        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
+        if (!e || strcmp(e, "0") != 0) {
+            moh_bridge_logf("[KERNEL] KeBugCheckEx halt: parking guest thread "
+                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)");
+            moh_kebugcheck_halt();
+        }
+    }
+#endif
     g_eax = 0;
 }
 
