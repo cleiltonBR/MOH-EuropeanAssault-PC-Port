@@ -6940,3 +6940,129 @@ process).
 2. If the halt line never appears and a SIGSEGV still happens,
    the crash came from a path that never reaches KeBugCheck --
    that refutes this round's theory, not the halt.
+
+## Round 50: Lua panic is catchable after all -- fall back to the live pcall slot (09:49 log, build 49, 446 lines, NO crash)
+
+### What the log shows
+
+- Round 49 **proven**. `[KERNEL] *** KeBugCheck: code=0x00000000 ***`
+  followed by `[KERNEL] KeBugCheck halt: parking guest thread`
+  (lines 432-433, t~+135 s, about 55 s earlier than the +190 s
+  estimate -- run variation, not a regression). **No SIGSEGV, no
+  FATAL, no crash marker in either session.** The game stopped
+  exactly where the round-49 fix said it should: the render
+  thread is parked inside the KeBugCheck bridge.
+  `game_frames=3`, `render_frames=255` throughout.
+- The game thread's `icall_count` froze at **18315** at the halt
+  (heartbeat t=+136.856 s). The `icall_count` that keeps rising
+  after the halt (18315 -> 34320 over ~10 s, ~1600/s) is the
+  **other threads'** icalls: `blocked_caller` stays frozen at
+  `0x002BE455`, `stack_ret` at `0x002BE474`, and the frozen
+  registers never change (eax 0x00F8007E, ecx 0x00000000,
+  edx 0xE8EE8EF3, esp 0x00F7F170, last icall ord 95 =
+  KeBugCheck). The halt works; the heartbeat counts all threads,
+  not only the parked one. This resolves the open question from
+  the start of this round -- it is not the halt failing to park
+  the guest thread.
+- Old repairs re-proven on the way: allocator unblocked in ~8 s,
+  26E380 repairs fired repeatedly (`"end"`, `"or"`, rehash slots
+  zeroed, `"attempt to "`, `"concatenate"`, `" a "`, then an
+  unreadable string), 26DDE0 `espFix=+0`, `[NEG1]` 1x, 1B9FC5
+  self-cut + back-edge + live beats, 1D2AA0 null-head cut #1.
+  `[LONGJMP] refusing garbage buf 0x206E6924` fired once
+  (line 431, immediately before the halt lines).
+
+### Diagnosis: what the Lua panic was throwing
+
+The four strings interned just before the halt are the fragments
+of one Lua runtime error, built in order by
+`sub_002708D0` = `luaG_typeerror` -> `sub_002706B0` =
+`luaO_pushfstring` (verified in generated code,
+`recomp_0016.c:33243` / `strings.json`):
+
+1. `"attempt to "` (len 11, at `0x0034B5B0`, referenced from
+   `0x00270911`) -- the literal head of Lua 5.0's
+   `"attempt to %s a %s value"` format string. Not the
+   `"attempt to index"` family (that format lives at
+   `0x0034B4A8` and its first fragment would be
+   `"attempt to index"`, which never appears).
+2. `"concatenate"` (len 11) -- the operation name, `%s` #1.
+3. `" a "` (len 3) -- the literal middle.
+4. an **unreadable** string (len 0) -- the type name, `%s` #2,
+   `edi = MEM32(tag * 4 + 0x34B1A0)` = `luaT_typenames[tag]`,
+   which is `luaO_pushfstring`'s only 4th argument. The
+   typename table lives in the title image (read-only), so the
+   table cannot be corrupt; the TAG of the value being
+   concatenated is out of range. The error is real and was
+   raised correctly by the game; the string-table corruption
+   (the 0x00F8007E cycle) only made the message's last word
+   unreadable.
+
+`luaD_throw` (`sub_0026A530`) then read `L->errorJmp =
+0x206E6920` -- the same deterministic garbage value as the
+07:58 and 09:21 logs (the buf handed to the bridge is
+`0x206E6924` = errorJmp+4) -- and the round-48 refusal sent it
+down the panic path to KeBugCheck, where the round-49 halt
+parked it. The halt is the right outcome for an uncaught
+panic, but on a real Xbox this error WOULD be caught: chunk
+loading/execution runs inside `luaD_pcall` (`sub_0026A570`),
+which arms a host setjmp slot for its lj buffer -- and that
+slot is still live, because the throw happens inside the
+pcall's protected call. Only `L->errorJmp` (a heap field) is
+corrupt; the pcall frame and its slot are intact. The two
+other `recomp_guest_longjmp` call sites (`recomp_0015.c`,
+bufs `0x531D64` / `0x531DCC`) use fixed global jmp_bufs and
+are never Lua errorJmps, so they must never be redirected.
+
+### The fix (this round)
+
+In `recomp_guest_longjmp`
+(`source/xboxrecomp-0.16.0/src/kernel/xbox_memory_layout.c`),
+new static helper `recomp_longjmp_fallback_to_live_slot`,
+called at the start of the round-48 refusal branch (no-slot
+buf that fails the garbage check). It jumps to the most
+recent live setjmp slot instead of refusing, delivering the
+error to the pcall that should have caught it. Before the
+jump it writes the error code into the slot's `lj.status`
+(`buf+0x40`): `luaD_throw` already wrote the code to the
+CORRUPT errorJmp+0x44 (unmapped, dropped), so the real slot
+still holds the status `luaD_pcall` initialised (0) -- without
+the write, the pcall would return 0 and misreport the error
+as success. The code is recovered from `g_edx`, which
+`luaD_throw`'s codegen holds untouched between the status
+write and this call (verified in `recomp_0016.c:22946`);
+out-of-range values default to `LUA_ERRRUN` (2). Guest regs
+are restored from the slot's setjmp-time copy (host TLS,
+corruption-proof), never from the guest buf. The fallback
+declines -- falling through to the round-48 refusal and the
+round-49 halt, exactly as before -- when the buf is one of
+the fixed global jmp_bufs, no slot is live, the newest slot's
+buf is not a live ancestor frame (outside the stack range or
+not above the current esp), or the slot's guest buf disagrees
+with its setjmp-time copy (round-44 validation, 0x100
+tolerance). Same switch `RECOMP_LONGJMP_GUARD` (default 1);
+`=0` restores the round-48 behavior exactly. Both new log
+lines are mirrored to moh-runtime.log via `moh_lj_logf`.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`); `.so`
+  contains `falling back to live pcall slot` 2x and
+  `fallback declined` 2x (stderr + runtime log); only the 10
+  pre-existing warnings, none from the new code.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- falling back to live
+   pcall slot buf 0x... (status=2)` instead of the refusal +
+   halt lines, and the game continuing past icall 18315 --
+   either advancing (the pcall returns the error and the game
+   handles it or skips the bad chunk) or reaching the next
+   freeze/error, which the log will then name. Either way the
+   halt no longer masks the loader's progress.
+2. If the refusal + halt lines appear again instead, the
+   fallback declined: the log will say why (`no live slot`
+   is implicit; `fallback declined: ... disagrees with
+   setjmp-time copy` is explicit), and that reason -- not the
+   halt -- becomes the next round's target.
