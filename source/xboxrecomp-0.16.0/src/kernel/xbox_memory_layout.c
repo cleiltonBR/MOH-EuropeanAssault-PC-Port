@@ -2230,6 +2230,78 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
         longjmp(s_jmp[i].native, value ? (int)value : 1);
     }
+    /* Round 48: validate the no-slot fallback before handing the buf
+     * to the game's own longjmp. Returning 0 below makes the generated
+     * code call sub_002C1494, which restores esp/ebp/ebx/esi/edi from
+     * the buf and jumps to its saved return address -- with NO check
+     * that the buf is real.
+     *
+     * WHY (07:58 log, build 47, SIGSEGV): the last line before FATAL
+     * is "[LONGJMP] no slot for buf 0x00006004 value=1". The game had
+     * just called KeBugCheck(0) from luaD_throw's panic path (errorJmp
+     * == NULL, sub_002BE3A7 finalizers -> KeBugCheck, esi=0) with the
+     * heap fully corrupt (all 128 CRT bins) and guest esp collapsed to
+     * 0x28; the bridge returns 0, so the game thrashed on. A second
+     * unvalidated longjmp (buf 0x00006004 -- a garbage pointer, and an
+     * earlier one at buf 0x206E6924, ASCII "$in ") handed the game's
+     * longjmp a buf whose saved esp/eip are garbage; sub_002C1494 then
+     * reads the SEH record at buf+0x18, calls RtlUnwind, checks the
+     * "VC20" magic at buf+0x20 and indirect-calls through
+     * MEM32(buf+0x24) -- wild execution that ended ~2000 icalls later
+     * in a host stack overflow (SIGSEGV, SEGV_ACCERR, fault on the
+     * render thread's stack guard page, sp ~1 MB below its normal top;
+     * crash stack shows an icall to a non-code target).
+     *
+     * THE CHECK (same switch as round 44, RECOMP_LONGJMP_GUARD,
+     * default 1; =0 restores the old behavior exactly): a legitimate
+     * buf for these call sites is a luaD_pcall error-jmp buffer, which
+     * lives on the guest stack -- so buf_va itself must be inside the
+     * main guest stack [XBOX_STACK_BASE, XBOX_STACK_BASE +
+     * XBOX_STACK_SIZE). Only then is the buf read at all (a buf
+     * outside mapped memory must never be dereferenced here). The
+     * buf's saved esp (buf+0x10) must be in the same stack range and
+     * its saved return address (buf+0x14) inside the title image
+     * [g_xbox_image_lo, g_xbox_image_hi). On failure the longjmp is
+     * REFUSED: return 1 ("handled") so the generated code skips
+     * sub_002C1494 and luaD_throw falls through to its panic path --
+     * the game's own "no handler" route, which ends in KeBugCheck
+     * instead of a wild jump. On success the old fallback runs, now
+     * with a validated buf. A legitimate buf armed on a worker thread
+     * would be refused and logged; Lua runs on the main thread, and
+     * the refusal line names the buf so the next log discriminates. */
+    {
+        const char *guard = getenv("RECOMP_LONGJMP_GUARD");
+        if (!guard || atoi(guard) != 0) {
+            const uint32_t stack_lo = XBOX_STACK_BASE;
+            const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
+            uint32_t b_esp = 0, b_eip = 0;
+            int readable = (buf_va >= stack_lo && buf_va < stack_hi);
+            int ok = 0;
+            if (readable) {
+                b_esp = *(const uint32_t *)(mem + buf_va + 0x10);
+                b_eip = *(const uint32_t *)(mem + buf_va + 0x14);
+                ok = (b_esp >= stack_lo && b_esp < stack_hi &&
+                      (g_xbox_image_hi == 0 ||
+                       (b_eip >= g_xbox_image_lo && b_eip < g_xbox_image_hi)));
+            }
+            if (!ok) {
+                static volatile int s_lj_refuse_logged;
+                if (s_lj_refuse_logged < 5) {
+                    s_lj_refuse_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp\n",
+                        buf_va, value, readable, b_esp, b_eip);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    moh_lj_logf(
+                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp",
+                        buf_va, value, readable, b_esp, b_eip);
+#endif
+                }
+                return 1;
+            }
+        }
+    }
     /* Round 45: the silent bypass. The generated code calls the
      * game's own longjmp (sub_002C1494) when this function
      * returns 0, and that path restores esp from buf+0x10 with
@@ -2238,9 +2310,11 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
      * ends stuck in RtlUnwind via sub_002C1494 -> sub_002C016C.
      * Log the fallback (capped) so the next log proves whether
      * the longjmp that corrupts esp arrives with an unarmed
-     * buf. No guest memory is read here on purpose: buf_va is
-     * unvalidated and may itself be garbage. Diagnostic only;
-     * behavior unchanged. */
+     * buf. Round 48 validates the buf above (stack range + saved
+     * esp/eip) before reaching this fallback, so the guest longjmp
+     * below only runs on a validated buf while RECOMP_LONGJMP_GUARD
+     * is on; with the guard off (=0) the old unvalidated behavior
+     * returns exactly. */
     {
         static volatile int s_lj_noslot_logged;
         if (s_lj_noslot_logged < 5) {

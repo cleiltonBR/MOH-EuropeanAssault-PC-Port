@@ -6710,3 +6710,130 @@ per firing.
 2. If the freeze moves to a lookup from another 26E380 caller, the
    `[SAMPLE]` frameLR names it -- that caller is the next gate
    widening.
+
+## Round 48: unvalidated guest longjmp with a garbage buf -> SIGSEGV (07:58 log, build 47, 438 lines, CRASH)
+
+### What the 07:58 log proved about round 47: repair FIRED via 26DD90, game still stuck, then crashed
+
+- Round 47 PROVEN: the 26E380 repair fired twice with caller
+  `sub_0026DD90` -- "concatenate" (t~+144 s, sample frameLR
+  `sub_0026DD90+0x3A0`) and an unreadable string (t~+160 s, same
+  frameLR). It also fired twice via 26DDE0 ("attempt to " t~+136 s,
+  " a " t~+152 s). The loader advanced one constant per firing:
+  icall 15032 -> 15045 -> 15051 -> 15059 -> 15099. `game_frames`
+  stayed 3, `render_frames` frozen at 1186.
+- Old repairs re-proven on the way: 1D2AA0 null-head cut fired
+  (icall 14487 -> 14595), 1B9FC5 free() unblocked (icall ->
+  15032), allocator ~8 s.
+- CRASH: `FATAL NATIVE SIGNAL: B` (SIGSEGV, status 11, pid 11355)
+  in the previous session; the current session never started the
+  game (`moh-crash-previous.marker` present). This is the first
+  crash since the round-41/42 recursion SIGSEGV.
+
+### KeBugCheck proven a second time (same caller, panic path)
+
+- At t=+162.379 s the heartbeat shows `esp=0x00000028`,
+  `last_icall=0xFE0001D8` (slot 118), `blocked_caller=0x002BE455`,
+  `blocked_ord=95` -- the game called KeBugCheck(0) again, same
+  caller as the 05:30 log. The heap auditor at the same heartbeat
+  shows all 128 CRT bins corrupt (first seen t=+162.379 s).
+- Proven from generated code: the call is in `sub_002BE3A7`
+  (0x002BE3A7-0x002BE45B, recomp_0017.c:142667) -- an indirect call
+  through the KeBugCheck thunk slot 118 (`MEM32(0x2FE798)`), with
+  code = esi (0 here), reached when `MEM32(ebp+0xC) == esi` after
+  running two finalizer tables (0x355F10, 0x355F1C). It is the tail
+  of `luaD_throw`'s panic path (`sub_0026A530`, recomp_0016.c:22946):
+  when `L->errorJmp == NULL` there is no pcall handler, so the
+  throw falls through to an indirect call plus `sub_002BE46B` ->
+  finalizers -> KeBugCheck(0). The game throws a fatal Lua error
+  during chunk loading with no handler installed. The bridge
+  (`bridge_KeBugCheck`, kernel_bridge.c:2866) only prints and
+  returns 0, so the game thrashed on in a destroyed state. The
+  KeBugCheck halt stays queued: in the 05:30 log the game survived
+  KeBugCheck(0) and kept running ~1200 s, so halting is not
+  obviously free -- one variable at a time.
+
+### The crash: host stack overflow after an unvalidated guest longjmp
+
+- Last two log lines before FATAL:
+  `[LONGJMP] no slot for buf 0x206E6924 value=1` (before KeBugCheck)
+  and `[LONGJMP] no slot for buf 0x00006004 value=1` (after the
+  26DDE0 repair and calls #2/#3). Both bufs are garbage: 0x206E6924
+  is ASCII "$in " and 0x00006004 is a tiny address, neither a stack
+  address. With no setjmp slot, `recomp_guest_longjmp` returned 0
+  and the generated code called the game's own longjmp
+  (`sub_002C1494`), which restores esp/ebp/ebx/esi/edi from the buf
+  with no validation.
+- Proven from generated code (`sub_002C1494`, recomp_0017.c:154967):
+  the game's longjmp reads the SEH record at buf+0x18, calls
+  `RtlUnwind` (`sub_002C016C`) when it differs from fs:[0], checks
+  the "VC20" magic at buf+0x20, and indirect-calls through
+  `MEM32(buf+0x24)` (`RECOMP_ICALL_SAFE_AT`). With a garbage buf
+  every one of those reads is garbage and the indirect call goes
+  wild.
+- Crash report: `FATAL NATIVE SIGNAL: B fault_addr=0x763EB65FD0
+  fault_guest_va=0x11646FFD0 si_code=2` (SEGV_ACCERR),
+  `pc=0x798B51085C sp=0x763EB65FB0`. The fault address is 0x20 above
+  sp, and sp sits ~1 MB below the render thread's normal stack top
+  (~0x763EC5Bxxx in the samples) -- the host stack hit its guard
+  page: host stack overflow, same signature as rounds 41/42.
+  `fault_guest_va` is meaningless here (a host stack address minus
+  the guest base). Guest state at crash: `esp=0xFFFE37F0`,
+  `icall_count=0x42D3` (17107; ~2000 icalls after the last longjmp
+  line). `pc` is in libc (base 0x798B443000, offset 0xCD85C) -- the
+  faulting instruction is a libc function entered when the stack was
+  already exhausted (prologue push on the guard page), not guest
+  code. `host_bt` (shift +0x20 measured via `sub_001D2AA0` /
+  `sub_0026DDE0` / `sub_0026DD90` against the local .so):
+  `fatalSignalHandler` <- `mmioFaultHandler` (SIGSEGV dispatch:
+  NEG1 emulation declined -- the fault is not a -1 read -- then
+  MMIO check declined, then fatal) <- libc faulting frames <-
+  `recomp_icall_not_code_log` (an indirect call to a non-code
+  target) <- `sub_001F2CC5` (allocator) <- `sub_0029CB00` (SEH
+  setup). The exact recursion path after the garbage longjmp is not
+  provable from this log (no guest call stack), but the wild
+  indirect call plus the guard-page fault fit it.
+- NOT a round-47 regression: round 47 only widened the 26E380
+  repair gate, which fired correctly twice via 26DD90. The crash
+  came from the KeBugCheck + unvalidated-longjmp path, which the
+  47 change does not touch.
+
+### The fix (this round)
+
+Validate the no-slot longjmp fallback in `recomp_guest_longjmp`
+(`source/xboxrecomp-0.16.0/src/kernel/xbox_memory_layout.c`, same
+switch `RECOMP_LONGJMP_GUARD` as round 44, default 1; `=0`
+restores the old behavior exactly). A legitimate buf for these
+call sites is a `luaD_pcall` error-jmp buffer, which lives on the
+guest stack, so the buf itself must be inside the main guest stack
+`[XBOX_STACK_BASE, XBOX_STACK_BASE + XBOX_STACK_SIZE)` before it
+is read at all (a buf outside mapped memory must never be
+dereferenced here). The buf's saved esp (buf+0x10) must be in the
+same stack range and its saved return address (buf+0x14) inside
+the title image `[g_xbox_image_lo, g_xbox_image_hi)`. On failure
+the longjmp is REFUSED: return 1 ("handled") so the generated
+code skips `sub_002C1494` and `luaD_throw` falls through to its
+panic path -- the game's own "no handler" route, which ends in
+KeBugCheck instead of a wild jump. On success the old fallback
+runs, now with a validated buf. A legitimate buf armed on a worker
+thread would be refused and logged; Lua runs on the main thread,
+and the refusal line (`[LONGJMP] refusing garbage buf 0x...`) names
+the buf so the next log discriminates.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`); `.so`
+  contains the new `[LONGJMP] refusing garbage buf` string; only the
+  6 pre-existing warnings.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] refusing garbage buf 0x00006004 ... skipping guest
+   longjmp` (or a similar buf) around t~+160 s, then NO SIGSEGV:
+   icall passing 15109 and `game_frames` passing 3, or a clean
+   freeze after KeBugCheck instead of a crash.
+2. If the refusal fires for a legitimate buf (a worker-thread
+   longjmp), the buf value in the line says so -- that is the next
+   widening, not a reason to revert.
+
