@@ -6318,3 +6318,141 @@ the same re-formed node (`0x00F8007E`, hash 0x400F8 len 0
    spins, the new spin's location and targets are the next
    diagnosis (the sampler is blind while icall_count
    advances; a periodic sampler may be needed then).
+
+## Round 45 (2026-12-08 22:30 log, build 44, 1559 lines, ~856 s, NO crash)
+
+### What the log proved about round 44: REFUTED as implemented
+
+Zero `[LONGJMP]` lines in the whole log -- the round-44 guard
+never fired and never logged "ok" either. Yet the game ended
+in the same RtlUnwind spin as round 43:
+
+- The esp jump recurred: `0x00F7F34C` at t=+103.2 s ->
+  `0x6E6173FD` at t=+111.3 s (earlier than round 43's jump at
+  t=+263 s, same value +-4 -- deterministic heap garbage),
+  exactly as the game left free() (1B9FC5 cut: 2-node cycle
+  `[0x83911200 0x83913630]`, back-edge cut + register cut
+  `edi -> 0x8384F884` + live beat `mem#1 reg#1`) and entered
+  the loader (icall 14658 -> 15199 in the same 2 s).
+- Depth marks 16/32/48 appeared; the guard tripped 4x at cap
+  64 ~t=+615 s with the SAME trip entries as round 43
+  (`0x6E6150B9`, `0x6E615049`, `0x6E614E79`, `0x6E614E09`) --
+  the whole trajectory is deterministic.
+- Post-trip spin identical to round 43: esp frozen
+  `0x6D203DB1`, `blocked_caller=0x002C0184`,
+  `blocked_ord=312` (RtlUnwind), CS `0x00535740` depth 109593
+  frozen, `cs_enters=259843` / `cs_leaves=150250` frozen,
+  `icall_count` exploding to 190,027,644 by t=+855.6 s
+  (rejected icalls to `0x00F80090` / `0x00000000`),
+  `game_frames=3`, `render_frames=375` frozen. No `[SAMPLE]`
+  after the trips. 8x `[CS] RE-ENTRY` lines.
+- `[NEG1]` fired 5x (round 43: 4x). Zero `[APU-GUARD]` lines,
+  no FATAL/SIGSEGV/SIGABRT. The session ran 22:16:40 ->
+  22:30:58; the user stopped it (it did not crash).
+- Rounds 36/37/40 re-proven: free() self-cut + live beats,
+  allocator unblocking in ~8 s, null-head cut #1 (obj head ->
+  `0x00001008`).
+
+### The bypass (proven from generated code)
+
+`recomp_guest_longjmp` returns 0 when no setjmp slot matches
+`buf_va` -- SILENTLY. The generated code then calls the
+game's own longjmp `sub_002C1494`, which restores esp from
+`buf+0x10` directly in generated code (recomp_0017.c
+loc_002C14EE: `esp = MEM32(edx + 0x10); esp = esp + 4;`,
+then tail-jumps to the return address in `buf+0x14`) with NO
+validation and NO log. The round-44 claim that
+`recomp_guest_longjmp` is "the ONLY runtime path that loads
+esp from guest memory" was wrong in the operative sense: the
+guest longjmp is a second path, in generated code, and it is
+the one that runs whenever the slot lookup misses. The
+round-44 guard only covers the runtime path.
+
+The end state proves the fallback ran: the thread is stuck in
+RtlUnwind (ord 312) called from `sub_002C016C`
+(`blocked_caller=0x002C0184` is its return address), and
+`sub_002C1494` calls `sub_002C016C` (loc_002C14A6) to unwind
+the SEH chain whenever `buf+0x18 != fs:[0]`, before
+restoring the regs. `bridge_RtlUnwind` walks the SEH chain
+(max 64 frames, bounded/checked) and calls each handler via
+`recomp_lookup` -- the spin is the unwinder failing to walk
+the corrupt stack/chain, not the bridge looping.
+
+NOT proven from this log: WHY the slot missed (unarmed buf
+vs. armed-but-different buf vs. this session running the
+build-43 APK -- the session started 22:16:40, 5 min after CI
+green, and the log carries no build-44-only marker other
+than the `[LONGJMP]` lines themselves). The exact writer of
+the corrupt esp is still not proven; the `[1B9FC5]`
+register-cut value (`0x8384F884`) does NOT match the corrupt
+esp (`0x6E6173FD`), so the cut did not write esp directly.
+
+The 26DDE0 wrapper also propagates the corruption: its skip
+path sets esp = e+16 (still corrupt when e is corrupt) and
+its exit fix only repairs downward drift against e+16.
+
+### The fix (this round)
+
+1. Wrapper esp repair (`android/app/src/main/cpp/
+   native_entry.cpp`, `moh_26dde0_entry_hook`): an entry esp
+   outside the guest stack (`0x00780000..0x00F80000`, from
+   the log's memory-map line; a legitimate entry esp is
+   always inside it) means the caller's stack is corrupt.
+   Instead of running the loader on it -- which only
+   recurses, trips the guard, and spins in RtlUnwind --
+   restore esp to the last known-good stack top (the
+   post-call top of the most recent valid depth-0
+   entry/exit: call #1 entered `0x00F7F3F0` and exited
+   `0x00F7F3F4`, fixed to `0x00F7F400`) and SKIP the load
+   (`eax=0`, the same balanced skip the guard trip uses; all
+   four callers ignore eax). The caller chain then unwinds
+   via C returns -- which never touch the guest stack --
+   back to `luaD_pcall` with a sane esp. The exit fix is
+   made corruption-aware too: for a corrupt entry the target
+   is the last known-good top instead of e+16, so the unwind
+   does not re-corrupt the stack; for a valid entry the rule
+   is unchanged. Residual risk, stated plainly: the loader's
+   args were pushed onto the corrupt stack and are lost, so
+   the caller's esp-relative reads after the skip see stale
+   (but mapped) data from the previous top-level frame, and
+   one callee-saved register may come back stale from a POP
+   in an unwinding epilogue. That is bounded damage against
+   the proven alternative (an infinite RtlUnwind spin).
+   Gated on `RECOMP_26DDE0_ESP_REPAIR` (default 1); `=0`
+   disables just this repair (the guard and its trip stay).
+2. No-slot log (`source/xboxrecomp-0.16.0/src/kernel/
+   xbox_memory_layout.c`, `recomp_guest_longjmp`): the
+   no-slot return path now logs `[LONGJMP] no slot for buf
+   0x... value=... -- falling back to guest longjmp
+   (unvalidated)` (first 5). No guest memory is read there
+   on purpose: `buf_va` is unvalidated and may itself be
+   garbage. Diagnostic only; behavior unchanged.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains both new strings
+  (`[26DDE0] corrupt entry esp ...`,
+  `[LONGJMP] no slot for buf ...`); only the 6 pre-existing
+  warnings (format warnings in unrelated code, unused
+  `inflightCapped`, anonymous structs).
+- `heap_audit.c` unchanged this round, so the 113/113 suite
+  from round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26DDE0] corrupt entry esp 0x6E6173FD at depth 0 --
+   restoring last good top 0x00F7F400, skipping load` around
+   t=+110 s, then icall past 15199 and `game_frames` past 3,
+   with NO depth marks and NO guard trip (the loader is
+   skipped once, the chain unwinds to `luaD_pcall` with a
+   sane esp).
+2. If instead `[LONGJMP] no slot for buf 0x...` lines appear,
+   the longjmp arrived with an unarmed buf -- the `buf_va`
+   in the line identifies which setjmp/longjmp site it is
+   (compare with the 4 longjmp sites: luaD_throw `0x26A550`,
+   `0x23F599`, `0x245B7A`, `0x2467A8`) and the next step is
+   to find why that buf was never armed.
+3. If the repair fires and the game still spins, the new
+   spin's location and targets are the next diagnosis.

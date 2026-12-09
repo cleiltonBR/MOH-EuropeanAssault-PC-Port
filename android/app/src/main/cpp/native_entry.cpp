@@ -1541,9 +1541,105 @@ static unsigned moh_26dde0_guard_depth(void)
     return (unsigned)cap;
 }
 
+/* Round 45: corrupt-entry-esp repair.
+ *
+ * WHY (22:30 log, build 44, 1559 lines, ~856 s, NO crash): the
+ * round-44 longjmp guard NEVER fired -- zero [LONGJMP] lines --
+ * yet the guest esp still JUMPED 0x00F7F34C -> 0x6E6173FD
+ * between t=+103.2 s and t=+111.3 s (2 s earlier than the
+ * round-43 jump, same value +-4: deterministic heap garbage),
+ * exactly as the game left free() (1B9FC5 cut) and entered the
+ * loader. The loader then recursed from the corrupt base
+ * (depth marks 16/32/48, guard tripped 4x at cap 64 ~t=+615 s
+ * with the SAME trip entries as round 43: 0x6E6150B9,
+ * 0x6E615049, 0x6E614E79, 0x6E614E09) and fell into the SAME
+ * post-trip spin (esp frozen 0x6D203DB1, RtlUnwind ord 312
+ * caller 0x002C0184, CS 0x00535740 depth 109593 frozen,
+ * icall_count exploding to 190,027,644 by t=+855.6 s,
+ * game_frames=3). The longjmp theory as implemented in round
+ * 44 is therefore REFUTED: the guard validates only the
+ * runtime path (recomp_guest_longjmp), but the generated code
+ * falls back to the game's own longjmp (sub_002C1494) whenever
+ * no setjmp slot matches -- and that path restores esp from
+ * buf+0x10 in generated code with NO validation and NO log
+ * (recomp_0017.c: sub_002C1494 loc_002C14EE). The end-state
+ * proves the fallback ran: the thread is stuck inside
+ * RtlUnwind called from sub_002C016C (return address
+ * 0x002C0184), which sub_002C1494 calls to unwind the SEH
+ * chain before restoring the regs.
+ *
+ * THE REPAIR (this hook, the one place that runs on the render
+ * thread at every loader entry and already owns esp): an entry
+ * esp outside the guest stack (0x00780000..0x00F80000, from
+ * the log's memory-map line; a legitimate entry esp is always
+ * inside it) means the caller's stack is corrupt. Instead of
+ * running the loader on it -- which only recurses, trips the
+ * guard, and spins in RtlUnwind -- restore esp to the last
+ * known-good stack top (the post-call top of the most recent
+ * valid depth-0 entry/exit: call #1 entered 0x00F7F3F0 and
+ * exited 0x00F7F3F4, fixed to 0x00F7F400) and SKIP the load
+ * (eax=0, the same balanced skip the guard trip uses; all four
+ * callers ignore eax). The caller chain then unwinds via C
+ * returns -- which never touch the guest stack -- back to
+ * luaD_pcall with a sane esp, instead of recursing on garbage.
+ * Residual risk, stated plainly: the loader's args were pushed
+ * onto the corrupt stack and are lost, so the caller's
+ * esp-relative reads after the skip see stale (but mapped)
+ * data from the previous top-level frame, and one
+ * callee-saved register may come back stale from a POP in an
+ * unwinding epilogue. That is bounded damage against the
+ * proven alternative (an infinite RtlUnwind spin), and the
+ * next log shows whether the game advances or fails cleanly.
+ *
+ * The exit fix is made corruption-aware too: the old rule
+ * repaired only downward drift against the entry esp (e+16),
+ * so when the entry esp itself was corrupt, e+16 was still
+ * corrupt and the fix re-corrupted the stack on every unwind.
+ * For a corrupt entry the target is now the last known-good
+ * top. For a valid entry the rule is unchanged.
+ * Gated on RECOMP_26DDE0_ESP_REPAIR (default 1); =0 disables
+ * just this repair (the guard and its trip stay). */
+#define MOH_GUEST_STACK_LO 0x00780000u
+#define MOH_GUEST_STACK_HI 0x00F80000u
+static __thread uint32_t g_26dde0_last_good_top = 0;
+static unsigned g_26dde0_esp_repairs_logged = 0;
+
+static bool moh_guest_esp_in_stack(uint32_t esp)
+{
+    return esp >= MOH_GUEST_STACK_LO && esp <= MOH_GUEST_STACK_HI;
+}
+
+static bool moh_26dde0_esp_repair_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_26DDE0_ESP_REPAIR");
+        enabled = (!v || atoi(v) != 0) ? 1 : 0;
+    }
+    return enabled != 0;
+}
+
 extern "C" void moh_26dde0_entry_hook(void)
 {
     const uint32_t e = g_esp;
+    if (moh_26dde0_esp_repair_enabled() && !moh_guest_esp_in_stack(e)) {
+        if (g_26dde0_esp_repairs_logged < 4) {
+            ++g_26dde0_esp_repairs_logged;
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "[26DDE0] corrupt entry esp 0x%08X at depth %u"
+                     " -- restoring last good top 0x%08X, skipping load",
+                     e, g_26dde0_depth, g_26dde0_last_good_top);
+            appendRuntimeLog(line);
+        }
+        if (g_26dde0_last_good_top != 0 &&
+            moh_guest_esp_in_stack(g_26dde0_last_good_top)) {
+            g_esp = g_26dde0_last_good_top;
+            g_eax = 0;
+            return;
+        }
+        /* No known-good top yet: fall through unrepaired (logged). */
+    }
     const unsigned cap = moh_26dde0_guard_depth();
     if (cap > 0 && g_26dde0_depth >= cap) {
         if (g_26dde0_guard_trips_logged < 4) {
@@ -1559,6 +1655,10 @@ extern "C" void moh_26dde0_entry_hook(void)
         g_esp = e + 16u;
         return;
     }
+    /* Round 45: remember the stack top of a valid top-level entry
+     * (pre-call top = entry esp + 16: retaddr + 3 args). */
+    if (g_26dde0_depth == 0 && moh_guest_esp_in_stack(e))
+        g_26dde0_last_good_top = e + 16u;
     const uint32_t saveEbx = g_ebx, saveEsi = g_esi,
                    saveEdi = g_edi, saveEbp = g_ebp;
     ++g_26dde0_depth;
@@ -1576,10 +1676,21 @@ extern "C" void moh_26dde0_entry_hook(void)
     --g_26dde0_depth;
     const uint32_t exitEsp = g_esp;
     uint32_t espFixed = 0;
-    if (exitEsp < e + 16u) {
-        espFixed = (e + 16u) - exitEsp;
-        g_esp = e + 16u;
+    /* Round 45: corruption-aware exit fix (see the repair comment
+     * above). For a valid entry the target is unchanged (e+16);
+     * for a corrupt entry the target is the last known-good top,
+     * so the unwind does not re-corrupt the stack. */
+    uint32_t espTarget = e + 16u;
+    if (!moh_guest_esp_in_stack(e) &&
+        g_26dde0_last_good_top != 0 &&
+        moh_guest_esp_in_stack(g_26dde0_last_good_top))
+        espTarget = g_26dde0_last_good_top;
+    if (exitEsp < espTarget) {
+        espFixed = espTarget - exitEsp;
+        g_esp = espTarget;
     }
+    if (g_26dde0_depth == 0 && moh_guest_esp_in_stack(g_esp))
+        g_26dde0_last_good_top = g_esp;
     unsigned restored = 0;
     if (g_ebx != saveEbx) { g_ebx = saveEbx; ++restored; }
     if (g_esi != saveEsi) { g_esi = saveEsi; ++restored; }

@@ -2195,6 +2195,27 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
         longjmp(s_jmp[i].native, value ? (int)value : 1);
     }
+    /* Round 45: the silent bypass. The generated code calls the
+     * game's own longjmp (sub_002C1494) when this function
+     * returns 0, and that path restores esp from buf+0x10 with
+     * NO validation and NO log line -- which is exactly what
+     * the 22:30 log shows: zero [LONGJMP] lines, yet the thread
+     * ends stuck in RtlUnwind via sub_002C1494 -> sub_002C016C.
+     * Log the fallback (capped) so the next log proves whether
+     * the longjmp that corrupts esp arrives with an unarmed
+     * buf. No guest memory is read here on purpose: buf_va is
+     * unvalidated and may itself be garbage. Diagnostic only;
+     * behavior unchanged. */
+    {
+        static volatile int s_lj_noslot_logged;
+        if (s_lj_noslot_logged < 5) {
+            s_lj_noslot_logged++;
+            fprintf(stderr,
+                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
+                buf_va, value);
+            fflush(stderr);
+        }
+    }
     return 0;
 }
 
