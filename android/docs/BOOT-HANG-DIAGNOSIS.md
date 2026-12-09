@@ -7217,3 +7217,127 @@ re-measured.
    the gate conditions -- a different tag shape or a
    rebuilt codegen is the prime suspect, not the
    emulation itself.
+
+## Round 53: the round-50 fallback declines -- the most recent slot disagrees (15:01 log, build 52, 621 lines, NO crash)
+
+### What the 15:01 log proved
+
+- Build 52, 621 lines, ~354 s (game start 14:55:56, log pulled
+  15:01:21). **NO crash**: no crash marker, no FATAL, no
+  SIGSEGV/SIGABRT. The game halted via the round-49 KeBugCheck
+  halt at t~+164 s and stayed parked (blocked_caller 0x002BE455,
+  stack_ret 0x002BE474, frozen regs, icall_count climbing only
+  from the other threads).
+- **Round 52 NOT TESTED, NOT refuted**: zero `[TYPENAME]` lines
+  in the whole log. The `[TYPENAME]` heartbeat line is published
+  whenever the emulation counter changes, and dozens of heartbeats
+  ran after the throw -- so the typename-table fault never
+  happened in this session (the tag was valid this time, or the
+  error path did not read the table). The emulation still guards
+  the 14:27 fault shape.
+- **Round 50 reached the longjmp path for the first time, and
+  the fallback DECLINED**:
+  `[LONGJMP] fallback declined: live slot buf 0x00F7F464
+  disagrees with setjmp-time copy (bad buf 0x206E6924)`,
+  then the round-48 refusal and the KeBugCheck halt. The
+  errorJmp garbage is the same deterministic 0x206E6924 as the
+  07:58 / 09:21 / 09:49 logs.
+- Trajectory: allocator unblocked in ~8 s (icall 14016);
+  26E380 cut `"end"`/`"or"`; rehash ~60-84 s (20 slots zeroed);
+  `[26DDE0] call #1 espFix=+0`; 1B9FC5 self-cut + back-edge +
+  register cut + live beats; 1D2AA0 null-head cut; the same
+  error fragments interned as in round 49 (`"attempt to "`,
+  `"concatenate"`, `" a "`, then an unreadable typename
+  lookup) -- then the throw at icall 15120, game_frames=3,
+  render_frames=992 frozen. No 26DDE0 guard trip, no esp
+  repair fired in this session.
+
+### Diagnosis: why the decline cannot be fully explained yet
+
+- The decline line names only the bufs, not the five deltas,
+  so this log cannot prove whether the slot's frame was really
+  overwritten (garbage deltas) or the slot is stale
+  (small/structured deltas).
+- What IS proven from generated code + runtime code:
+  there are exactly 3 setjmp sites in the whole game
+  (`recomp_0015.c:75584, 93245` with the fixed global bufs
+  0x531D64/0x531DCC, and `recomp_0016.c:23017` in
+  `luaD_pcall`), so every stack-buf slot is a `luaD_pcall`
+  lj buffer -- the declined slot 0x00F7F464 is a pcall slot,
+  in the live ancestor region (stack 0x00780000..0x00F80000,
+  above the freeze esp 0x00F7F2A8, 0x74 above the loader
+  entry esp 0x00F7F3F0).
+- The slot list itself can hold stale entries: it is never
+  pruned when a pcall returns normally, and re-arming an
+  existing buf refreshes its copy in place without
+  reordering -- so the last list entry is the last DISTINCT
+  buf armed, not necessarily the innermost live pcall. The
+  round-50 fallback tried only that one entry.
+- On a clean path the buf and the copy DO agree (verified
+  from the generated code: the slot copy is captured at
+  `recomp_setjmp_slot` with g_esp = E0-0x58; the game's
+  setjmp `sub_002C1510` then writes buf esp = E0-0x5C, so
+  d_esp = +4; ebp/ebx/edi/esi are stored unchanged between
+  the two -- all within the 0x100 tolerance). A decline
+  therefore means a large disagreement, not an off-by-a-few
+  arithmetic error.
+
+### The fix (this round)
+
+- `recomp_longjmp_fallback_to_live_slot` now scans the slots
+  newest-to-oldest and takes the first one that is a live
+  ancestor frame AND agrees with its setjmp-time copy
+  (same two gates, same 0x100 tolerance, same
+  `RECOMP_LONGJMP_GUARD` switch, default 1). Global bufs
+  and dead frames are skipped silently. If no candidate
+  passes, it declines exactly as before (new line
+  `[LONGJMP] fallback declined: no live slot agreed with
+  setjmp-time copy (bad buf 0x...)`).
+- Each skipped candidate now logs its five deltas:
+  `[LONGJMP] fallback skip: slot buf 0x... disagrees with
+  setjmp-time copy (d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d
+  d_esi=%+d) (bad buf 0x...)` -- so the next log
+  discriminates a really overwritten frame (garbage deltas)
+  from a stale slot (small/structured deltas). The success
+  line is unchanged.
+- Safety: scanning costs nothing -- a slot is only jumped
+  to after passing the round-44 agreement gate, and jumping
+  to an outer pcall still delivers the error to a pcall
+  that should catch it (one level up) instead of the
+  KeBugCheck halt. The status write, reg restore from the
+  slot copy, and `s_jmp_used = i + 1` trim are unchanged.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains `fallback skip: slot buf` (2x) and
+  `no live slot agreed` (2x) plus the unchanged
+  `falling back to live pcall slot` (2x); only the 10
+  pre-existing warnings, none from the new code.
+- Scan logic verified off-device against the 15:01 values
+  (esp 0x00F7F2A8): the real log's single disagreeing slot
+  still declines; a disagreeing most-recent slot plus an
+  agreeing older slot picks the older one; the global bufs
+  are skipped silently; all-disagreeing declines; a dead
+  frame (buf <= esp) is skipped.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- falling back to live
+   pcall slot buf 0x... (status=2)` instead of the decline +
+   refusal + halt, and the game passing icall 15120 -- either
+   advancing (the pcall returns LUA_ERRRUN and the game
+   handles it or skips the bad chunk) or reaching the next
+   freeze/error, which the log will then name.
+2. If the decline reappears, it will now read
+   `[LONGJMP] fallback skip: slot buf 0x... disagrees ...
+   (d_esp=... d_ebp=... ...)` for each skipped candidate and
+   `[LONGJMP] fallback declined: no live slot agreed ...` --
+   the deltas say whether the frames are really overwritten
+   (garbage, e.g. 0x6E69xxxx) or the slots are stale (small
+   values), which decides the next round.
+3. The `[TYPENAME]` line is still expected on runs where the
+   14:27 fault shape recurs (garbage tag in the typename
+   load); its absence in a run where the tag is valid is
+   not a refutation.

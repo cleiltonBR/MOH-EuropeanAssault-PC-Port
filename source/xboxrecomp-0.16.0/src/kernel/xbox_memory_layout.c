@@ -2136,17 +2136,36 @@ static void moh_lj_logf(const char *fmt, ...)
  * copy (host TLS, corruption-proof), never from the guest buf.
  *
  * SAFETY: the fallback only runs for a garbage buf with no slot
- * (the round-48 refusal case). It declines -- returning to the
- * refusal/panic path, exactly as round 49 -- when: the buf is one
- * of the game's own fixed global jmp_bufs (0x531D64 / 0x531DCC,
- * the only other recomp_guest_longjmp call sites, recomp_0015.c),
- * which must never be redirected into a Lua pcall; no slot is
- * live; the newest slot's buf is not a live ancestor frame
- * (outside the stack range or not above the current esp); or the
- * slot's guest buf disagrees with its setjmp-time copy (round-44
- * validation, 0x100 tolerance), meaning the frame was overwritten.
- * Gated on the same RECOMP_LONGJMP_GUARD switch (default 1);
- * =0 restores the round-48 behavior exactly.
+ * (the round-48 refusal case). It scans the slots newest-to-
+ * oldest (round 53) and takes the first one that is a live
+ * ancestor frame and agrees with its setjmp-time copy; it
+ * declines -- returning to the refusal/panic path, exactly as
+ * round 49 -- when: the buf is one of the game's own fixed
+ * global jmp_bufs (0x531D64 / 0x531DCC, the only other
+ * recomp_guest_longjmp call sites, recomp_0015.c), which must
+ * never be redirected into a Lua pcall; no slot is live; or no
+ * live slot's guest buf agrees with its setjmp-time copy
+ * (round-44 validation, 0x100 tolerance), meaning every frame
+ * was overwritten. Gated on the same RECOMP_LONGJMP_GUARD switch
+ * (default 1); =0 restores the round-48 behavior exactly.
+ *
+ * Round 53 (15:01 log, build 52, NO crash): the throw reached
+ * the fallback, but the most recent slot (buf 0x00F7F464)
+ * disagreed with its setjmp-time copy, so the fallback declined
+ * and the game fell to refusal + KeBugCheck halt. The decline
+ * line named only the bufs, not the deltas, so that log cannot
+ * prove whether the frame was really overwritten or the slot is
+ * stale -- but the list itself can hold stale entries: it is
+ * never pruned when a pcall returns normally, and re-arming an
+ * existing buf refreshes its copy in place without reordering,
+ * so the last list entry is the last DISTINCT buf armed, not
+ * necessarily the innermost live pcall. Trying only that one
+ * entry throws away every older live slot. The scan costs
+ * nothing in safety: each candidate must pass the same two
+ * gates the single-candidate code used. Each skipped candidate
+ * now logs its five deltas, so the next log discriminates a
+ * really overwritten frame (garbage deltas) from a stale slot
+ * (small/structured deltas).
  *
  * Takes the fallback (longjmps, never returns) or declines
  * (returns normally). */
@@ -2169,48 +2188,78 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
         return;
     if (s_jmp_used <= 0)
         return;
-    i = s_jmp_used - 1;   /* most recent = innermost live pcall */
-    slot_buf = s_jmp[i].buf_va;
-
-    /* The slot must be a live ancestor frame: its buffer on the guest
-     * stack, above the current (deep) esp. */
-    if (slot_buf < stack_lo || slot_buf >= stack_hi || slot_buf <= g_esp)
-        return;
-
-    /* The guest buffer must still agree with the setjmp-time copy --
-     * same check as round 44. If the frame was overwritten, the slot
-     * is stale and jumping there would resume a dead frame. */
-    b_ebp = *(const uint32_t *)(mem + slot_buf + 0x00);
-    b_ebx = *(const uint32_t *)(mem + slot_buf + 0x04);
-    b_edi = *(const uint32_t *)(mem + slot_buf + 0x08);
-    b_esi = *(const uint32_t *)(mem + slot_buf + 0x0C);
-    b_esp = *(const uint32_t *)(mem + slot_buf + 0x10) + 4;
+    /* Round 53: scan newest-to-oldest for the first slot that is a
+     * live ancestor frame AND agrees with its setjmp-time copy
+     * (see the header comment above). Trying only the last list
+     * entry throws away every older live slot when that entry is
+     * stale or its frame was overwritten. */
+    i = -1;
+    slot_buf = 0;
     {
-        int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
-        int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
-        int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
-        int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
-        int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
-        if (d_esp < -0x100 || d_esp > 0x100 ||
-            d_ebp < -0x100 || d_ebp > 0x100 ||
-            d_ebx < -0x100 || d_ebx > 0x100 ||
-            d_edi < -0x100 || d_edi > 0x100 ||
-            d_esi < -0x100 || d_esi > 0x100) {
-            static volatile int s_lj_fb_bad_logged;
-            if (s_lj_fb_bad_logged < 5) {
-                s_lj_fb_bad_logged++;
-                fprintf(stderr,
-                    "[LONGJMP] fallback declined: live slot buf 0x%08X disagrees with setjmp-time copy (bad buf 0x%08X)\n",
-                    slot_buf, bad_buf);
-                fflush(stderr);
+        int j;
+        static volatile int s_lj_fb_skip_logged;
+        for (j = s_jmp_used - 1; j >= 0; j--) {
+            uint32_t cand = s_jmp[j].buf_va;
+            int32_t d_esp, d_ebp, d_ebx, d_edi, d_esi;
+            /* Live ancestor frame only; the two fixed global bufs
+             * (0x531D64/0x531DCC) and dead frames fail here,
+             * silently -- they are never Lua pcall slots. */
+            if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
+                continue;
+            b_ebp = *(const uint32_t *)(mem + cand + 0x00);
+            b_ebx = *(const uint32_t *)(mem + cand + 0x04);
+            b_edi = *(const uint32_t *)(mem + cand + 0x08);
+            b_esi = *(const uint32_t *)(mem + cand + 0x0C);
+            b_esp = *(const uint32_t *)(mem + cand + 0x10) + 4;
+            d_esp = (int32_t)(b_esp - (s_jmp[j].esp - 4));
+            d_ebp = (int32_t)(b_ebp - s_jmp[j].ebp);
+            d_ebx = (int32_t)(b_ebx - s_jmp[j].ebx);
+            d_edi = (int32_t)(b_edi - s_jmp[j].edi);
+            d_esi = (int32_t)(b_esi - s_jmp[j].esi);
+            if (d_esp < -0x100 || d_esp > 0x100 ||
+                d_ebp < -0x100 || d_ebp > 0x100 ||
+                d_ebx < -0x100 || d_ebx > 0x100 ||
+                d_edi < -0x100 || d_edi > 0x100 ||
+                d_esi < -0x100 || d_esi > 0x100) {
+                /* Log the deltas: the round-52 decline line named
+                 * only the bufs, which cannot discriminate a really
+                 * overwritten frame from a stale slot. */
+                if (s_lj_fb_skip_logged < 5) {
+                    s_lj_fb_skip_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] fallback skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                        "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) (bad buf 0x%08X)\n",
+                        cand, d_esp, d_ebp, d_ebx, d_edi, d_esi, bad_buf);
+                    fflush(stderr);
 #ifdef __ANDROID__
-                moh_lj_logf(
-                    "[LONGJMP] fallback declined: live slot buf 0x%08X disagrees with setjmp-time copy (bad buf 0x%08X)",
-                    slot_buf, bad_buf);
+                    moh_lj_logf(
+                        "[LONGJMP] fallback skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                        "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) (bad buf 0x%08X)",
+                        cand, d_esp, d_ebp, d_ebx, d_edi, d_esi, bad_buf);
 #endif
+                }
+                continue;
             }
-            return;
+            i = j;
+            slot_buf = cand;
+            break;
         }
+    }
+    if (i < 0) {
+        static volatile int s_lj_fb_none_logged;
+        if (s_lj_fb_none_logged < 5) {
+            s_lj_fb_none_logged++;
+            fprintf(stderr,
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X)\n",
+                bad_buf);
+            fflush(stderr);
+#ifdef __ANDROID__
+            moh_lj_logf(
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X)",
+                bad_buf);
+#endif
+        }
+        return;
     }
 
     /* luaD_throw's status write went to the corrupt errorJmp+0x44 and
