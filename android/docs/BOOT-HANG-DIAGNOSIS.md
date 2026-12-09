@@ -7341,3 +7341,171 @@ re-measured.
    14:27 fault shape recurs (garbage tag in the typename
    load); its absence in a run where the tag is valid is
    not a refutation.
+
+## Round 54: the live pcall's slot is missing -- the 32-slot list evicts it (15:47 log, build 53, 525 lines, NO crash)
+
+### What the 15:47 log proved about round 53: DECLINED AGAIN, now with deltas
+
+- Log `moh-android-log-20261209-154724_17_ixbn.zip`, generated
+  2026-12-09 15:47:24 -03; session started 15:43:35 (game start
+  tapped), build 53 by install sequence (CI #324 green 15:33 ->
+  session 15:43:35). 525 lines, t to +241.68 s, SEM crash (no
+  crash marker, no FATAL, no SIGSEGV/SIGABRT).
+- The fallback DECLINED again, now with the round-53 deltas
+  (lines 424-428):
+  `[LONGJMP] fallback skip: slot buf 0x00F7F464 disagrees with
+  setjmp-time copy (d_esp=-13719244 d_ebp=-13722941
+  d_ebx=+16275872 d_edi=-3 d_esi=+0) (bad buf 0x206E6924)`
+  `[LONGJMP] fallback declined: no live slot agreed with
+  setjmp-time copy (bad buf 0x206E6924)`
+  `[LONGJMP] refusing garbage buf 0x206E6924 value=1
+  (readable=0 esp=0x00000000 eip=0x00000000) -- skipping guest
+  longjmp`
+  `[KERNEL] *** KeBugCheck: code=0x00000000 ***` +
+  `[KERNEL] KeBugCheck halt: parking guest thread`
+- Exactly ONE skip line: the scan found only one live
+  candidate -- the same stale slot buf 0x00F7F464 as in round
+  53. The throw was at icall ~15085, game_frames=3,
+  render_frames=233 frozen; post-halt heartbeats show
+  esp=0x00F7F170, blocked_caller 0x001ED67C,
+  stack_ret 0x002BE474, icall climbing only from other
+  threads. Zero `[TYPENAME]` lines -- round 52 still NOT
+  tested, NOT refuted.
+- Old repairs re-proven on the way: allocator ~8 s, 26E380
+  cuts `"end"` / `"or"` (with one `[NEG1]` firing), rehash,
+  `[26DDE0] call #1 espFix=+0`, 1B9FC5 self-cut + back-edge +
+  register cut + live beats, 1D2AA0 null-head cut, the same
+  error fragments interned (`"attempt to "`, `"concatenate"`,
+  `" a "`, then unreadable typename).
+
+### Diagnosis: the stale slot is proven stale; the live pcall's buf is absent from the list
+
+- Delta decoding (from `recomp_longjmp_fallback_to_live_slot`):
+  `b_esp = MEM32(buf+0x10) + 4`, `d_esp = b_esp -
+  (copy.esp - 4)`; the other four are straight buf-minus-copy.
+  Assuming a fresh copy (E0 = 0x00F7F464 + 0x48 = 0x00F7F4AC;
+  copy.esp = 0x00F7F454, copy.ebp = 0x00F7F4A8): buf.esp =
+  0x00269D80 and buf.ebp = 0x00268F6B. Verified against
+  generated code: 0x00269D80 is exactly the entry of
+  `sub_00269D80` (37-byte fpo_leaf, `recomp_0016.c:21154`) -- a
+  function pointer, not a return address; 0x00268F6B is
+  exactly a pushed return address inside `sub_00268EA0`
+  (`PUSH32(esp, 0x00268F6Bu)` before the call to
+  `sub_00267F60`). A buf whose +0x00 holds a return address
+  and whose +0x10 holds a function pointer is NOT a jmp_buf
+  -- it is reused stack data. The slot is PROVEN stale: the
+  pcall that armed buf 0x00F7F464 has returned, and its stack
+  memory was reused by a later call chain through
+  `sub_00268EA0`. The small d_edi=-3 / d_esi=+0 do not prove
+  intactness -- the reusing path uses the same registers
+  (esi = L throughout the loader).
+- The live pcall's buf is ABSENT from the slot list, by
+  elimination: the scan gate uses the TRUE esp (`#define esp
+  g_esp` in `recomp_types.h:1364`, so `cand <= g_esp` is
+  judged against the real throw-time esp ~0x00F7F2A0); a live
+  pcall's buf (ebp-68 of an ancestor frame, ~0x00F7F3xx-
+  0x00F7F4xx) would pass the gate and produce a second skip
+  line or a success line -- neither happened. No trim
+  happened either: zero `[LONGJMP] ok/corrupt` lines, and
+  those ARE mirrored to the runtime log since round 46, so
+  no successful `recomp_guest_longjmp` ran and
+  `s_jmp_used = i + 1` never executed.
+- The ONLY remaining removal path in `recomp_setjmp_slot`
+  is the overflow branch: when the 32-slot list is full it
+  overwrote the deepest entry (`s_jmp_used = 31`). A nested
+  pcall that arms and returns normally therefore evicts the
+  still-live outer pcall's native jmp_buf. Supporting facts:
+  only 3 setjmp sites exist in the whole game (two global
+  bufs + `luaD_pcall`, `recomp_0016.c:23017`); the game
+  setjmp `sub_002C1510` is called ONLY from those sites, so
+  a live pcall frame's setjmp always registers its buf; and
+  the 26DDE0 wrapper logs only its first 4 calls yet shows
+  exactly `call #1` in this log -- the loader ran ONCE, no
+  26DDE0 recursion, no guard trip, so the evicting pcall is
+  elsewhere in the load path (the stale buf's E0 0x00F7F4AC
+  sits 188 bytes above the 26DDE0 entry esp 0x00F7F3F0, in
+  the caller region).
+- REFUTED fix direction (checked before implementing): an
+  ebp-chain walk to find the live pcall frame cannot resume
+  it. Resuming a pcall needs the NATIVE jmp_buf, which only
+  exists inside a slot (`longjmp(s_jmp[i].native, ...)`); a
+  walk-found buf with no slot has no host resume point, and
+  for a buf WITH a slot the round-53 scan already examines
+  it. The fix must be RETENTION (never lose the live slot),
+  not recovery. The walk's signatures were still verified
+  in generated code and are recorded here for reference:
+  game setjmp `sub_002C1510` (`recomp_0017.c:155085`)
+  writes buf+0x00 ebp, +0x04 ebx, +0x08 edi, +0x0C esi,
+  +0x10 esp, +0x14 return address (`MEM32(esp)` = 0x0026A598
+  for luaD_pcall), +0x18 FS base, +0x20 `0x56433230`
+  ("VC20"); clean-path relations are buf.ebp - buf = 0x44
+  and buf - buf.esp = 0x14.
+
+### The fix (this round)
+
+- `RECOMP_JMPBUF_SLOTS` 32 -> 256 in
+  `recomp_setjmp_slot` (`xbox_memory_layout.c`). A session
+  arms far fewer than 256 distinct bufs; only the render
+  thread arms guest setjmps.
+- Overflow policy: when full, evict the OLDEST provably-dead
+  slot instead of overwriting the deepest. Dead = buf inside
+  the stack range and at or below the current esp at arm
+  time (its frame has returned); the fixed global bufs
+  (0x531D64 / 0x531DCC) are outside the stack range, so this
+  test never evicts them. The tail is shifted down so the
+  new buf still lands at the top -- the fallback scans
+  newest-to-oldest and the last entry must stay the most
+  recently armed one. If no slot is provably dead, the old
+  overwrite-deepest behavior is kept as fallback. Both
+  branches log (first 4, stderr + runtime log):
+  `[LONGJMP] slot list full (256 slots): evicting dead slot
+  buf 0x... for new buf 0x...` /
+  `[LONGJMP] slot list full (256 slots): no dead slot,
+  overwriting deepest buf 0x... for new buf 0x...` -- so the
+  next log proves whether overflow happens at all.
+- The decline line now carries counts:
+  `[LONGJMP] fallback declined: no live slot agreed ...
+  (bad buf 0x...) (slots=%d live=%d)` -- list size and live
+  candidates examined, so the next log proves whether the
+  live pcall's slot is even present.
+- Switch: the fallback that consumes the slots is already
+  gated on `RECOMP_LONGJMP_GUARD` (default 1); =0 restores
+  the round-48 refusal exactly, so the retention fix is
+  inert with the guard off. No new switch: slot capacity is
+  infrastructure, and the policy only changes which slot is
+  dropped when full, preferring a provably-dead one.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains `slot list full` (4x: evict + overwrite,
+  fprintf + runtime mirror each) and the decline line with
+  `(slots=%d live=%d)`; only the 10 pre-existing warnings,
+  none from the new code.
+- Eviction logic verified off-device against a faithful
+  replica (8-slot table): full list with a dead slot evicts
+  the oldest dead one, keeps the global buf and live slots,
+  new buf lands at top; full list with no dead slot falls
+  back to overwrite-deepest; re-arm in place neither grows
+  nor reorders the list. All pass.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- falling back to live
+   pcall slot buf 0x... (status=2)` instead of the decline +
+   refusal + halt, and the game passing icall 15120 -- the
+   pcall returns LUA_ERRRUN and the game handles it or skips
+   the bad chunk, or it reaches the next freeze/error, which
+   the log will then name.
+2. If the decline reappears, it will now read
+   `(slots=%d live=%d)`: slots near 256 means the list is
+   still filling (overflow path engaged -- check for the
+   `slot list full` lines); live=1 with the same stale
+   0x00F7F464 means the live pcall's slot is STILL missing
+   and the eviction theory is wrong, which decides the next
+   round.
+3. The `[TYPENAME]` line is still expected on runs where the
+   14:27 fault shape recurs (garbage tag in the typename
+   load); its absence in a run where the tag is valid is
+   not a refutation.

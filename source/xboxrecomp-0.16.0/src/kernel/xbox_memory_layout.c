@@ -2034,7 +2034,14 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
  * Keyed by guest buffer address, per thread. Buffers nest, so jumping to an
  * outer one discards every inner entry -- those frames are gone.
  */
-#define RECOMP_JMPBUF_SLOTS 32
+/* Round 54: was 32. The 15:47 log (build 53) proves a live
+ * pcall's slot can be lost to the old overwrite-deepest
+ * overflow policy (see recomp_setjmp_slot); 256 distinct bufs
+ * is far above what a session arms, and the overflow path
+ * below now prefers to evict a provably-dead slot. Only the
+ * render thread arms guest setjmps, so the larger TLS array
+ * costs one copy per thread and nothing at runtime. */
+#define RECOMP_JMPBUF_SLOTS 256
 
 typedef struct {
     uint32_t buf_va;
@@ -2051,6 +2058,13 @@ typedef struct {
 static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
 static RECOMP_TLS int             s_jmp_used;
 
+#ifdef __ANDROID__
+/* Round 54: forward declaration -- moh_lj_logf is defined just
+ * below (round 46); recomp_setjmp_slot logs slot-list
+ * overflows through it so the lines reach moh-runtime.log. */
+static void moh_lj_logf(const char *fmt, ...);
+#endif
+
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
     int i;
@@ -2065,8 +2079,80 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
             s_jmp[i].esp = g_esp;
             return &s_jmp[i].native;
         }
-    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
-        s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS) {
+        /* Round 54: the list used to overwrite its deepest entry
+         * when full ("keep the deepest") -- and that entry can be
+         * a STILL-LIVE pcall. The 15:47 log (build 53) proves the
+         * live pcall's buf is missing from the list: exactly one
+         * live candidate, the stale slot 0x00F7F464, and no trim
+         * happened (zero [LONGJMP] ok/corrupt/success lines, and
+         * those are mirrored to the runtime log since round 46).
+         * The only other removal path in this function is the
+         * s_jmp_used = i + 1 trim on a successful longjmp, which
+         * never ran -- so the live buf was overwritten here, at
+         * index 31, by a nested pcall that armed and returned
+         * normally. Once evicted, the live pcall's native jmp_buf
+         * is unrecoverable: resuming it needs the host resume
+         * point only the slot holds (an ebp-chain walk cannot
+         * help -- it would find a buf with no slot to longjmp
+         * to, and for a buf WITH a slot the round-53 scan already
+         * examines it). So when full, evict the OLDEST
+         * provably-dead slot instead: a buf inside the stack
+         * range at or below the current esp belongs to a frame
+         * that has returned (the fixed global bufs 0x531D64 /
+         * 0x531DCC are outside the stack range, so this test
+         * never evicts them). Shift the tail down so the new buf
+         * still lands at the top -- the fallback scans
+         * newest-to-oldest and the last entry must stay the most
+         * recently armed one. If no slot is provably dead, keep
+         * the old overwrite-deepest behavior. Both branches log
+         * (first 4) so the next log proves whether overflow
+         * happens at all. */
+        int evict = -1;
+        int k;
+        for (k = 0; k < s_jmp_used; k++) {
+            uint32_t c = s_jmp[k].buf_va;
+            if (c >= XBOX_STACK_BASE &&
+                c < XBOX_STACK_BASE + XBOX_STACK_SIZE &&
+                c <= g_esp) {
+                evict = k;
+                break;
+            }
+        }
+        if (evict >= 0) {
+            static volatile int s_lj_evict_logged;
+            if (s_lj_evict_logged < 4) {
+                s_lj_evict_logged++;
+                fprintf(stderr,
+                    "[LONGJMP] slot list full (%d slots): evicting dead slot buf 0x%08X for new buf 0x%08X\n",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[evict].buf_va, buf_va);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] slot list full (%d slots): evicting dead slot buf 0x%08X for new buf 0x%08X",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[evict].buf_va, buf_va);
+#endif
+            }
+            for (k = evict; k + 1 < s_jmp_used; k++)
+                s_jmp[k] = s_jmp[k + 1];
+            s_jmp_used--;
+        } else {
+            static volatile int s_lj_overwrite_logged;
+            if (s_lj_overwrite_logged < 4) {
+                s_lj_overwrite_logged++;
+                fprintf(stderr,
+                    "[LONGJMP] slot list full (%d slots): no dead slot, overwriting deepest buf 0x%08X for new buf 0x%08X\n",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[s_jmp_used - 1].buf_va, buf_va);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] slot list full (%d slots): no dead slot, overwriting deepest buf 0x%08X for new buf 0x%08X",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[s_jmp_used - 1].buf_va, buf_va);
+#endif
+            }
+            s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+        }
+    }
     s_jmp[s_jmp_used].buf_va = buf_va;
     s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
     s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
@@ -2177,6 +2263,11 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
     const uint32_t stack_lo = XBOX_STACK_BASE;
     const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
     int i;
+    /* Round 54: how many slots the list held and how many
+     * candidates passed the live gate -- so the next log proves
+     * whether the list is full and whether the live pcall's
+     * slot is even present. */
+    int live_examined = 0;
     uint32_t slot_buf, status;
     uint32_t b_ebp, b_ebx, b_edi, b_esi, b_esp;
 
@@ -2206,6 +2297,7 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
              * silently -- they are never Lua pcall slots. */
             if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
                 continue;
+            live_examined++;
             b_ebp = *(const uint32_t *)(mem + cand + 0x00);
             b_ebx = *(const uint32_t *)(mem + cand + 0x04);
             b_edi = *(const uint32_t *)(mem + cand + 0x08);
@@ -2250,13 +2342,13 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
         if (s_lj_fb_none_logged < 5) {
             s_lj_fb_none_logged++;
             fprintf(stderr,
-                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X)\n",
-                bad_buf);
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X) (slots=%d live=%d)\n",
+                bad_buf, s_jmp_used, live_examined);
             fflush(stderr);
 #ifdef __ANDROID__
             moh_lj_logf(
-                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X)",
-                bad_buf);
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X) (slots=%d live=%d)",
+                bad_buf, s_jmp_used, live_examined);
 #endif
         }
         return;
