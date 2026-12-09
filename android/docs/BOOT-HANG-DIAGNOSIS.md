@@ -7509,3 +7509,188 @@ re-measured.
    14:27 fault shape recurs (garbage tag in the typename
    load); its absence in a run where the tag is valid is
    not a refutation.
+
+## Round 55: the -1 poison reaches a STORE -- the rehash re-link faults one instruction past the NEG1 load fix (17:56 log, build 54, 289 lines, CRASH)
+
+### What the 17:56 log proved: a NEW -1 manifestation, before any longjmp
+
+- Log `moh-android-log-20261209-175639_23_6022.zip`, generated
+  2026-12-09 17:56:39 -03. The crash is in the PREVIOUS session
+  (`moh-crash-previous.marker` present; current session, 8
+  lines, never started the game). Previous session started
+  17:55:25, game start tapped 17:55:45, build 54 by install
+  sequence (CI #325 green 16:32 -> session 17:55:25; the log
+  carries no build marker, same caveat as rounds 53/54).
+  289 lines, game ran ~62 s, then FATAL.
+- Trajectory (all old repairs re-proven on the way):
+  allocator freeze at icall 2804, unblocked in ~8 s to 13946
+  (game_frames 0 -> 3); heap repair (25 fixes, 13 bins);
+  26E380 cuts `"end"` (14020 -> 14074) and `"or"`
+  (14074 -> 14109); rehash freeze at 14109, sampler naming
+  `sub_0026E2E0+0x1100` (insert, right after the call to
+  rehash `sub_0026E240`); rehash repair zeroed 20 bucket
+  slots + cursor cut (`rehash cursor 0x00F8007E self-loop
+  (garbage) -- memory cut, retrying each beat (new bucket
+  27)`); then the crash, ~1 s after the repair lines.
+- Crash: `FATAL NATIVE SIGNAL: B` (SIGSEGV),
+  `fault_addr=0x7627505000 fault_guest_va=0x100000000
+  si_code=2` (SEGV_ACCERR), `pc=0x7641E36470 sp=0x763A8D7830
+  lr=0x7641E36438`, `guest_x86{eax=0xFFFFFFFF ecx=0x0 edx=0x0
+  ebx=0xF85A10 esi=0xF800AE edi=0x3F esp=0xF7F39C
+  icall_count=0x371D}` (14109). `render_frames=594`
+  frozen, `game_frames=3`.
+- Zero `[LONGJMP]`, zero `[TYPENAME]`, zero `KeBugCheck`,
+  zero `[NEG1]` in the whole log. The game NEVER reached
+  `luaD_throw`: it died at icall 14109 in rehash, before the
+  Lua loader phase (~15000). Rounds 52/53/54 are NOT
+  exercised and NOT refuted -- this is NOT a round-54
+  regression. (The 15:47 session's `[NEG1]` firing shows the
+  load path works; this session simply never reached a
+  longjmp.)
+
+### Diagnosis: pc resolves (with the measured +0x20 shift) to the rehash re-link STORE
+
+- Device `.so` base 0x764130A000 (from the `[SAMPLE]` lines,
+  which print it). Shift measured on THIS log, four ways,
+  all +0x20, same value as rounds 51/52: frameLR
+  `sub_00270B60+0x42C` (file offset 0xB2D6EC) vs local
+  0xB2D2A0+0x42C; frameLR `sub_0026E2E0+0x1100` (0xB96D8C)
+  vs local 0xB95C6C+0x1100; frameLR `sub_001C57D0+0xC7C`
+  (0x231A120) vs local 0x2319484+0xC7C; GOT "was" value
+  for `sub_0026DDE0` (0x7641E171C8 -> offset 0xB0D1C8) vs
+  local 0xB0D1A8. (Lesson re-learned the hard way: hand
+  subtraction of 0x7641E36470 - 0x764130A000 first gave
+  0xB0C470 -- wrong; python gives 0xB2C470. Never do
+  hex subtraction by hand for crash PCs again; the first
+  wrong value pointed at `sub_00267BD0` and wasted a full
+  round of reasoning before the correction.)
+- Corrected resolution (device offset - 0x20, return
+  addresses - 1, per the handler's own comment):
+  pc 0x7641E36470 -> local 0xB2C450 ->
+  `sub_0026E240` (rehash), `recomp_0016.c:34154`,
+  `MEM32(eax) = ebp`. Host backtrace, innermost first:
+  `sub_0026E240` (34154) <- `sub_0026E2E0` (34307, insert,
+  right after the call to rehash) <- `sub_0026E380`
+  (34434, lookup) <- `sub_00270B60` (42167) <-
+  `sub_002687B0` (16983) <- `sub_0026A570` (23033,
+  `luaD_pcall` -- the game IS inside the protected call)
+  <- `sub_00268A70` (17354). The chain is coherent:
+  lookup misses -> insert -> rehash.
+- The faulting instruction is a STORE:
+  `str w9, [x13, x14]` at local 0xB2C450
+  (`recomp_0016.c:34154`, the re-link in the rehash inner
+  loop `loc_0026E290`). Crash registers confirm it:
+  x13 = 0xFFFFFFFF (guest eax, the node pointer) and
+  x14 = 0x7527505000 (guest base), so the effective
+  address is base + 0xFFFFFFFF = 0x7627504FFF; the 4-byte
+  store spans 0x7627504FFF..0x7627505002 and faults at the
+  first unmapped byte, 0x7627505000 -- exactly si_addr.
+- The same iteration's preceding LOAD was already emulated:
+  `loc_0026E290` runs `ecx = MEM32(eax + 8)` (34147, VA
+  0x7 -- low page, no fault), then `edx = MEM32(eax)`
+  (34148, `ldr w8, [x8, x9]`, VA 0xFFFFFFFF -- MUST fault),
+  then `ebp = MEM32(esi + ecx * 4)` (34153), then the
+  store (34154). eax is not written between the load and
+  the store, so the load executed with eax == 0xFFFFFFFF
+  and faulted -- and execution still reached the store.
+  The only way past that load is the round-34 NEG1
+  emulation (plain LDR, rel == 0x100000000 -> 0, pc+4).
+  The counter increment is invisible in the log because
+  the heartbeat only publishes it on the next 2 s beat
+  and the process died <2 s later -- zero `[NEG1]` lines
+  does NOT prove the handler never fired (same lesson as
+  round 44's withdrawn refutation, now in the other
+  direction).
+- The -1 itself: the rehash chain-walk's `eax` is a node
+  pointer taken from a bucket slot (`eax = MEM32(edx +
+  ecx * 4)`, 34140-ish) or from the previous node's next
+  field (`eax = edx`, 34156). One of those words holds
+  0xFFFFFFFF -- a chain link poisoned by the same garbage
+  writer as every other -1 in this hunt (exact writer
+  still unproven). The heartbeat rehash repair zeroes
+  bucket slots holding 0x00F8007E/0x00F811A0/0x00F8006C,
+  but the poison here lives in a chain LINK (`next`
+  field), not in a bucket slot, so the slot-zeroing never
+  sees it.
+- Why NEG1 declined: the round-34 gate only accepted
+  LOADs ("never emulate a store"). The faulting
+  instruction is a store, so `moh_neg1_read_emulated`
+  returned false before reaching the decoder -- even
+  though the decoder (`mmio_emulate_a64`) already handles
+  stores (it calls `neg1_write_never` and advances pc).
+  The game died one instruction past the fix.
+
+### The fix (this round)
+
+- `moh_neg1_read_emulated` (`native_entry.cpp`, same
+  switch `RECOMP_NEG1_READ_ZERO`, default 1; `=0` now
+  restores the crash for both loads and stores): the gate
+  accepts integer loads AND stores at the -1 boundary
+  (rel == 0x100000000 only). Single load/store class
+  (op 7): opc 0 = store, 1/2/3 = loads; pair class
+  (op 5): L==0 = store pair, L==1 = load pair, modes
+  1..3. FP/SIMD (V==1) stays declined, as before;
+  anything the decoder does not understand (atomics,
+  PRFM, unprivileged forms) still falls through to
+  `xbox_PosixMmioFault` / the crash report exactly as
+  before. A store is emulated as a no-op skip: the
+  decoder calls `neg1_write_never` and advances pc by 4.
+- Safety argument (same as round 34's, extended): no
+  legitimate guest access can span the top of the 4 GB
+  window -- only a poisoned -1-ish pointer can -- so the
+  destination address does not exist and discarding the
+  value is safe. After the skip, the rehash writes the
+  poisoned node into the new bucket slot
+  (`MEM32(esi + ecx * 4) = eax`, 34155, a store to a
+  VALID address) and takes `eax = edx` (= 0, from the
+  emulated load), exiting the chain walk; a later lookup
+  on that bucket reads the -1 head and the load path
+  emulates it as 0 ("not found" -> insert). The game
+  does not loop: the emulated edx == 0 ends the walk.
+- Diagnostics: stores are counted separately as
+  `g_neg1_writes_skipped` (loads keep
+  `g_neg1_reads_emulated`), published by the heartbeat
+  as `[NEG1] guest -1 write skipped as no-op (N total)`,
+  mirroring the read line. The heartbeat comment now
+  records that zero `[NEG1]` lines do not prove the
+  handler never fired -- the counter is only published
+  on the next beat.
+
+### Verification
+
+- Gate logic verified off-device in python against the
+  observed encodings: the rehash store
+  `str w9, [x13, x14]` = 0xB82E69A9 accepts as store;
+  the rehash load `ldr w8, [x8, x9]` = 0xB8696908 and
+  the round-34 load `ldr w8, [x8, w9, uxtw]` =
+  0xB8694908 accept as loads; ADD and BL decline; LDP/STP
+  pairs accept (load/store respectively).
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains `guest -1 write skipped as no-op` (1x)
+  and `guest -1 read emulated as 0` (1x) and `slot list
+  full` (4x); only pre-existing warnings, none from the
+  new code. `git diff origin/android-port-playable` for
+  `native_entry.cpp` is exactly this round's change
+  (98 insertions, 13 deletions).
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[NEG1] guest -1 write skipped as no-op (1 total)` --
+   and possibly `[NEG1] guest -1 read emulated as 0`
+   on the same beat -- with icall advancing past 14109
+   through the rehash, instead of the SIGSEGV at
+   `sub_0026E240+0x8D4`. The rehash completing is the
+   fix working; the game then reaches 1B9FC5 / 1D2AA0 /
+   the Lua loader as in earlier runs.
+2. If the crash reappears at the same pc with a store
+   instruction, the gate/decoder declined a store form
+   (atomic, unprivileged, FP) -- the next log's pc and
+   the instruction encoding will name it.
+3. The `[LONGJMP]` fallback line is still expected only
+   once the game reaches `luaD_throw` (~icall 15085+);
+   this round's crash was before that, so its absence
+   here proves nothing about rounds 50/53/54.
+4. The `[TYPENAME]` line is still expected on runs where
+   the 14:27 fault shape recurs; its absence in a run
+   where the tag is valid is not a refutation.

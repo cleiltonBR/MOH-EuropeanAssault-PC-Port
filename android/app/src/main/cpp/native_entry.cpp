@@ -280,8 +280,20 @@ uint32_t* g_hb_edi = nullptr;
  * moh_neg1_read_emulated, near mmioFaultHandler); the count is
  * published to the heartbeat log so the next log proves it fired.
  * The switch cache is populated at handler install: getenv is not
- * async-signal-safe, so the handler only ever reads the cache. */
+ * async-signal-safe, so the handler only ever reads the cache.
+ * Round 55: the same boundary fault can arrive on a STORE (the
+ * 17:56 log's SIGSEGV in the 26E240 rehash re-link,
+ * `MEM32(eax) = ebp` with eax == 0xFFFFFFFF -- the load half of
+ * the same iteration was already emulated invisibly, and the
+ * store half then faulted and died because stores were declined).
+ * A store at this exact boundary is now skipped as a no-op (the
+ * decoder's neg1_write_never); g_neg1_writes_skipped counts it,
+ * published by the heartbeat as the [NEG1] write line. No
+ * legitimate guest access can span the top of the 4 GB window,
+ * so the destination address is poisoned and the value is
+ * discarded safely -- the node being re-linked does not exist. */
 static volatile sig_atomic_t g_neg1_reads_emulated = 0;
+static volatile sig_atomic_t g_neg1_writes_skipped = 0;
 static int g_neg1_read_zero_enabled = -1;  /* -1 = uninitialized, default on */
 
 static void moh_neg1_read_zero_init(void)
@@ -2058,6 +2070,29 @@ void heartbeatThreadMain() {
                     char nline[128];
                     snprintf(nline, sizeof(nline),
                              "[NEG1] guest -1 read emulated as 0 (%d total)",
+                             n);
+                    appendRuntimeLog(nline);
+                }
+            }
+        }
+        /* Round 55: publish skipped -1 writes (fault-handler
+         * recoveries). The counter only moves when the handler
+         * skips a boundary-spanning store as a no-op; a rising
+         * count with advancing icall_count is the fix working.
+         * Note the counter is only published on the next
+         * heartbeat beat (2 s): the 17:56 log's crash came
+         * <2 s after its (invisible) load emulation, so zero
+         * [NEG1] lines in a log does not prove the handler
+         * never fired -- only that no beat ran after it did. */
+        {
+            static int neg1WriteLogged = -1;
+            const int n = (int)g_neg1_writes_skipped;
+            if (n != neg1WriteLogged) {
+                neg1WriteLogged = n;
+                if (n > 0) {
+                    char nline[128];
+                    snprintf(nline, sizeof(nline),
+                             "[NEG1] guest -1 write skipped as no-op (%d total)",
                              n);
                     appendRuntimeLog(nline);
                 }
@@ -5788,7 +5823,23 @@ void installCrashDiagnostics() {
  * hand-rolled.
  *
  * RECOMP_NEG1_READ_ZERO=0 disables it (the -1 load crashes as
- * before, for A/B). */
+ * before, for A/B).
+ *
+ * Round 55: the same boundary fault can arrive on a STORE, and
+ * the load-only gate let the game die one instruction past the
+ * fix -- the 17:56 log's SIGSEGV at fault_guest_va=0x100000000
+ * in the 26E240 rehash re-link (`MEM32(eax) = ebp`,
+ * recomp_0016.c:34154, eax == 0xFFFFFFFF). The same iteration's
+ * preceding load `edx = MEM32(eax)` (34148) was emulated as 0
+ * by this path -- program order proves it, since execution
+ * reached the store -- but the counter is only published on the
+ * next heartbeat beat and the process died <2 s later, so the
+ * log shows zero [NEG1] lines. moh_neg1_read_emulated now
+ * accepts integer stores too (op 7 opc 0, op 5 L==0); the
+ * decoder skips them as a no-op (neg1_write_never) and advances
+ * pc, counted separately as g_neg1_writes_skipped. FP/SIMD
+ * stays declined; RECOMP_NEG1_READ_ZERO=0 now restores the
+ * crash for both loads and stores. */
 static uint64_t neg1_read_zero(void*, uint32_t, int) { return 0; }
 static void neg1_write_never(void*, uint32_t, uint64_t, int) {}
 
@@ -5804,29 +5855,63 @@ static bool moh_neg1_read_emulated(void* rawContext, uintptr_t fault)
     ucontext_t* uc = static_cast<ucontext_t*>(rawContext);
     if (!uc)
         return false;
-    /* The faulting instruction must be a LOAD (never emulate a
-     * store). Single load/store-register class (op 7): opc 1/2/3
-     * are loads, opc 0 a store. Pair class (op 5): L==1 is a load
-     * pair. FP/SIMD (V==1) is declined. This mirrors the
-     * decoder's own classification (mmio_decode_a64.h) but only
-     * gates direction; the decoder itself does the emulation. */
+    /* Round 34: the faulting instruction must be a LOAD (never
+     * emulate a store). Single load/store-register class (op 7):
+     * opc 1/2/3 are loads, opc 0 a store. Pair class (op 5): L==1
+     * is a load pair. FP/SIMD (V==1) is declined. This mirrors
+     * the decoder's own classification (mmio_decode_a64.h) but
+     * only gates direction; the decoder itself does the emulation.
+     * Round 55: STORES are now emulated too -- as a no-op skip
+     * (the decoder calls neg1_write_never and advances pc).
+     * WHY: the 17:56 log's previous session died with SIGSEGV
+     * (SEGV_ACCERR, fault_guest_va=0x100000000) at pc
+     * sub_0026E240+0x8D4 (device file offset 0xB2C470; local
+     * 0xB2C450 after the measured +0x20 shift), i.e.
+     * recomp_0016.c:34154 in the string-table rehash, the
+     * re-link `MEM32(eax) = ebp` -- a STORE
+     * (str w9, [x13, x14], x13 = guest eax = 0xFFFFFFFF,
+     * x14 = guest base). The same iteration's preceding LOAD
+     * `edx = MEM32(eax)` (recomp_0016.c:34148, ldr w8, [x8, x9])
+     * faults at the same boundary and WAS emulated as 0 -- the
+     * thread reached the store, which program order proves --
+     * but the counter is only published on the next heartbeat
+     * beat and the process died <2 s later, so the log shows
+     * zero [NEG1] lines. The store half then faulted and the
+     * old load-only gate declined it, so the game died one
+     * instruction past the fix. The safety argument is the
+     * same as for loads: only a poisoned -1-ish pointer can
+     * make an access span the top of the 4 GB window, so the
+     * destination does not exist and discarding the value is
+     * safe. The rehash then writes the poisoned node into the
+     * new bucket slot and takes eax = edx = 0, exiting the
+     * chain walk; a later lookup on that bucket hits the same
+     * -1 and is emulated as 0 (not found) by the load path.
+     * FP/SIMD (V==1) stays declined, as before; anything the
+     * decoder does not understand (atomics, PRFM, unprivileged
+     * forms) still falls through to the crash report. */
     const uint32_t insn = *(const uint32_t*)(uintptr_t)uc->uc_mcontext.pc;
     const uint32_t op = (insn >> 27) & 7u;
     const uint32_t isV = (insn >> 26) & 1u;
-    bool isLoad = false;
+    bool isAccess = false;
+    bool isStore = false;
     if (op == 7u && !isV) {
         const uint32_t opc = (insn >> 22) & 3u;
-        isLoad = (opc == 1u || opc == 2u || opc == 3u);
+        isAccess = true; /* opc 0 = store, 1/2/3 = loads */
+        isStore = (opc == 0u);
     } else if (op == 5u && !isV) {
         const uint32_t mode = (insn >> 23) & 7u;
         const uint32_t isL = (insn >> 22) & 1u;
-        isLoad = (mode >= 1u && mode <= 3u && isL == 1u);
+        isAccess = (mode >= 1u && mode <= 3u);
+        isStore = (isL == 0u);
     }
-    if (!isLoad)
+    if (!isAccess)
         return false;
     if (!mmio_emulate_a64(uc, 0, nullptr, neg1_read_zero, neg1_write_never))
         return false;
-    ++g_neg1_reads_emulated;
+    if (isStore)
+        ++g_neg1_writes_skipped;
+    else
+        ++g_neg1_reads_emulated;
     return true;
 }
 
