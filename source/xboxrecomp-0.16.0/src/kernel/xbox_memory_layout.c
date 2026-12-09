@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <stdarg.h> /* round 46: moh_lj_logf varargs */
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -2073,6 +2074,27 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
     return &s_jmp[s_jmp_used++].native;
 }
 
+#ifdef __ANDROID__
+/* Round 46: [LONGJMP] diagnostics must reach moh-runtime.log.
+ * The three log sites below used fprintf(stderr) only, and
+ * stderr/logcat is not in the ZIP Cleilton shares -- so the
+ * 22:30 and 05:30 logs showed zero [LONGJMP] lines whether or
+ * not the guard ran, and the round-44 "refutation" (zero lines
+ * => guard never fired) was unfounded. Mirror every [LONGJMP]
+ * line to the runtime log via moh_android_log (native_entry.cpp).
+ * Diagnostic only; no guest state is touched. */
+extern void moh_android_log(const char *message);
+static void moh_lj_logf(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    moh_android_log(buf);
+}
+#endif
+
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
 {
     const uint8_t *mem = (const uint8_t *)g_memory_offset;
@@ -2162,6 +2184,14 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
                             s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
                             s_jmp[i].edi, s_jmp[i].esi);
                         fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
+                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs",
+                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
+                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
+                            s_jmp[i].edi, s_jmp[i].esi);
+#endif
                     }
                 } else if (s_lj_logged < 5) {
                     s_lj_logged++;
@@ -2169,6 +2199,11 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
                         "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
                         buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
                     fflush(stderr);
+#ifdef __ANDROID__
+                    moh_lj_logf(
+                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X",
+                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
+#endif
                 }
             }
         }
@@ -2214,6 +2249,11 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
                 "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
                 buf_va, value);
             fflush(stderr);
+#ifdef __ANDROID__
+            moh_lj_logf(
+                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)",
+                buf_va, value);
+#endif
         }
     }
     return 0;

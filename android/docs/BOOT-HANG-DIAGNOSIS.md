@@ -6456,3 +6456,144 @@ its exit fix only repairs downward drift against e+16.
    to find why that buf was never armed.
 3. If the repair fires and the game still spins, the new
    spin's location and targets are the next diagnosis.
+
+## Round 46 (2026-12-09 05:30 log, build 45, 1769 lines, ~1384 s, NO crash)
+
+### What the log proved about round 45: repair FIRED, game still stuck
+
+- `[26DDE0] corrupt entry esp 0x6E617429 at depth 1 --
+  restoring last good top 0x00F7F42C, skipping load` (line
+  367, t=+150 s). After it, the heartbeat showed esp back in
+  range (`0x00F7F370`, icall 15109) and the game continued.
+- But the recursion re-formed: depth marks 16/32/48
+  appeared and the guard tripped 4x at cap 64 (entries
+  `0x00F7D03C`/`0x00F7CFCC`/`0x00F7CDFC`/`0x00F7CD8C`,
+  t=+642 s). Skipping one load does not break the cyclic
+  chunk -- the loader re-requests the cyclic constant.
+- New final state, different from rounds 43/44: after the
+  trips, icall exploded 21376 -> 300400 in ~2 s; CS enters
+  2794 -> 105422, leaves 2792 -> 61789 (imbalance ~43,631);
+  8x `[CS] RE-ENTRY` lines (capped at 8 in code, so 8 lines
+  != 8 re-entries); a second corrupt-entry repair fired
+  (esp `0x0077FE7C`, just below the stack bottom
+  `0x00780000` -- the stack had walked down ~8 MB).
+- Heartbeat t=+644.287: esp=`0xFFFFFFFC` (-4), icall frozen
+  at 300400. t=+646.287: esp=`0xFFFFFD20` (-736), icall
+  frozen at 300431, last_icall=`0xFE0001D8` (thunk slot 118
+  = ord 95 = KeBugCheck), blocked_caller=`0x002BE455`,
+  CS `0x00535740` depth 43636, holder_tid=1003 = waiter_tid
+  (self). For the remaining ~738 s: icall frozen 300431,
+  `game_frames=3`, `render_frames=1426` frozen, esp frozen
+  `0xFFFFFD20`, render thread spinning in Lua table/index
+  helpers `sub_0026FCE0`/`sub_0026FD60` (via `sub_0026BF20`,
+  calling `sub_0026FB90` -- 0x18-stride table walks whose end
+  pointer never matches) with `[NEG1]` firing ~80-90 per
+  heartbeat (13,862 total), no more icalls.
+
+### KeBugCheck proven (halt deferred)
+
+Ordinal 95 is KeBugCheck (`kernel_bridge.c:2859`). The
+disassembly (`text.asm`) shows at `0x002BE44E` `push esi`
+(esi=0) and `0x002BE44F` `call dword ptr [0x2fe798]`
+(xbox_KeBugCheck), return address `0x002BE455` -- exactly
+the heartbeat's blocked_caller. The game called
+KeBugCheck(0). `sub_002BE3A7` is the game's fatal-error /
+cleanup handler (SEH prolog `sub_002C090C`, handler-table
+walks, KeBugCheck(0), SEH epilogue `sub_002C0947`).
+`bridge_KeBugCheck` only prints to stderr and returns 0
+(`g_eax = 0`) instead of halting -- its own comment admits
+returning 0 is wrong ("stop pretending the call
+succeeded") but the code still returns. After the return
+the game spins in the destroyed state. The halt (log to
+the runtime log + stop the guest like `HalReturnToFirmware`
+does) is DELIBERATELY deferred to a later round, to keep
+this round to one variable so the next log cleanly tests
+the esp fix.
+
+### Correction: [LONGJMP] lines are invisible in the shared log
+
+All three `[LONGJMP]` sites are `fprintf(stderr)` only,
+and the codebase's own convention (`kernel_bridge.c:590-
+593`, `native_entry.cpp:6451`) is explicit: stderr/logcat
+is NOT shared by the user -- lines the next device log
+must contain go through `moh_android_log` ( ->
+`appendRuntimeLog` -> `moh-runtime.log`). Proof: the
+`[KERNEL] *** KeBugCheck` stderr line is absent from the
+file although KeBugCheck definitely ran (last_icall=ord
+95). Therefore the round-44 "refutation" (zero `[LONGJMP]`
+lines in the 22:30 log => the guard never fired) proves
+nothing -- the longjmp guard may have fired and repaired
+invisibly. The longjmp question is still open. The
+round-45 doc section above still says "Zero `[LONGJMP]`
+lines in the whole log -- the round-44 guard never fired";
+that sentence is superseded by this correction.
+
+### The bug (proven): the 26DDE0 wrapper's e+16 is wrong
+
+All four call sites of `sub_0026DDE0` (in `sub_00267C40`
+x2, `sub_0026E0B0`, `sub_002706B0`) push 3 args + retaddr
+(16 bytes) and do `esp += 0xC` after the call; the real
+`sub_0026DDE0` epilogue pops only the retaddr (`esp += 4;
+return;` -- cdecl, caller cleans args). The hook's
+guard-trip skip set `g_esp = e + 16` (popping retaddr AND
+args) and then the caller ALSO popped the args (+12) -- so
+every hooked return left esp 12 bytes too high and the
+caller's POPs/ret read stale slots; every 26DDE0 call
+through the hook corrupted the caller's callee-saved
+registers (esi/edi/ebp restored from wrong slots). The
+round-42 comment's claim that e+16 is "the balanced
+return" (based on "prologue -0x18, epilogue +0x28, net
++0x10") is wrong. Device proof: call #1's own log line,
+`entry=0x00F7F3F0 exit=0x00F7F3F4 espFix=+12` -- the real
+fn returned esp=e+4; the hook "fixed" it to e+16. The +16
+rule is correct ONLY for the stdcall wrappers (1D0EA0
+`ret 12` -> +16, 2DDEB0 `ret 4` -> +8), whose callers pop
+nothing -- 26DDE0 is cdecl. The depth counter needs no
+fix (trips correctly leave depth unchanged; unwinds
+decrement it normally). The exit bookkeeping must record
+e+16 (the pre-call esp = stack position after a clean
+top-level call), not g_esp (which is e+4 after the fix).
+
+### The fix (this round)
+
+1. Wrapper esp arithmetic (`android/app/src/main/cpp/
+   native_entry.cpp`, `moh_26dde0_entry_hook`): skip e+16
+   -> e+4 (and log text "esp+16" -> "esp+4"), exit-fix
+   target e+16 -> e+4, exit bookkeeping `g_esp` -> `e+16`
+   (with the in-stack check on e+16). The corrupt-entry
+   restore target stays `last_good_top` unchanged -- no
+   single exact value exists because the four callers have
+   different epilogues, and the round-45 value proved
+   workable at depth 1. No new switch: the existing
+   `RECOMP_26DDE0_GUARD` / `RECOMP_26DDE0_ESP_REPAIR`
+   switches cover it.
+2. Diagnostics only (`source/xboxrecomp-0.16.0/src/kernel/
+   xbox_memory_layout.c`, `recomp_guest_longjmp`): the three
+   `[LONGJMP]` sites (ok/corrupt/no-slot) now mirror to
+   `moh_android_log` via a new `moh_lj_logf` helper (extern
+   under `#ifdef __ANDROID__`, following the
+   `moh_bridge_logf` pattern in `kernel_bridge.c`), so the
+   next log actually shows whether longjmps fire. No guest
+   state is touched.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains the new strings (`[26DDE0] ... esp+4`;
+  each `[LONGJMP]` string twice -- stderr + runtime log);
+  only the 6 pre-existing warnings.
+- `heap_audit.c` unchanged this round, so the 113/113 suite
+  from round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26DDE0] call #1 ... espFix=+0` (healthy normal
+   return), depth marks 16/32/48, guard trips with `esp+4`,
+   icall passing 15199 and `game_frames` passing 3, NO
+   `[26DDE0] depth` marks if the loader unwinds cleanly.
+2. Any `[LONGJMP] ...` lines (now visible) showing whether
+   a longjmp fired (ok / corrupt / no-slot, with buf_va).
+3. If the game still spins after the trips, the new spin's
+   location and targets are the next diagnosis (KeBugCheck
+   halt is the queued follow-up).

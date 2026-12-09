@@ -1481,11 +1481,17 @@ static bool moh_2e4780_hook_install(void)
  * layouts differ per build, so no GOT address is hardcoded).
  * Legitimate Lua chunk nesting is at most a few dozen levels.
  * When it trips, the wrapper SKIPS the load and returns
- * g_eax=0 with g_esp advanced by 16 -- the balanced return for
- * a 3-arg callee (3 args + retaddr), verified by
- * prologue/epilogue arithmetic (prologue -0x18, epilogue +0x28,
- * net +0x10), the same rule as the 2DDEB0 wrapper's +8 for 1
- * arg. The return value is dead: all four callers ignore eax
+ * g_eax=0 with g_esp advanced by 4 -- the balanced return for
+ * this callee: its own epilogue is a plain `ret` (it pops the
+ * retaddr only, recomp_0016.c: `esp += 4; return;`) and all
+ * four callers pop the 3 args themselves (`esp += 0xC` right
+ * after the call). Round 46 corrects the round-42 value of
+ * +16, which double-popped the args: the +16 came from a
+ * misread of the prologue/epilogue arithmetic, and it is NOT
+ * the rule of the 1-arg stdcall wrappers (1D0EA0 `ret 12` ->
+ * +16, 2DDEB0 `ret 4` -> +8), whose callers pop nothing --
+ * 26DDE0 is cdecl, its callers pop the args. The return value
+ * is dead: all four callers ignore eax
  * after the call (sub_00267C40/267C70/26E0B0 clean up without
  * reading it; sub_002706B0 pushes it to sub_002705A0, which
  * never reads that stack slot -- verified by grep). The skipped
@@ -1495,7 +1501,8 @@ static bool moh_2e4780_hook_install(void)
  * surviving the load is strictly better than the guaranteed
  * SIGSEGV. Like the 2E4780 wrapper, the normal path also
  * saves/restores the callee-saved guest registers and forces
- * esp back to entry+16 if below it.
+ * esp back to entry+4 if below it (round 46: entry+16 was
+ * the same +12 error as the skip).
  * Gated on RECOMP_26DDE0_GUARD (default 1): =0 skips the
  * install. The cap is RECOMP_26DDE0_GUARD_DEPTH (default 64;
  * =0 disables the trip, hook still logs).
@@ -1592,11 +1599,14 @@ static unsigned moh_26dde0_guard_depth(void)
  * next log shows whether the game advances or fails cleanly.
  *
  * The exit fix is made corruption-aware too: the old rule
- * repaired only downward drift against the entry esp (e+16),
- * so when the entry esp itself was corrupt, e+16 was still
- * corrupt and the fix re-corrupted the stack on every unwind.
+ * repaired only downward drift against the entry esp (e+4
+ * after the round-46 correction; the round-45 text said e+16,
+ * the same error as the skip), so when the entry esp itself
+ * was corrupt, the target was still corrupt and the fix
+ * re-corrupted the stack on every unwind.
  * For a corrupt entry the target is now the last known-good
- * top. For a valid entry the rule is unchanged.
+ * top. For a valid entry the rule is unchanged apart from the
+ * corrected target.
  * Gated on RECOMP_26DDE0_ESP_REPAIR (default 1); =0 disables
  * just this repair (the guard and its trip stay). */
 #define MOH_GUEST_STACK_LO 0x00780000u
@@ -1647,12 +1657,12 @@ extern "C" void moh_26dde0_entry_hook(void)
             char line[256];
             snprintf(line, sizeof(line),
                      "[26DDE0] recursion guard: depth %u (cap %u)"
-                     " entry=0x%08X -- skipping load, eax=0 esp+16",
+                     " entry=0x%08X -- skipping load, eax=0 esp+4",
                      g_26dde0_depth, cap, e);
             appendRuntimeLog(line);
         }
         g_eax = 0;
-        g_esp = e + 16u;
+        g_esp = e + 4u;
         return;
     }
     /* Round 45: remember the stack top of a valid top-level entry
@@ -1680,7 +1690,7 @@ extern "C" void moh_26dde0_entry_hook(void)
      * above). For a valid entry the target is unchanged (e+16);
      * for a corrupt entry the target is the last known-good top,
      * so the unwind does not re-corrupt the stack. */
-    uint32_t espTarget = e + 16u;
+    uint32_t espTarget = e + 4u;
     if (!moh_guest_esp_in_stack(e) &&
         g_26dde0_last_good_top != 0 &&
         moh_guest_esp_in_stack(g_26dde0_last_good_top))
@@ -1689,8 +1699,14 @@ extern "C" void moh_26dde0_entry_hook(void)
         espFixed = espTarget - exitEsp;
         g_esp = espTarget;
     }
-    if (g_26dde0_depth == 0 && moh_guest_esp_in_stack(g_esp))
-        g_26dde0_last_good_top = g_esp;
+    /* Round 46: the top is the pre-call esp (e+16) -- the stack
+     * position after a clean top-level call completes, once the
+     * caller has popped the 3 args. Record e+16, not g_esp:
+     * with the corrected exit target g_esp here is e+4 (retaddr
+     * popped, args still on the stack), 12 bytes into the args
+     * area, and restoring to it would re-corrupt the stack. */
+    if (g_26dde0_depth == 0 && moh_guest_esp_in_stack(e + 16u))
+        g_26dde0_last_good_top = e + 16u;
     unsigned restored = 0;
     if (g_ebx != saveEbx) { g_ebx = saveEbx; ++restored; }
     if (g_esi != saveEsi) { g_esi = saveEsi; ++restored; }
