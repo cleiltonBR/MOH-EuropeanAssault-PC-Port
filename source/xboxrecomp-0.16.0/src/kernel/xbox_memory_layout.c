@@ -2038,6 +2038,13 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
 typedef struct {
     uint32_t buf_va;
     jmp_buf  native;
+    /* Round 44: clean copy of the callee-saved registers + esp as they
+     * were when this buffer was armed by setjmp. The guest CRT writes
+     * the same values into the buffer itself (buf+0x00 ebp, +0x04 ebx,
+     * +0x08 edi, +0x0C esi, +0x10 esp), so on an intact buffer the two
+     * copies agree; the slot copy lives in host TLS, where the game's
+     * heap corruption cannot reach it. See recomp_guest_longjmp. */
+    uint32_t ebx, edi, esi, ebp, esp;
 } recomp_jmp_slot;
 
 static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
@@ -2048,11 +2055,21 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
     int i;
 
     for (i = 0; i < s_jmp_used; i++)
-        if (s_jmp[i].buf_va == buf_va)
-            return &s_jmp[i].native;      /* the same buffer, re-armed */
+        if (s_jmp[i].buf_va == buf_va) {
+            /* The same buffer, re-armed: refresh the clean register
+             * copy -- the buffer is setjmp'd again at a new stack
+             * depth, and a later longjmp must restore THIS setjmp. */
+            s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
+            s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
+            s_jmp[i].esp = g_esp;
+            return &s_jmp[i].native;
+        }
     if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
         s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
     s_jmp[s_jmp_used].buf_va = buf_va;
+    s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
+    s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
+    s_jmp[s_jmp_used].esp = g_esp;
     return &s_jmp[s_jmp_used++].native;
 }
 
@@ -2068,16 +2085,112 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         /* The callee-saved registers and the stack, exactly as the CRT's
          * longjmp restores them: esp is the setjmp-time esp plus the return
          * address that setjmp's own ret would have popped. */
-        g_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
-        g_edi = *(const uint32_t *)(mem + buf_va + 0x08);
-        g_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
-        g_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
+        uint32_t b_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
+        uint32_t b_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
+        uint32_t b_edi = *(const uint32_t *)(mem + buf_va + 0x08);
+        uint32_t b_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
+        uint32_t b_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
 
-        /* ebp is a C local in every translated function, and a local modified
-         * after setjmp is indeterminate once longjmp lands. Hand the resumed
-         * frame its saved value back through the globals it already reads. */
-        g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
-        g_ebp     = g_seh_ebp;
+        /* Round 44: validate the buffer against the setjmp-time slot
+         * copy and repair a corrupt one.
+         *
+         * WHY (21:45 log, build 43, NO crash): the render thread's
+         * guest esp JUMPED 0x00F7F34C -> 0x6E6173F9 between t=+263 s
+         * and t=+265 s -- a discontinuity, not a descent -- exactly
+         * when the game left free() (1B9FC5 cut) and entered the Lua
+         * chunk loader. It then descended ~0x90 per 26E380 repair
+         * firing (one loader-recursion level each) to 0x6E6150B9 at
+         * the depth-64 guard trips (t=+770 s), and later to
+         * 0x6D203DB1 in the post-trip icall spin. The recursion
+         * guard (round 43) tripped correctly and prevented the
+         * round-42 SIGSEGV, but the game never recovered: after
+         * the trips it fell into RtlUnwind (ord 312, caller
+         * 0x002C0184) and then a ~800k/s spin of REJECTED icalls
+         * to 0x00F80090 / 0x00000000, game_frames=3 to the end
+         * (t=+2056 s). A corrupt esp makes every return/unwind
+         * land in garbage, so capping the depth could not help.
+         *
+         * The ONLY runtime path that loads esp from guest memory
+         * is this function (buf+0x10); every other g_esp writer
+         * sets a stack top or adjusts by bytes. And the loader is
+         * exactly where Lua throws: sub_0026A530 is luaD_throw
+         * (reads L->errorJmp at L+0x50, longjmps to errorJmp+4)
+         * and sub_0026A570 is luaD_pcall (installs the error jmp
+         * at ebp-72, setjmps a buffer at ebp-68, then indirect-
+         * calls the protected function through [ebp+0xC]). The
+         * jmp_buf lives in guest memory (on the stack / in the
+         * lua_State), so the same heap corruption that re-forms
+         * the 0x00F8007E string-table cycle can overwrite its
+         * saved esp -- and a longjmp then resumes the game on a
+         * garbage stack. The buf's saved esp in this log would
+         * have been 0x6E6173F5 (restored esp 0x6E6173F9).
+         *
+         * THE CHECK: the buffer's esp must equal the slot's
+         * setjmp-time esp minus 4 (the two pushes between arming
+         * and the CRT setjmp writing the buffer); the other regs
+         * must be identical (PUSH/CALL touch none of them).
+         * Tolerance 0x100 covers any off-by-a-push in that
+         * arithmetic; the observed corruption differs by
+         * ~0x6E69xxxx. On mismatch, restore ALL FIVE regs from
+         * the slot (the true setjmp-time state) and log it.
+         * On an intact buffer this is byte-identical to the old
+         * code. Gated on RECOMP_LONGJMP_GUARD (default 1); =0
+         * restores the old behavior exactly. */
+        int use_slot = 0;
+        {
+            const char *guard = getenv("RECOMP_LONGJMP_GUARD");
+            if (!guard || atoi(guard) != 0) {
+                int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
+                int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
+                int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
+                int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
+                int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
+                static volatile int s_lj_logged;
+                static volatile int s_lj_bad_logged;
+                if ((d_esp < -0x100 || d_esp > 0x100 ||
+                     d_ebp < -0x100 || d_ebp > 0x100 ||
+                     d_ebx < -0x100 || d_ebx > 0x100 ||
+                     d_edi < -0x100 || d_edi > 0x100 ||
+                     d_esi < -0x100 || d_esi > 0x100)) {
+                    use_slot = 1;
+                    if (s_lj_bad_logged < 40) {
+                        s_lj_bad_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
+                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs\n",
+                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
+                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
+                            s_jmp[i].edi, s_jmp[i].esi);
+                        fflush(stderr);
+                    }
+                } else if (s_lj_logged < 5) {
+                    s_lj_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
+                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
+                    fflush(stderr);
+                }
+            }
+        }
+        if (use_slot) {
+            g_ebx = s_jmp[i].ebx;
+            g_edi = s_jmp[i].edi;
+            g_esi = s_jmp[i].esi;
+            g_esp = s_jmp[i].esp - 4;
+            g_seh_ebp = s_jmp[i].ebp;
+            g_ebp     = g_seh_ebp;
+        } else {
+            g_ebx = b_ebx;
+            g_edi = b_edi;
+            g_esi = b_esi;
+            g_esp = b_esp;
+
+            /* ebp is a C local in every translated function, and a local modified
+             * after setjmp is indeterminate once longjmp lands. Hand the resumed
+             * frame its saved value back through the globals it already reads. */
+            g_seh_ebp = b_ebp;
+            g_ebp     = g_seh_ebp;
+        }
 
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
         longjmp(s_jmp[i].native, value ? (int)value : 1);

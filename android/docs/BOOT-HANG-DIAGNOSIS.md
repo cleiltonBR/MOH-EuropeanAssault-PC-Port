@@ -6126,3 +6126,195 @@ moved on.
    the next step is a second hook point (2706B0/2708D0) or a
    host-sp-based trip -- do not just lower the cap again
    without evidence.
+
+## Round 44 (2026-12-08 21:45 log, build 43, 2594 lines, ~2056 s, NO crash)
+
+### What the log proved about round 43
+
+The round-43 prediction came TRUE. The depth marks appeared
+(`[26DDE0] depth 16/32/48`) and the guard TRIPPED 4 times at
+depth 64 (cap 64), lines 1297-1300, ~t=+770 s:
+
+```
+[26DDE0] recursion guard: depth 64 (cap 64) entry=0x6E6150B9 -- skipping load, eax=0 esp+16
+[26DDE0] recursion guard: depth 64 (cap 64) entry=0x6E615049 -- skipping load, eax=0 esp+16
+[26DDE0] recursion guard: depth 64 (cap 64) entry=0x6E614E79 -- skipping load, eax=0 esp+16
+[26DDE0] recursion guard: depth 64 (cap 64) entry=0x6E614E09 -- skipping load, eax=0 esp+16
+```
+
+NO SIGSEGV in 2056 s -- the guard prevented the round-42 crash.
+The depth model is confirmed. Round 43 is PROVEN as a guard.
+
+### What the log proved about the game
+
+The game did NOT advance past the loader. After the 4 trips it
+fell into a NEW spin state that lasted to the end of the session
+(t=+2056 s): `game_frames=3`, `render_frames` frozen at 9312,
+`vblank` climbing, `game_vb=0`. The new state, precisely:
+
+- `icall_count` explodes at ~800k/s: 21784 at t=+769.5 s,
+  393049 at t=+771.6, 1171824 at t=+773.6, 1,053,054,435 at
+  t=+2055.9. `last_icall` alternates `0x00F80090` /
+  `0x00000000`; the icall ring is `0x00F80090,0,0x00F80090,0`.
+  Per `RECOMP_ICALL_SAFE_AT`, an icall whose target fails
+  `RECOMP_ICALL_IS_CODE` is rejected but still recorded and
+  counted -- so the growth is ~800k/s REJECTED icall attempts
+  to targets `0x00F80090` (the string-table node 0x00F8007E
+  +0x12) and `0x00000000`.
+- Guest `esp` stuck at `0x6D203DB1` (frozen); `eax` alternates
+  `0x00F80090` / 0; `ecx` alternates `0x214B4744` /
+  `0x2BE47400` / 0; `edx=1`.
+- `cs_enters=259974` / `cs_leaves=150381` FROZEN from t=+773.6
+  on; `blocked_caller=0x002C0184`, `blocked_cs=0x00535740`,
+  `blocked_ord=312`, `blocked_slot=119`, `holder_tid=1003`,
+  `depth=109593` (frozen). Ordinal 312 is `RtlUnwind`.
+- 8x `[CS] RE-ENTRY cs=0x00535740 owner is this thread 1003
+  but TryEnter failed -- proceeding on the slot record`
+  immediately after the 4 guard trips (9 total in the log).
+  Between t=+771.6 and t=+773.6, `cs_enters` jumped +120466
+  and `cs_leaves` +69081, then both froze.
+- No `[SAMPLE]` lines after the trips: the freeze detector
+  needs a frozen icall count to sample, and icall_count
+  advances, so the post-trip location has no sampler
+  confirmation. Heartbeat `stack_ret` is all zeros after
+  t=+773.6 (ebp is outside the guest stack, the EBP-chain
+  walk breaks immediately).
+- No `[NEG1]`-free run: `[NEG1]` fired 4 times in this log
+  (lines 250, 647, 693, 905) -- the first ever observed firing
+  of the round-34 -1 emulation. Zero `[APU-GUARD]` lines, no
+  FATAL/SIGSEGV/SIGABRT. The session ran 21:13:49 -> 21:45:10;
+  the user stopped it (it did not crash).
+
+### The root cause: the guest esp was already corrupt before the guard tripped
+
+Heartbeat esp timeline: normal `0x00F7F998`-`0x00F7F330`
+through t=+257.2 (icall 14659), then a JUMP to `0x6E6173F9`
+by t=+265.3 (icall 15151) -- a discontinuity, not a descent.
+After that it descends steadily ~0x90 per ~8 s (one recursion
+level per `[26E380]` repair firing) to `0x6E61510D` at t=+769.5.
+The 4 trip `entry=` values (0x6E6150B9, 0x6E615049,
+0x6E614E79, 0x6E614E09) are guest esp at entry, descending
+~0x170/0x1D0 per trip.
+
+What happened between t=+263.2 and t=+265.3: the `[1B9FC5]`
+repair fired (2-node cycle `[0x83911200 0x83913630]`, back-edge
+cut + register cut + live beat), free() unblocked, and the game
+did a burst of ~492 icalls in ~2 s -- leaving free(), through
+the allocator (`blocked_caller=0x001F343F`, ord 294), into the
+Lua loader. The render thread already held CS `0x00535740`
+(`Threads: holds=0x00535740,0x81000050`) before the jump.
+
+The ONLY runtime path that loads esp from guest memory is
+`recomp_guest_longjmp` (`xbox_memory_layout.c`: `g_esp =
+*(buf_va+0x10) + 4`); every other `g_esp` writer sets a stack
+top or adjusts by bytes. And the loader is exactly where Lua
+throws: the generated code proves `sub_0026A530` is
+`luaD_throw` (reads `L->errorJmp` at `L+0x50`, longjmps to
+`errorJmp+4`) and `sub_0026A570` is `luaD_pcall` (installs the
+error jmp at `ebp-72`, setjmps a buffer at `ebp-68`, then
+indirect-calls the protected function through `[ebp+0xC]` via
+`RECOMP_ICALL_SAFE_AT`). The jmp_buf lives in guest memory
+(on the stack / in the lua_State), so the same heap corruption
+that re-forms the `0x00F8007E` string-table cycle can overwrite
+its saved esp -- and a longjmp then resumes the game on a
+garbage stack. The buf's saved esp in this log would have been
+`0x6E6173F5` (restored esp `0x6E6173F9`).
+
+Consequence chain: corrupt esp -> the loader recurses with
+frames pushed at a garbage esp (host sp descends ~227 KB over
+the loader phase, ~3.5 KB/level, depth marks 16/32/48) ->
+guard trips at 64 (correct, no SIGSEGV) -> the skipped loads
+return eax=0, the error propagates, the game unwinds
+(`RtlUnwind`, ord 312, via `sub_002C016C`'s helper calling the
+`RtlUnwind` import stub `sub_002C9552`, recomp_0018.c:35001)
+-> the unwinder cannot walk the corrupt stack, the SEH chain
+is broken, and the thread falls into a tight loop repeatedly
+invoking an indirect call through a corrupt pointer
+(`luaD_pcall`'s `[ebp+0xC]` / `luaD_throw`'s panic-path
+`[ecx+0x28]`), each attempt rejected by
+`RECOMP_ICALL_SAFE_AT` (PUSH retaddr, reject, esp+4: net esp
+change 0, hence esp frozen at `0x6D203DB1`), ~800k/s, no CS
+activity, no progress. `bridge_RtlUnwind` itself walks the SEH
+chain at fs:[0] (max 64 frames, bounded/checked) and calls each
+handler via `recomp_lookup` -- direct host calls, not icalls,
+so the spin is in guest code, not in the bridge.
+
+The guard treated the symptom (recursion depth) but not the
+disease (corrupt esp). With esp corrupt, no depth cap can
+recover the loader. The round-43 prediction's fallback
+condition (marks never appear + spin with no trip) did NOT
+occur -- the marks appeared and the guard tripped -- so the
+next step is this longjmp repair, not a second hook point or
+a lower cap.
+
+### The fix (this round)
+
+`recomp_guest_longjmp` now validates the jmp_buf against a
+clean copy and repairs a corrupt one
+(`source/xboxrecomp-0.16.0/src/kernel/xbox_memory_layout.c`):
+
+1. `recomp_jmp_slot` gains `ebx, edi, esi, ebp, esp`, recorded
+   from the globals in `recomp_setjmp_slot` on both the re-arm
+   and the new-slot paths. The slot copy lives in host TLS,
+   where the game's heap corruption cannot reach it.
+2. `recomp_guest_longjmp` compares the buf's five regs with
+   the slot copy: the buf's esp must equal the slot's esp
+   minus 4 (the two pushes between arming and the CRT setjmp
+   writing the buffer); the other regs must be identical
+   (PUSH/CALL touch none of them). Tolerance 0x100 covers any
+   off-by-a-push in that arithmetic; the observed corruption
+   differs by ~0x6E69xxxx. On mismatch it restores ALL FIVE
+   regs from the slot (the true setjmp-time state) and logs
+   `[LONGJMP] corrupt jmp_buf 0x...: buf esp=... ... slot
+   esp=... -- restoring setjmp-time regs` (first 40).
+   Intact buffers log `[LONGJMP] buf 0x... ok: ...` for the
+   first 5, so the next log proves both the mechanism and the
+   arithmetic. On an intact buffer the restore is
+   byte-identical to the old code.
+3. Gated on `RECOMP_LONGJMP_GUARD` (default 1); `=0` restores
+   the old behavior exactly.
+
+Why this should unblock the loader: the longjmp lands in
+`luaD_pcall`'s setjmp caller with a CORRECT esp/ebp, so the
+Lua error handling proceeds normally (the pcall returns an
+error, the loader reports the failed chunk) instead of
+recursing on a garbage stack. The 26DDE0 guard stays as a
+backstop. Residual risk: if the chunk data itself is corrupt,
+the loader may fail every chunk -- the next log will show
+whether it fails cleanly (a `[LONGJMP] corrupt` line followed
+by progress or a clean error) or a new failure mode.
+
+Also proven again in this log: 57D0 exit-write, heap repair,
+string-table cuts, free() self-cut + register cut + live beats
+(`mem#1 reg#1`, `mem#2 reg#3`), null-head cut, allocator
+unblocking in ~8 s, `[26E380]` repair firing repeatedly with
+the same re-formed node (`0x00F8007E`, hash 0x400F8 len 0
+`"DGK!.tenate."`).
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`); `.so`
+  contains the new `[LONGJMP]` strings; only pre-existing
+  warnings (format warnings in unrelated code, unused
+  `watch_sym`).
+- `heap_audit.c` unchanged this round, so the 113/113 suite
+  from round 29 stands; no re-run needed.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] corrupt jmp_buf 0x...: buf esp=0x6E6173F5 (or
+   similar garbage) ... slot esp=0x00F7Fxxx -- restoring
+   setjmp-time regs` around the time the game enters the
+   loader (~t=+260 s), then the loader unwinds: icall past
+   15151, `game_frames` past 3, NO `[26DDE0] depth 16/32/48`
+   marks and NO guard trip (the recursion never starts).
+2. If instead only `[LONGJMP] buf ... ok` lines appear and
+   esp still jumps to ~0x6E61xxxx, the longjmp theory is
+   REFUTED -- the esp corruption comes from another path,
+   and the next step is to find which `g_esp` writer fired
+   (the log will show the longjmp did not fire there).
+3. If the `[LONGJMP] corrupt` line fires and the game still
+   spins, the new spin's location and targets are the next
+   diagnosis (the sampler is blind while icall_count
+   advances; a periodic sampler may be needed then).
