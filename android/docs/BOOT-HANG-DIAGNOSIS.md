@@ -7066,3 +7066,154 @@ lines are mirrored to moh-runtime.log via `moh_lj_logf`.
    is implicit; `fallback declined: ... disagrees with
    setjmp-time copy` is explicit), and that reason -- not the
    halt -- becomes the next round's target.
+
+## Round 51: no test, no fix (10:39 log, build 50, 371 lines, NO crash)
+
+The 10:39 log never reached the Lua path: zero `[LONGJMP]`,
+zero KeBugCheck, the game never got to `luaD_throw`. Run
+variation, not a regression -- the game stalled ~70 s in the
+string-table grow/rehash (icall 14050), the rehash repair
+fired and it advanced to icall 14605, but the log was pulled
+only ~4 s into the last freeze. No file changed, no push.
+Retest asked: same build 50, leave running 4-5 min before
+pulling the log.
+
+## Round 52: garbage Lua tag faults the typename lookup inside luaG_typeerror (14:27 log, build 50, 365 lines, CRASH)
+
+### What the 14:27 log proved about round 50: NOT TESTED, NOT REFUTED
+
+The game crashed (SIGSEGV, previous session; current session
+never started the game) before ever reaching `luaD_throw`:
+zero `[LONGJMP]` lines, zero KeBugCheck in the whole log.
+The round-50 fallback was never exercised -- the game
+faulted one step before it, while BUILDING the error
+message. Not a round-50 regression.
+
+Trajectory (start 14:25:01, ~124 s to crash): allocator
+unblocked in ~8 s (icall 13933); 26E380 cut `"end"` then
+`"or"` (13997 -> 14044 -> 14065); rehash freeze ~60-84 s,
+20 slots zeroed + cursor cut, `[26DDE0] call #1 espFix=+0`
+(14065 -> 14414); 1B9FC5 self-cut + back-edge + register
+cut + live beats (14414 -> 14423 -> 14462); 1D2AA0
+null-head cut (14462 -> 14511 -> 14606); 1B9FC5 2-node
+cycle cut; then the crash at icall 15019 (0x3ACB).
+`game_frames=3`, `render_frames=479` frozen (not a
+progress signal). The game got FURTHER than the round-51
+log (14605): it reached the Lua error path the round-50
+fix was designed for, and died at its doorstep.
+
+### The crash: SIGSEGV in luaG_typeerror's typename-table load
+
+`FATAL NATIVE SIGNAL: B fault_addr=0x752CDD1398
+fault_guest_va=0x414B398 si_code=2 (SEGV_ACCERR)
+pc=0x763FFC04E4 sp=0x764A375E70`, abort_tid=0x2FA5
+(the render thread; sp in the normal range -- NOT a host
+stack overflow, unlike the round-47/48 crashes).
+Guest regs: `eax=0xF8007E ecx=0x2C edx=0x34
+ebx=0x69727473 ("stri") esi=0x34B270 edi=0x34
+esp=0xF7F318 icall_count=0x3ACB`.
+
+PC resolution (shift +0x20 measured on 8 symbols, uniform
+across the file -- same as round 51; e.g. local
+`xbe_entry_point` 0x1F2A5EC vs device file offset
+0x1F2A60C): device file offset 0xB5F4E4 - 0x20 =
+0xB5F4C4 -> `sub_002708D0`, `recomp_0016.c:41611`:
+`edi = MEM32(eax * 4 + 0x34B1A0)` -- the `luaT_typenames`
+table load in `luaG_typeerror`. The disassembly confirms
+it: `ldr w8, [x8, w9, uxtw]` (0xB8694908), and the crash
+report's host `x9=0x414B398` IS the load's index register
+w9 -- the faulting guest VA, exactly.
+
+The tag: `(0x414B398 - 0x34B1A0) / 4 = 0xF8007E` --
+exactly the crash report's guest eax, and exactly the
+recurring garbage string-table node (`0x00F8007E`, the
+interned Lua keyword `"not"`). Valid Lua tags are 0..8.
+So the operand TValue's tag word literally contains the
+garbage node address: the string-table corruption and the
+Lua TValue corruption are the same garbage. The exact
+writer is still unproven -- same as every other
+corruption in this hunt.
+
+Call chain (host_bt, shift-corrected, oldest first):
+outer `luaG_typeerror` (41641, formatting `"attempt to
+%s a %s value"`, format at 0x34B5B0) -> `luaO_pushfstring`
+(`sub_002706B0`, 41244) -> constant loader
+(`sub_0026DDE0`, 33665) -> `sub_0026C660` (29745) ->
+`sub_00270960` (41719, concat-error wrapper, op
+`"concatenate"` at 0x34B5CC, tail-jumps to
+`luaG_typeerror`) -> inner `luaG_typeerror` (41611,
+fault). Note the outer typeerror's own table load
+SUCCEEDED (its tag was valid) -- the corrupt operand is
+the inner one, met while interning strings for the
+message. The NEG1 handler is in the backtrace and
+correctly declined (not a -1 read); the fault then went
+to the fatal handler as before.
+
+### The fix (this round)
+
+In `android/app/src/main/cpp/native_entry.cpp`, new
+fault-handler emulation `moh_typename_read_emulated`,
+chained in `mmioFaultHandler` after the round-34 NEG1
+check (disjoint conditions; a fault cannot match both --
+a -1 load has rel 0x100000000, rejected here as not a
+32-bit guest VA). When a LOAD faults with guest VA
+exactly `0x34B1A0 + tag*4` with tag > 8, the faulting
+instruction is exactly the table load (`ldr w8, [x8, w9,
+uxtw]` = 0xB8694908), and w9 holds that same guest VA,
+the load is emulated as a pointer to a static
+`"unknown"` string: the handler seeds `"unknown\0"` in
+low scratch at guest VA 0x1200 (next to the round-40
+1D2AA0 scratch at 0x1000..0x1100 but outside its scan
+range, in the low page the game never legitimately uses;
+a single aligned 8-byte store, safe in a signal handler,
+idempotent) and the runtime's own A64 decoder
+(`mmio_emulate_a64`, same as the NEG1 path) writes
+0x1200 into the destination register and advances pc.
+The inner typeerror then completes, throws, and falls
+through to the round-50 fallback -- the pcall returns
+`LUA_ERRRUN` and chunk loading fails gracefully instead
+of dying. Stores are never emulated; anything outside
+the narrow gate falls through to the crash report
+exactly as before. New switch `RECOMP_TYPENAME_GUARD`
+(default 1; `=0` restores the crash), cached at handler
+install like the NEG1 switch. Each emulation is counted
+(`g_typename_reads_emulated`, last garbage tag in
+`g_typename_last_tag`) and published by the heartbeat
+as `[TYPENAME] garbage tag 0x... emulated as "unknown"
+(N total)`, mirroring the `[NEG1]` line. The exact
+instruction encoding is tied to the current codegen of
+the table load; if the function is rebuilt with
+different register allocation the gate silently stops
+firing (crash as before) and the encoding must be
+re-measured.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`);
+  `.so` contains `RECOMP_TYPENAME_GUARD` and the
+  `[TYPENAME]` line; only the 6 pre-existing warnings,
+  none from the new code. The `"unknown"` seed constant
+  verified: 0x006E776F6E6B6E75 == `"unknown\0"`.
+- Gate logic verified off-device against the crash
+  values (fault 0x752CDD1398, base 0x7528C86000, insn
+  0xB8694908, x9 0x414B398): FIRES with tag 0xF8007E;
+  rejects a -1 load (rel > 32 bits), a valid tag 4, a
+  different instruction, and an x9 mismatch.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[TYPENAME] garbage tag 0xF8007E emulated as "unknown"
+   (1 total)` (heartbeat line), followed by the round-50
+   line `[LONGJMP] garbage buf 0x206E6924 -- falling back
+   to live pcall slot buf 0x... (status=2)` instead of a
+   crash, and the game continuing past icall 15019 --
+   either advancing (the pcall returns the error and the
+   game handles it or skips the bad chunk) or reaching
+   the next freeze/error, which the log will then name.
+2. If the crash reappears at the same PC with no
+   `[TYPENAME]` line, the gate declined: check the fault
+   VA / tag / instruction in the new crash report against
+   the gate conditions -- a different tag shape or a
+   rebuilt codegen is the prime suspect, not the
+   emulation itself.

@@ -299,6 +299,37 @@ static bool moh_neg1_read_zero_enabled(void)
     return g_neg1_read_zero_enabled != 0;
 }
 
+/* Round 52: luaT_typenames out-of-range tag emulation (fault-handler
+ * recovery). A LOAD in luaG_typeerror (sub_002708D0,
+ * recomp_0016.c:41611, `edi = MEM32(eax * 4 + 0x34B1A0)`) indexes
+ * the type-name table by the operand's tag; a corrupt tag reads a
+ * wild address and faults (the 14:27 log's SIGSEGV at guest VA
+ * 0x414B398, tag 0xF8007E). The fault handler emulates that one
+ * load as a pointer to a static "unknown" string seeded in low
+ * scratch (see moh_typename_read_emulated, near mmioFaultHandler);
+ * the count and the last garbage tag are published to the
+ * heartbeat log so the next log proves it fired. Same switch
+ * discipline as the round-34 NEG1 emulation: getenv is cached at
+ * handler install, the handler only ever reads the cache. */
+static volatile sig_atomic_t g_typename_reads_emulated = 0;
+static volatile sig_atomic_t g_typename_last_tag = 0;
+static int g_typename_guard_enabled = -1;  /* -1 = uninitialized, default on */
+
+static void moh_typename_guard_init(void)
+{
+    if (g_typename_guard_enabled < 0) {
+        const char* v = getenv("RECOMP_TYPENAME_GUARD");
+        g_typename_guard_enabled = (v && *v && atoi(v) == 0) ? 0 : 1;
+    }
+}
+
+static bool moh_typename_guard_enabled(void)
+{
+    /* Signal-safe: plain read of the cached value. An uninitialized
+     * cache (-1) reads as enabled (the default). */
+    return g_typename_guard_enabled != 0;
+}
+
 char g_log_path[PATH_MAX] = {0};
 char g_crash_marker_path[PATH_MAX] = {0};
 char g_crash_report_path[PATH_MAX] = {0};
@@ -2029,6 +2060,24 @@ void heartbeatThreadMain() {
                              "[NEG1] guest -1 read emulated as 0 (%d total)",
                              n);
                     appendRuntimeLog(nline);
+                }
+            }
+        }
+        /* Round 52: publish emulated typename-table loads (fault-handler
+         * recoveries). The counter only moves when the handler emulates
+         * the luaG_typeerror table load with a garbage tag as "unknown";
+         * a rising count with advancing icall_count is the fix working. */
+        {
+            static int typenameLogged = -1;
+            const int n = (int)g_typename_reads_emulated;
+            if (n != typenameLogged) {
+                typenameLogged = n;
+                if (n > 0) {
+                    char tline[160];
+                    snprintf(tline, sizeof(tline),
+                             "[TYPENAME] garbage tag 0x%08X emulated as \"unknown\" (%d total)",
+                             (unsigned)g_typename_last_tag, n);
+                    appendRuntimeLog(tline);
                 }
             }
         }
@@ -5781,10 +5830,121 @@ static bool moh_neg1_read_emulated(void* rawContext, uintptr_t fault)
     return true;
 }
 
+#if defined(__aarch64__)
+/* Round 52: emulate the luaT_typenames table load with an
+ * out-of-range tag as a pointer to "unknown".
+ *
+ * WHY: the 14:27 log's previous session died with SIGSEGV
+ * (SEGV_ACCERR, fault_guest_va=0x414B398) at pc
+ * sub_002708D0+0x260 (device file offset 0xB5F4E4; local
+ * 0xB5F4C4 after the measured +0x20 shift), i.e.
+ * recomp_0016.c:41611 in luaG_typeerror:
+ *   edi = MEM32(eax * 4 + 0x34B1A0);
+ * The call chain is the outer luaG_typeerror formatting
+ * "attempt to %s a %s value" -> luaO_pushfstring
+ * (sub_002706B0) -> the constant loader (sub_0026DDE0) ->
+ * sub_0026C660 -> sub_00270960 (concat-error wrapper, op
+ * "concatenate") -> inner luaG_typeerror, whose operand
+ * TValue carries tag 0xF8007E (from the fault VA:
+ * (0x414B398 - 0x34B1A0) / 4 = 0xF8007E -- exactly the
+ * crash report's guest eax, and exactly the recurring
+ * garbage string-table node). Valid tags are 0..8; the
+ * tag is heap garbage of the same 0xF8xxxx family as the
+ * recurring 0xF8007E node, and the exact writer is still
+ * unproven -- same as every other corruption in this hunt.
+ * The fault is one step BEFORE the round-50 fix: the game
+ * faults while building the error message, so luaD_throw
+ * (and the round-50 fallback to the live pcall slot) is
+ * never reached. Emulating this one load lets the inner
+ * typeerror complete, throw, and fall through to the
+ * round-50 fallback -- the pcall then returns LUA_ERRRUN
+ * and chunk loading fails gracefully instead of dying.
+ * This is NOT a round-50 regression: zero [LONGJMP] lines
+ * in the log, the fallback was never exercised.
+ *
+ * SCOPE (deliberately narrow): only a fault whose guest VA
+ * is exactly 0x34B1A0 + tag*4 with tag > 8, whose faulting
+ * instruction is exactly the table load
+ * (ldr w8, [x8, w9, uxtw] = 0xB8694908), and whose index
+ * register w9 holds that same guest VA, is emulated -- and
+ * only as a pointer to a static "unknown" string. Stores
+ * are NEVER emulated (this gate only fires on a load; the
+ * decoder is only asked to emulate a load). Anything else
+ * falls through to xbox_PosixMmioFault / the crash report
+ * exactly as before. The emulation reuses the runtime's own
+ * A64 decoder (mmio_emulate_a64), the same one the NEG1
+ * path uses, so the destination register and pc advance are
+ * the decoder's, not hand-rolled. The "unknown" string is
+ * seeded in low scratch at guest VA 0x1200 -- next to the
+ * round-40 1D2AA0 scratch (0x1000..0x1100) but outside its
+ * scan range, in the low page the game never legitimately
+ * uses; the seed is a single aligned 8-byte store, safe in
+ * a signal handler, and idempotent.
+ *
+ * The exact instruction encoding is tied to the current
+ * codegen of luaG_typeerror's table load; if the function
+ * is ever rebuilt with different register allocation the
+ * gate silently stops firing (crash as before) and the
+ * encoding must be re-measured from the new disassembly.
+ *
+ * RECOMP_TYPENAME_GUARD=0 disables it (the wild load
+ * crashes as before, for A/B). */
+static uint64_t typename_read_unknown(void*, uint32_t, int) { return 0x1200u; }
+
+static bool moh_typename_read_emulated(void* rawContext, uintptr_t fault)
+{
+    if (!moh_typename_guard_enabled())
+        return false;
+    const uintptr_t base = (uintptr_t)xbox_GetMemoryOffset();
+    if (base == 0 || fault < base)
+        return false;
+    const uint64_t rel = (uint64_t)fault - (uint64_t)base;
+    if (rel > 0xFFFFFFFFull)
+        return false;  /* not a 32-bit guest VA */
+    const uint32_t guestVa = (uint32_t)rel;
+    /* luaT_typenames at 0x34B1A0, 9 entries (tags 0..8), 4 bytes
+     * each. Only a VA of the form 0x34B1A0 + tag*4 with tag > 8
+     * can be this load with a garbage tag. */
+    if (guestVa <= 0x34B1A0u + 8u * 4u)
+        return false;
+    const uint32_t idx = guestVa - 0x34B1A0u;
+    if ((idx & 3u) != 0)
+        return false;
+    const uint32_t tag = idx >> 2;
+    if (tag <= 8u)
+        return false;
+    ucontext_t* uc = static_cast<ucontext_t*>(rawContext);
+    if (!uc)
+        return false;
+    /* The faulting instruction must be exactly the table load:
+     *   ldr w8, [x8, w9, uxtw]  (0xB8694908)
+     * and its index register w9 must hold the faulting guest VA
+     * (cross-check that this load -- not some other instruction
+     * faulting at a coincidental VA -- is the culprit). */
+    const uint32_t insn = *(const uint32_t*)(uintptr_t)A64_CTX_PC(uc);
+    if (insn != 0xB8694908u)
+        return false;
+    if ((uint32_t)A64_CTX_X(uc, 9) != guestVa)
+        return false;
+    /* Seed "unknown\0" in low scratch (VA 0x1200) and emulate
+     * the load as a pointer to it. */
+    *(volatile uint64_t*)(base + 0x1200u) = 0x006E776F6E6B6E75ull;
+    g_typename_last_tag = (sig_atomic_t)tag;
+    if (!mmio_emulate_a64(uc, 0, nullptr, typename_read_unknown, neg1_write_never))
+        return false;
+    ++g_typename_reads_emulated;
+    return true;
+}
+#endif
+
 static void mmioFaultHandler(int signalNumber, siginfo_t* info, void* rawContext) {
     if (info && signalNumber == SIGSEGV &&
         (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR) &&
         moh_neg1_read_emulated(rawContext, (uintptr_t)info->si_addr))
+        return;
+    if (info && signalNumber == SIGSEGV &&
+        (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR) &&
+        moh_typename_read_emulated(rawContext, (uintptr_t)info->si_addr))
         return;
     if (info && xbox_PosixMmioFault(rawContext, (uintptr_t)info->si_addr))
         return;
@@ -5793,6 +5953,7 @@ static void mmioFaultHandler(int signalNumber, siginfo_t* info, void* rawContext
 
 void installMmioFaultHandler() {
     moh_neg1_read_zero_init();  /* Round 34: cache the switch before any fault can arrive */
+    moh_typename_guard_init();  /* Round 52: same, for the typename-table load */
     struct sigaction action{};
     action.sa_sigaction = mmioFaultHandler;
     sigfillset(&action.sa_mask);
