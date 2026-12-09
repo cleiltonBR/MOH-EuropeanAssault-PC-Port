@@ -6597,3 +6597,116 @@ top-level call), not g_esp (which is e+4 after the fix).
 3. If the game still spins after the trips, the new spin's
    location and targets are the next diagnosis (KeBugCheck
    halt is the queued follow-up).
+
+## Round 47: the 26E380 gate never opened for lookups from sub_0026DD90
+
+### What the 06:55 log (build 46, 418 lines, ~209 s, NO crash) proved
+
+1. **Round 46 PROVEN:** `[26DDE0] call #1 entry=0x00F7F3F0 exit=0x00F7F3F4
+   espFix=+0 regsRestored=1 depth=0` -- the e+4 fix zeroed the deviation
+   (was +12 in the round-45 build). The corrupt-esp repair did NOT fire
+   this run (no `[26DDE0] corrupt entry esp` line): esp stayed sane the
+   whole session (0x00F7F2A8 at the freeze). No `[LONGJMP]` lines -- the
+   game never reached a longjmp path this run, so this log says nothing
+   about the round-46 `[LONGJMP]` mirroring either way. No `[NEG1]`, no
+   `[APU-GUARD]`, no KeBugCheck call (last_icall never slot 118) -- the
+   deferred KeBugCheck halt stays queued; it did not fire here.
+2. **Old repairs re-proven on the way:** allocator unblocked in ~8 s
+   (icall 13858 -> 13938); 26E380 cut "end" then "or"; rehash completed;
+   1B9FC5 self-cut + register cut unblocked free() twice (icall 14374 ->
+   14386 -> 14422); 1D2AA0 null-head cut fired (obj head -> 0x00001008,
+   icall 14473 -> 14585).
+3. **New furthest point, then a NEW freeze:** icall reached **15032**
+   (still below the round-45 record 15109 -- run-to-run variation, not a
+   regression: this session only ran ~209 s and the loader phase is the
+   same). `game_frames` stuck at 3, `render_frames` frozen at 524. The
+   render thread froze at icall 15032 from t=+127.9 s to the log end
+   (+208.7 s, ~81 s), esp 0x00F7F2A8.
+
+### The freeze is in sub_0026E380, called from sub_0026DD90 -- NOT in a strlen loop
+
+The first reading (frameLR inside sub_0026DD90) suggested the freeze
+was 26DD90's strlen loop (loc_0026DDA0, scanning for NUL). That reading
+is WRONG, and the disassembly proves it:
+
+- The sampler's frameLR is `[FP+8]` -- the return address into the
+  caller of the frame the PC is in (native_entry.cpp, round-12 note).
+  The PC is always in `__emutls_get_address` because every guest
+  register access in this build is an emulated-TLS lookup, so the PC
+  never names the spinning function; only the frameLR does.
+- Device frameLR `sub_0026DD90+0x3A0` (file offset 0xB919FC). The
+  device .so layout is shifted +0x30 vs the local .so (proven by the
+  26DDE0 sample in the same log: device +0xB40 vs local +0xB70 at the
+  same file offset). Local equivalent 0xB919CC resolves with
+  llvm-addr2line to `sub_0026DD90`, recomp_0016.c:33243 -- the
+  instruction immediately after the `call 0x0026E380` at loc_0026DDA7
+  (return 0x0026DDB1). Same check on the earlier sample: device
+  26DDE0+0xB40 -> local 0xB0CA40 -> recomp_0016.c:33388, the
+  instruction after the 26E380 call at loc_0026DE60 (return 0x0026DE74).
+- So all 9 frozen samples name the CALLER of the spinning function:
+  the thread is inside **sub_0026E380** (string-table lookup), called
+  from 26DD90. Corroboration from the heartbeat registers (synced at
+  26E380 entry, not live): eax=0x00F8007E (the cycle node = 26E380's
+  walk cursor), ecx=0x0000000A/0xB (bucket), edx=0xCB54FDD2 (the string
+  hash). A strlen scan would show eax advancing and ecx as a byte;
+  these are 26E380's working registers, frozen.
+- What 26DD90 is: `lua_pushstring`-style helper (76 bytes): strlen
+  from edx, then `sub_0026E380` to intern, then push the TString. Its
+  only caller is 26DDE0 case DEC0 (string constant). The strlen DID
+  complete -- the thread got past it into the 26E380 call.
+
+### Why the repair never fired: the gate does not know sub_0026DD90
+
+Timeline: at t~+126 s the `[26E380]` repair fired for the lookup
+"attempt to " (len 11) -- that lookup came from 26DDE0, the gate was
+open (round-41 widening), the back-edge cut landed, icall advanced
+15025 -> 15032. The loader moved to the next constant, went through
+26DD90, and 26DD90's 26E380 lookup hit the SAME re-formed 1-node
+cycle (0x00F8007E -> 0x00F8007E). From t=+137.9 s on, every sample
+names sampleFunc `sub_0026DD90` and samplePcFunc
+`__emutls_get_address` -- neither is in the gate's list
+(26E380/270B60/26BD60/26DDE0), so the gate never opened and no repair
+fired for ~81 s. Same family as round 41 (gate widened to 26DDE0),
+round 37 (malloc wrappers) and round 38 (rehash insert frame): the
+sampler names the caller, the gate needs the callee's callers.
+
+### The fix (this round)
+
+Gate widening only (`android/app/src/main/cpp/native_entry.cpp`,
+`RECOMP_26E380_REPAIR` switch, same pattern as round 41): the 26E380
+repair gate also accepts `sampleFunc` / `samplePcFunc ==
+"sub_0026DD90"`. The trace below is self-validating (it cuts only on
+a cycle found from the live cursor eax) and the slot-zeroing keeps its
+own bucket/hash validation, so the widening cannot write blind. Only
+26DD90 is added -- it is the caller the log names. The other 26E380
+callers (24 sites in recomp_0016.c: 26DDE0 x4, 26A4B0 x2, 267B80,
+267BD0, 268410, 2687B0, 26A8A0, 26ADC0, 26BD60, 26BE90, 26C660, 26CA90,
+26DD90, 270B60, 271200, 2714A0, 2719A0, 272320, 275070, 2753E0) are
+next-round candidates if a freeze ever names one of them.
+
+Not done this round: the KeBugCheck halt (deferred from round 46)
+-- this log has no KeBugCheck call, so there is no evidence to act
+on; one variable at a time. The `[26E380] bucket 1367589314 head
+unreadable` line (the repair's slot-zeroing read the raw hash
+0x5183C1C2 as a bucket index) is a cosmetic failure of an extra
+cleanup -- the back-edge null cut is what unblocks the lookup and it
+landed. The cycle re-forms because the allocator keeps handing out
+0x00F8007E as the new string's storage (round-37 finding); each
+lookup needs one repair firing, and the grind continues one lookup
+per firing.
+
+### Verification
+
+- Local NDK build exit 0 (cmake-build2, `moh_android`); `.so`
+  contains the new `sub_0026DD90` gate string; only the 6
+  pre-existing warnings.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[26E380]` repair lines firing with the frozen caller 26DD90
+   (a `[26E380] chain cycle` + `cycle back edge ... null cut` after
+   t~+130 s), icall passing 15109 and `game_frames` passing 3.
+2. If the freeze moves to a lookup from another 26E380 caller, the
+   `[SAMPLE]` frameLR names it -- that caller is the next gate
+   widening.

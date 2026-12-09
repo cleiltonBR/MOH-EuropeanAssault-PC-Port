@@ -3573,7 +3573,27 @@ void heartbeatThreadMain() {
                  * trace below is self-validating (it cuts only on a
                  * cycle found from curEax), and the slot-zeroing
                  * keeps its own bucket/hash validation, so widening
-                 * the gate cannot write blind. */
+                 * the gate cannot write blind.
+                 * Round 47: the gate also accepts sub_0026DD90, the
+                 * string-push helper (lua_pushstring) whose strlen
+                 * loop feeds sub_0026E380 (recomp_0016.c:33243,
+                 * return 0x0026DDB1). The 06:55 log froze at icall
+                 * 15032 inside the lookup for ~81 s with the frozen
+                 * eax the same 1-node self-loop (0x00F8007E) -- but
+                 * every sample named the caller 26DD90 (frameLR =
+                 * return into 26DD90 just after its 26E380 call;
+                 * PC in the TLS helper), so the gate never opened.
+                 * The +126 s repair HAD fired for the previous
+                 * lookup ("attempt to ", called from 26DDE0 -- gate
+                 * open), icall advanced 15025 -> 15032, then the
+                 * next constant went through 26DD90 and froze on
+                 * the re-formed cycle. Same family as rounds 37/38/
+                 * 41. Only 26DD90 is added: it is the caller the
+                 * log names. The other 26E380 callers (26A4B0 x2,
+                 * 267B80, 267BD0, 268410, 2687B0, 26A8A0, 26ADC0,
+                 * 26BE90, 26C660, 26CA90, 271200, 2714A0, 2719A0,
+                 * 272320, 275070, 2753E0) are next-round candidates
+                 * if a freeze ever names one of them. */
                 if (frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_0026E380") == 0 ||
                      strcmp(samplePcFunc, "sub_0026E380") == 0 ||
@@ -3582,7 +3602,9 @@ void heartbeatThreadMain() {
                      strcmp(sampleFunc, "sub_0026BD60") == 0 ||
                      strcmp(samplePcFunc, "sub_0026BD60") == 0 ||
                      strcmp(sampleFunc, "sub_0026DDE0") == 0 ||
-                     strcmp(samplePcFunc, "sub_0026DDE0") == 0) &&
+                     strcmp(samplePcFunc, "sub_0026DDE0") == 0 ||
+                     strcmp(sampleFunc, "sub_0026DD90") == 0 ||
+                     strcmp(samplePcFunc, "sub_0026DD90") == 0) &&
                     moh_26e380_repair_enabled() && g_hb_eax) {
                     const uint32_t curEax = *g_hb_eax;
                     const uint32_t curEcx = g_hb_ecx ? *g_hb_ecx : 0;
