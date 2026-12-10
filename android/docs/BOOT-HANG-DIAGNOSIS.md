@@ -7694,3 +7694,196 @@ re-measured.
 4. The `[TYPENAME]` line is still expected on runs where
    the 14:27 fault shape recurs; its absence in a run
    where the tag is valid is not a refutation.
+
+## Round 56: the fallback declines a THIRD time -- and (slots=1 live=1) refutes round 54 (14:09 log, build 55, 528 lines, NO crash)
+
+### What the 14:09 log proved: round 55 untested, the longjmp decline is the blocker again
+
+- Log `moh-android-log-20261210-140934_0_r9ta.zip`, generated
+  2026-12-10 14:09:34 -03. Current session (no crash marker,
+  current or previous): started 14:05:19, game start tapped
+  14:05:39, ran ~254 s (~4.2 min, as asked). 528 lines, NO
+  crash, NO SIGSEGV/SIGABRT. Build 55 by install sequence
+  (CI #326 green 2026-12-09 18:44 -> session 14:05:19; the
+  log carries no build marker, same caveat as rounds 53-55).
+- Trajectory (all old repairs re-proven on the way):
+  allocator freeze at icall 2807, unblocked to 13965
+  (game_frames 0 -> 3); 26E380 cuts `"end"` and `"or"`;
+  rehash freeze at ~14051, repair zeroed 20 bucket slots
+  (1, 2, 3, 6, 8, 9, 11, 14, 15, 17, 19, 20, 21, 22, 23,
+  24, 25, 27, 29, 30) + cursor memory cut (`rehash cursor
+  0x00F8007E self-loop (garbage) -- memory cut, retrying
+  each beat (new bucket 27)`); 1B9FC5 self-cut +
+  register cut (14423 -> 14624); 26DDE0 call #1
+  entry=0x00F7F3F0 exit=0x00F7F3F4 espFix=+0 depth=0.
+  Game icall: 13965 (t=+40 s) -> 14051 (t=+60 s) ->
+  14423 (t=+101 s) -> 14624 (t=+121 s) -> 15078
+  (t=+137 s) -> 15087 (t=+145 s) -> 15091 (t=+153 s,
+  frozen). `game_frames=3`, `render_frames=601`.
+- Zero `[NEG1]` lines (loads AND writes) in the whole
+  log, across ~100 heartbeat beats. The heartbeat
+  publishes both counters whenever they move, so both
+  counters stayed 0 all session: no -1 load or store
+  faulted. Round 55 is NOT exercised and NOT refuted --
+  the game passed the rehash through the repair cuts,
+  not through NEG1 emulation; the -1 store fault simply
+  did not occur this run (heap corruption is
+  run-dependent: build 54 crashed on it, build 55 did
+  not meet it). The fix stays in place, untested.
+- Zero `[TYPENAME]` lines: the typename-table load did
+  not fault this run either (the CONCAT value's tag was
+  valid this time). Round 52 likewise untested, not
+  refuted.
+- The game DID reach `luaD_throw` (icall ~15091): the
+  [26E380] lines intern `"attempt to "`, `"concatenate"`,
+  `" a "` (the Lua error fragments), then `"lookup str
+  unreadable (len 0)"`, then at ~t=+160 s:
+  `[LONGJMP] fallback skip: slot buf 0x00F7F464 disagrees
+  with setjmp-time copy (d_esp=-13719244 d_ebp=-13722941
+  d_ebx=+16275872 d_edi=-3 d_esi=+0) (bad buf 0x206E6924)`
+  `[LONGJMP] fallback declined: no live slot agreed with
+  setjmp-time copy (bad buf 0x206E6924) (slots=1 live=1)`
+  `[LONGJMP] refusing garbage buf 0x206E6924 value=1
+  (readable=0 esp=0x00000000 eip=0x00000000) -- skipping
+  guest longjmp`
+  `[KERNEL] *** KeBugCheck: code=0x00000000 ***`
+  `[KERNEL] KeBugCheck halt: parking guest thread`.
+  Same slot, same deltas, same bad buf as rounds 53/54.
+  After the halt the game thread is parked (icall frozen
+  at 15091 for the game; the heartbeat's icall_count
+  keeps rising from other threads only: 18350 at t=+161 s
+  -> 165611 at t=+253 s).
+- **Round 54's premise is REFUTED by this log.** Round
+  54 said the 32-slot list overflow evicted the live
+  pcall's slot. With 256 slots the list holds exactly
+  ONE entry at decline time (slots=1), and zero
+  `[LONGJMP] slot list full` lines: no overflow ever
+  happened. The live pcall's slot was never evicted --
+  it was never lost. The question is why the ONE slot
+  disagrees, not where the others went.
+
+### Diagnosis: the one slot IS the live pcall's slot -- proven by elimination
+
+- The throw is inside a luaD_pcall: the CONCAT error is
+  raised by the VM (luaG_typeerror, sub_002708D0) while
+  executing a chunk, and chunk execution runs under
+  sub_00268B00's loop pcall (luaD_pcall, sub_0026A570).
+- The setjmp site (recomp_0016.c:23017) unconditionally
+  calls `recomp_setjmp_slot(MEM32(esp))` on every
+  luaD_pcall entry. Every pcall in the session armed the
+  same buf 0x00F7F464 (same call chain, same stack depth
+  every iteration), refreshing the slot in place.
+- No removal path ran: zero `[LONGJMP] buf ok` /
+  `corrupt jmp_buf` lines means no successful longjmp
+  ever matched a slot (the `s_jmp_used = i + 1` trim
+  never ran); slots=1 < 256 means no overflow. The
+  list only ever grew, and it has one entry -- so the
+  live pcall's buf IS 0x00F7F464, and its slot copy is
+  the live pcall's setjmp-time state, refreshed at its
+  entry seconds before the throw.
+- The guest buffer at 0x00F7F464 was therefore
+  overwritten AFTER arming, by the same corruption that
+  made L->errorJmp garbage (0x206E6920). The other
+  branch is refuted by arithmetic (verified in python):
+  in luaD_pcall esp = ebp-0x54 at arming and buf =
+  ebp-68, so slot.esp = buf+0x10, slot.ebp = buf+68.
+  If the buffer were a valid jmp_buf (esp/ebp ~
+  0x00F7F454/0x00F7F4A8), the slot copy would have to be
+  esp ~0x01C94B24 / ebp ~0x01C959E5 -- a gap of 0xEC1,
+  not 0x54, and outside every guest stack, with esp and
+  ebp 12 MB apart inside one frame. Impossible. So the
+  slot copy is sane and the buffer now holds other stack
+  data: assuming slot.ebx = 0, the buffer reads
+  esp=0x00269DA4, ebp=0x00268F6B (code addresses in the
+  0x268xxx Lua-API wrappers -- return addresses) and
+  ebx=0x00F859A0 (heap, next to the string table).
+- Consequence: the fallback's agreement gate is a false
+  negative here. It demands a corruptible guest buffer
+  agree with a corruption-proof host-TLS copy, while the
+  round-44 match path already treats disagreement as
+  "buffer corrupt, use slot copy" (it restores regs from
+  the slot and jumps). The fallback should do the same
+  for a slot that is provably the live pcall's slot.
+
+### The fix (this round)
+
+- `recomp_longjmp_fallback_to_live_slot`
+  (`source/xboxrecomp-0.16.0/src/kernel/xbox_memory_layout.c`,
+  same switch `RECOMP_LONGJMP_GUARD` for the fallback
+  itself): pass 1 is UNCHANGED (newest-to-oldest scan,
+  take the first live slot whose buffer agrees). Pass 2
+  runs only when pass 1 declines: take a disagreeing
+  live-ancestor slot when it is provably the live
+  pcall's slot -- (i) structural: `cand ==
+  slot.ebp - 68`, the luaD_pcall frame layout
+  (recomp_0016.c:23017: buf = ebp-68; the two global
+  bufs never reach here, they fail the live gate), which
+  proves the copy is a real pcall arming and not garbage
+  from a corrupt-esp moment; and (ii) liveness: new
+  helper `recomp_lj_frame_live` walks the saved-ebp
+  chain in guest memory from g_ebp upward (each framed
+  function pushes its caller's ebp at [ebp]) and must
+  reach slot.ebp, proving the pcall frame is a live
+  ancestor. The walk is bounded (64 steps) and
+  fail-safe: any out-of-range, non-increasing or cyclic
+  link returns 0, and the fallback declines as before.
+  A corrupt chain can only cause a decline, never a bad
+  jump.
+- The take-over itself is unchanged: status written to
+  slot_buf+0x40 from g_edx (default LUA_ERRRUN 2),
+  regs restored from the slot copy (never from the
+  buffer), `s_jmp_used = i + 1` trim, native longjmp.
+  Only the acceptance test changed.
+- Diagnostics: the trust take logs `[LONGJMP] garbage
+  buf 0x%08X -- live pcall slot buf 0x%08X buffer
+  disagrees (d_esp=%+d ...) -- trusting slot copy
+  (status=%u)` (stderr + runtime log, same mirroring as
+  round 46); a pass-2 rejection logs `[LONGJMP] trust
+  skip: slot buf 0x%08X disagrees ... (structural=%d
+  chain=%d)` (first 5).
+- Switch: `RECOMP_LONGJMP_TRUST_SLOT`, default 1;
+  `=0` restores round-53 behavior exactly (pass 1 only).
+- Note on the ebp-chain walk (round-54 refutation does
+  NOT apply here): round 54 refuted walking the ebp
+  chain to FIND a buf with no slot, because resuming
+  needs the native jmp_buf only a slot holds. Here the
+  walk only VALIDATES a slot we already have -- the
+  native jmp_buf comes from the slot, as always.
+
+### Verification
+
+- Local NDK syntax-only compile of
+  `xbox_memory_layout.c` (aarch64-linux-android26-clang,
+  same include paths as the CI build) exits 0 with
+  ZERO errors; the only warnings are pre-existing ones
+  elsewhere in the file (format `%lu` vs DWORD at
+  3664/3779/4296/4340/4446/4463, `/*` in a comment at
+  kernel.h:501), none from the new code.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- live pcall slot
+   buf 0x00F7F464 buffer disagrees (d_esp=-13719244
+   ...) -- trusting slot copy (status=2)` -- and then
+   icall advancing past 15120 as luaD_pcall returns the
+   error and the game continues (the sub_00268B00 loop
+   retries or the game handles it). That is the fix
+   working; the next freeze/error after it is a new
+   round.
+2. `[LONGJMP] trust skip: slot buf 0x00F7F464 ...
+   (structural=1 chain=0)` -- the pcall frame is NOT
+   on the ebp chain, i.e. the frame really is dead and
+   the H1 proof has a hole (the chain walk itself may
+   also be broken by a frameless/corrupt link -- the
+   skip line alone cannot tell which; the next step is
+   a diagnostic logging the chain itself).
+3. `[LONGJMP] fallback declined ... (slots=1 live=1)`
+   again with no trust line at all -- pass 2 never
+   found a live candidate (structural=0, i.e. the slot
+   copy is not a luaD_pcall arming after all).
+4. A host crash (SIGSEGV) in the render thread right
+   after a trust-take line -- the slot was stale after
+   all and the longjmp resumed a dead frame. That
+   refutes the H1 proof; report the crash pc, not the
+   halt.

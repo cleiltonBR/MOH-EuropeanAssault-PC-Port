@@ -2181,6 +2181,44 @@ static void moh_lj_logf(const char *fmt, ...)
 }
 #endif
 
+/* Round 56: is target_ebp the ebp of a live ancestor frame?
+ *
+ * Walks the saved-ebp chain in guest memory from g_ebp upward:
+ * every framed generated function pushes its caller's ebp at
+ * [ebp] (prologue: PUSH32(esp, ebp); ebp = esp), so MEM32(ebp)
+ * is the next ancestor's ebp, strictly increasing toward the
+ * stack top. Frameless functions do not push ebp, so they simply
+ * do not appear in the chain -- the walk still reaches the
+ * framed ancestors above them.
+ *
+ * Bounded (64 steps) and fail-safe: any out-of-range,
+ * non-increasing or cyclic link returns 0 (frame not proven
+ * live). A corrupt chain can only make the fallback decline,
+ * exactly as before -- it can never cause a bad jump. Reads
+ * only guest stack addresses, which are mapped. */
+static int recomp_lj_frame_live(const uint8_t *mem,
+                                uint32_t stack_lo, uint32_t stack_hi,
+                                uint32_t target_ebp)
+{
+    uint32_t ebp = g_ebp;
+    int n;
+    if (target_ebp < stack_lo || target_ebp >= stack_hi)
+        return 0;
+    for (n = 0; n < 64; n++) {
+        if (ebp == target_ebp)
+            return 1;
+        if (ebp < stack_lo || ebp >= stack_hi)
+            return 0;
+        {
+            uint32_t next = *(const uint32_t *)(mem + ebp);
+            if (next <= ebp || next >= stack_hi)
+                return 0;
+            ebp = next;
+        }
+    }
+    return 0;
+}
+
 /* Round 50: fall back to the innermost live pcall slot when luaD_throw
  * hands us a corrupt errorJmp.
  *
@@ -2253,6 +2291,47 @@ static void moh_lj_logf(const char *fmt, ...)
  * really overwritten frame (garbage deltas) from a stale slot
  * (small/structured deltas).
  *
+ * Round 56 (14:09 log, build 55, NO crash): the game passed the
+ * rehash (repairs only, zero [NEG1] lines -- round 55 untested,
+ * not refuted), reached luaD_throw at icall ~15091, and the
+ * fallback declined again -- same slot buf 0x00F7F464, same
+ * deltas (d_esp=-13719244 d_ebp=-13722941 d_ebx=+16275872
+ * d_edi=-3 d_esi=+0), (slots=1 live=1) -- then refusal +
+ * KeBugCheck halt. That one line REFUTES round 54's premise:
+ * with 256 slots the list holds exactly ONE entry, so no
+ * overflow ever evicted the live pcall's slot. The slot in the
+ * list IS the live pcall's slot, proven by elimination:
+ * (a) the throw is inside a luaD_pcall (chunk execution under
+ * sub_00268B00's loop pcall); (b) the setjmp site
+ * (recomp_0016.c:23017) unconditionally arms a slot on every
+ * luaD_pcall entry; (c) no removal path ran -- zero [LONGJMP]
+ * ok/corrupt lines means no successful longjmp ever trimmed
+ * the list, and slots=1 < 256 means no overflow; (d) so the
+ * live pcall's buf is in the list, and the list has one entry.
+ * The slot copy (host TLS, corruption-proof) is therefore the
+ * live pcall's setjmp-time state, and the GUEST BUFFER was
+ * overwritten after arming -- the same corruption that made
+ * L->errorJmp garbage. The other branch is refuted by
+ * arithmetic: in luaD_pcall esp = ebp-0x54 at arming and
+ * buf = ebp-68, so a valid buffer would force the slot copy to
+ * esp ~0x01C94B24 / ebp ~0x01C959E5 (gap 0xEC1, not 0x54, and
+ * outside every guest stack); instead the buffer now holds
+ * other stack data (code addrs 0x00269DA4/0x00268F6B, heap ptr
+ * 0x00F859A0). The agreement gate is therefore a false
+ * negative here: it demands a corruptible guest buffer agree
+ * with a corruption-proof copy, while the round-44 match path
+ * already treats disagreement as "buffer corrupt, use slot
+ * copy". THE FIX (pass 2, only when pass 1 declines): take a
+ * disagreeing live-ancestor slot when it is provably the live
+ * pcall's slot -- (i) cand == slot.ebp - 68, the luaD_pcall
+ * frame layout (recomp_0016.c:23017: buf = ebp-68), which
+ * proves the copy is a real pcall arming, and (ii) the
+ * ebp-chain walk from g_ebp reaches slot.ebp, which proves
+ * the pcall frame is a live ancestor. The take-over itself is
+ * unchanged (regs from the slot copy, never from the buffer).
+ * Gated on RECOMP_LONGJMP_TRUST_SLOT (default 1); =0 restores
+ * round-53 behavior exactly.
+ *
  * Takes the fallback (longjmps, never returns) or declines
  * (returns normally). */
 static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
@@ -2270,6 +2349,12 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
     int live_examined = 0;
     uint32_t slot_buf, status;
     uint32_t b_ebp, b_ebx, b_edi, b_esi, b_esp;
+    /* Round 56: pass 2 takes a disagreeing live slot whose frame
+     * is proven live (see below). trust_slot marks that the
+     * take-over restores from the slot copy despite the buffer
+     * disagreeing; t_* carry the deltas for its log line. */
+    int trust_slot = 0;
+    int32_t t_esp = 0, t_ebp = 0, t_ebx = 0, t_edi = 0, t_esi = 0;
 
     /* The game's own fixed global jmp_bufs (recomp_0015.c: sub_0023F580
      * buf 0x531D64, sub_00245B40 / sub_00246480 buf 0x531DCC) are never
@@ -2337,6 +2422,74 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
             break;
         }
     }
+    /* Round 56, pass 2: pass 1 found no agreeing slot. Trust the
+     * slot copy for a disagreeing live-ancestor slot that is
+     * provably the live pcall's slot (see the header comment):
+     * the buf must be the luaD_pcall frame's buf (cand ==
+     * slot.ebp - 68) and the pcall frame must be a live ancestor
+     * (its ebp reachable on the saved-ebp chain from g_ebp).
+     * The buffer is corruptible guest memory; the copy is in
+     * host TLS. Gated on RECOMP_LONGJMP_TRUST_SLOT (default 1);
+     * =0 restores round-53 behavior exactly. Pass 1 is unchanged
+     * and still wins whenever any slot agrees. */
+    if (i < 0) {
+        const char *trust = getenv("RECOMP_LONGJMP_TRUST_SLOT");
+        if (!trust || atoi(trust) != 0) {
+            int j;
+            static volatile int s_lj_fb_trust_skip_logged;
+            for (j = s_jmp_used - 1; j >= 0; j--) {
+                uint32_t cand = s_jmp[j].buf_va;
+                int32_t d_esp, d_ebp, d_ebx, d_edi, d_esi;
+                int structural, chain;
+                if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
+                    continue;
+                b_ebp = *(const uint32_t *)(mem + cand + 0x00);
+                b_ebx = *(const uint32_t *)(mem + cand + 0x04);
+                b_edi = *(const uint32_t *)(mem + cand + 0x08);
+                b_esi = *(const uint32_t *)(mem + cand + 0x0C);
+                b_esp = *(const uint32_t *)(mem + cand + 0x10) + 4;
+                d_esp = (int32_t)(b_esp - (s_jmp[j].esp - 4));
+                d_ebp = (int32_t)(b_ebp - s_jmp[j].ebp);
+                d_ebx = (int32_t)(b_ebx - s_jmp[j].ebx);
+                d_edi = (int32_t)(b_edi - s_jmp[j].edi);
+                d_esi = (int32_t)(b_esi - s_jmp[j].esi);
+                if (d_esp >= -0x100 && d_esp <= 0x100 &&
+                    d_ebp >= -0x100 && d_ebp <= 0x100 &&
+                    d_ebx >= -0x100 && d_ebx <= 0x100 &&
+                    d_edi >= -0x100 && d_edi <= 0x100 &&
+                    d_esi >= -0x100 && d_esi <= 0x100)
+                    continue;   /* agreed: pass 1 would have taken it */
+                /* luaD_pcall frame layout: buf = ebp - 68. */
+                structural = (cand + 68u == s_jmp[j].ebp);
+                chain = structural &&
+                    recomp_lj_frame_live(mem, stack_lo, stack_hi,
+                                         s_jmp[j].ebp);
+                if (!chain) {
+                    if (s_lj_fb_trust_skip_logged < 5) {
+                        s_lj_fb_trust_skip_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                            "(structural=%d chain=%d) (bad buf 0x%08X)\n",
+                            cand, structural, chain, bad_buf);
+                        fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                            "(structural=%d chain=%d) (bad buf 0x%08X)",
+                            cand, structural, chain, bad_buf);
+#endif
+                    }
+                    continue;
+                }
+                i = j;
+                slot_buf = cand;
+                trust_slot = 1;
+                t_esp = d_esp; t_ebp = d_ebp; t_ebx = d_ebx;
+                t_edi = d_edi; t_esi = d_esi;
+                break;
+            }
+        }
+    }
     if (i < 0) {
         static volatile int s_lj_fb_none_logged;
         if (s_lj_fb_none_logged < 5) {
@@ -2377,15 +2530,29 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
         static volatile int s_lj_fb_logged;
         if (s_lj_fb_logged < 5) {
             s_lj_fb_logged++;
-            fprintf(stderr,
-                "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)\n",
-                bad_buf, slot_buf, status);
-            fflush(stderr);
+            if (trust_slot) {
+                fprintf(stderr,
+                    "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u)\n",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status);
+                fflush(stderr);
 #ifdef __ANDROID__
-            moh_lj_logf(
-                "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)",
-                bad_buf, slot_buf, status);
+                moh_lj_logf(
+                    "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u)",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status);
 #endif
+            } else {
+                fprintf(stderr,
+                    "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)\n",
+                    bad_buf, slot_buf, status);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)",
+                    bad_buf, slot_buf, status);
+#endif
+            }
         }
     }
 
