@@ -7887,3 +7887,161 @@ re-measured.
    all and the longjmp resumed a dead frame. That
    refutes the H1 proof; report the crash pc, not the
    halt.
+
+## Round 57: pass 2 declines on its first exercise -- structural=1 chain=0 (16:13 log, build 56, 615 lines, NO crash)
+
+### What the 16:13 log proved: round 55 FINALLY exercised, the chain walk is the new blocker
+
+- Log `moh-android-log-20261210-161329_0_pajg.zip`, generated
+  2026-12-10 16:13:29 -03. Current session (no crash marker,
+  current or previous): started 16:07:46, game start tapped
+  16:08:18, ran ~341 s (~5.7 min, as asked). 615 lines, NO
+  crash, NO SIGSEGV/SIGABRT. Build 56 PROVEN by the log
+  itself: the `[LONGJMP] trust skip` line exists only in
+  build 56 (pass 2 is new in 56), and the `[NEG1] write`
+  line only in 55+ -- no build-identity doubt this time.
+- Trajectory (old repairs re-proven on the way): rehash
+  repair zeroed 20 bucket slots (1, 2, 3, 6, 8, 9, 11, 14,
+  15, 17, 19, 20, 21, 22, 23, 24, 25, 27, 29, 30) +
+  cursor memory cut (`rehash cursor 0x00F8007E self-loop
+  (garbage) -- memory cut, retrying each beat (new bucket
+  27)`); 26DDE0 call #1 entry=0x00F7F3F0 exit=0x00F7F3F4
+  espFix=+0 depth=0. Game icall: 14054 (t=+76 s) -> 14398
+  (t=+80 s) -> 15070 (t=+142.9 s) -> 15093 (t=+145-151 s,
+  frozen). `game_frames=3`, `render_frames=1258`,
+  `game_vb=0`. Stack in this session: 0x00780000..0x00F80000
+  (8 MB), image 0x00011000..0x00541490.
+- **Round 55 FINALLY EXERCISED and PROVEN:**
+  `[NEG1] guest -1 read emulated as 0 (2 total)` and
+  `[NEG1] guest -1 write skipped as no-op (1 total)` at
+  ~t=+78-80 s, icall 14054 -> 14398 -- the rehash re-link
+  store that crashed build 54 at icall 14109 is now a
+  no-op and the game sails past it. The store emulation
+  works. (Round 55 waited two sessions for a -1 store
+  fault; heap corruption is run-dependent.)
+- Zero `[TYPENAME]` lines: the typename-table load did
+  not fault again (the CONCAT value's tag was valid).
+  Round 52 still untested, not refuted.
+- The game reached `luaD_throw` again at icall 15093
+  (frozen t=+145-151 s): the [26E380] lines intern
+  `"attempt to "`, `"concatenate"`, `" a "` (the Lua error
+  fragments), then `"lookup str unreadable (len 0)"`, then
+  at ~t=+152 s:
+  `[LONGJMP] fallback skip: slot buf 0x00F7F464 disagrees
+  with setjmp-time copy (d_esp=-13719244 d_ebp=-13722941
+  d_ebx=+16275872 d_edi=-3 d_esi=+0) (bad buf 0x206E6924)`
+  `[LONGJMP] trust skip: slot buf 0x00F7F464 disagrees
+  with setjmp-time copy (structural=1 chain=0) (bad buf
+  0x206E6924)`
+  `[LONGJMP] fallback declined: no live slot agreed with
+  setjmp-time copy (bad buf 0x206E6924) (slots=1 live=1)`
+  `[LONGJMP] refusing garbage buf 0x206E6924 value=1
+  (readable=0 esp=0x00000000 eip=0x00000000) -- skipping
+  guest longjmp`
+  `[KERNEL] *** KeBugCheck: code=0x00000000 ***`
+  `[KERNEL] KeBugCheck halt: parking guest thread`.
+  Same slot, same deltas, same bad buf as rounds 53/54/56
+  -- the FOURTH decline. After the halt the game thread
+  is parked (icall frozen at 15093 for the game; the
+  heartbeat's icall_count keeps rising from other threads
+  only: 18343 at t=+153 s -> 312881 at t=+341 s).
+
+### Diagnosis: the chain walk failed, but the chain is not independent evidence
+
+- structural=1 means cand+68 == slot.ebp: buf 0x00F7F464,
+  slot.ebp 0x00F7F4A8 -- the slot copy IS a luaD_pcall
+  arming (buf = ebp-68, recomp_0016.c:23017).
+- The chain walk (`recomp_lj_frame_live`) starts at g_ebp
+  and follows MEM32(ebp) links, requiring strictly
+  increasing links inside [0x00780000, 0x00F80000). It
+  returned 0. The walk reads the saved-ebp links between
+  the throwing frame and the pcall frame -- the same stack
+  region the corruption already overwrote.
+- Decoded from the deltas (verified in python): buf
+  MEM32(+0x00) = 0x00268F6B, MEM32(+0x10) = 0x00269D80
+  (code addresses), and the ebx word decodes to heap ptr
+  0x00F859A0. The buf now holds a slice of stack data
+  (return addresses + pointers): a stack slice was copied
+  over the jmp_buf, and the same copy plausibly broke a
+  chain link. A codegen contribution is also possible:
+  luaD_throw (sub_0026A530) is `fpo_leaf` -- it never
+  publishes g_ebp -- so the walk starts at the nearest
+  framed ancestor's ebp, and any frameless/clobbering
+  frame on the path breaks the strictly-increasing
+  assumption (only 31 of 1000 functions in recomp_0016.c
+  are standard_frame; luaG_typeerror and luaO_pushfstring
+  are both fpo_leaf).
+- A broken chain therefore cannot overturn the round-56
+  elimination proof (slots=1: the slot IS the live
+  pcall's). The chain was belt-and-braces; it failed
+  spuriously on first exercise because it walks the
+  corrupt region. This is exactly the outcome the
+  round-56 doc anticipated ("the chain walk itself may
+  also be broken ... the skip line alone cannot tell
+  which; the next step is a diagnostic logging the chain
+  itself").
+- THE FIX (this round): pass 2 now trusts on structural
+  AND (chain OR frame-return-address). The return-address
+  proof reads ONE cell, [slot.ebp+4] -- the return
+  address the caller pushed -- and checks it against the
+  five known luaD_pcall return sites (0x00268AD5,
+  0x00268B46, 0x0026AFB2, 0x0026B096, 0x0026B121; every
+  direct RECOMP_ABI_CALL site in the game, zero icall
+  sites, enumerated from the generated code). It is the
+  load-bearing check for the take-over: once longjmp
+  lands, the setjmp-return path pops ebp and rets to
+  [ebp+4], while the other frame cells ([ebp+8] L,
+  [ebp-72] saved errorJmp, [ebp-4] status) can only
+  misdirect the error handling, never wild-jump. The walk
+  is kept as a logged diagnostic (its trace rides on the
+  trust-skip line: walk_n, walk_stop, first 4 links) so
+  the next log still shows exactly where the chain
+  breaks. Same switch, `RECOMP_LONGJMP_TRUST_SLOT`
+  (default 1); `=0` restores round-53 behavior exactly.
+- The take-over itself is unchanged: status written to
+  slot_buf+0x40 from g_edx (default LUA_ERRRUN 2),
+  regs restored from the slot copy (never from the
+  buffer), `s_jmp_used = i + 1` trim, native longjmp.
+
+### Verification
+
+- Local NDK syntax-only compile of
+  `xbox_memory_layout.c` (aarch64-linux-android26-clang,
+  same include paths as the CI build) exits 0 with
+  ZERO errors; 9 warnings, all pre-existing (format `%lu`
+  vs DWORD, `/*` in a comment at kernel.h:501), none from
+  the new code.
+- Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- live pcall slot
+   buf 0x00F7F464 buffer disagrees (d_esp=-13719244
+   ...) -- trusting slot copy (status=2 chain=0 retok=1)`
+   -- the return-address proof fired; then icall
+   advancing past 15120 as luaD_pcall returns the error
+   and the game continues. That is the fix working; the
+   next freeze/error after it is a new round.
+2. `... trusting slot copy (status=2 chain=1 retok=...)`
+   -- the chain worked this time; same outcome,
+   different proof.
+3. `[LONGJMP] trust skip: slot buf 0x00F7F464 ...
+   (structural=1 chain=0 retok=0 retaddr=0x........
+   walk_n=N walk_stop=S walk=0x........,...)` -- BOTH
+   proofs failed. Read retaddr: if it is not one of the
+   five sites, [ebp+4] is corrupt too and the frame's
+   stack area is wider-corrupt than the buf. Read the
+   walk trace: walk_stop=1 means g_ebp/target out of
+   range (walk never started), =2 a non-increasing link
+   at step walk_n, =3 a link out of range, =4 the
+   64-step limit. That trace is the next round's
+   evidence.
+4. `[LONGJMP] fallback declined ... (slots=1 live=1)`
+   again with no trust line at all -- pass 2 never found
+   a live candidate (structural=0, i.e. the slot copy is
+   not a luaD_pcall arming after all).
+5. A host crash (SIGSEGV) in the render thread right
+   after a trust-take line -- the slot was stale after
+   all and the longjmp resumed a dead frame. That
+   refutes the round-56 elimination proof; report the
+   crash pc, not the halt.
