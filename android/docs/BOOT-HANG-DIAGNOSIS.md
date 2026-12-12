@@ -8285,3 +8285,65 @@ round-31/32/36 heartbeat repair (RECOMP_1B9FC5_REPAIR).
 Next log should show `[1B9FC5] insert guard: ... skipping
 insert, block leaked`, icall past 14630, and -- if the
 throw is reached -- the round-58 sole-slot trust line.
+
+## Round 62 -- entry guard for the string-table lookup (sub_0026E380)
+
+Build 61 log (16:21:41-16:27:23, 420 lines, no crash): the
+round-61 insert guard fired 5x (garbage blocks 0x18461127,
+0x00000018, 0x756C6188 skipped), the round-60 concat guard
+fired 2x (last=-227298346/-227298343), and the round-58
+sole-slot trust fired for the first time (`trusting slot copy
+(status=5 chain=0 retok=0 sole=1 ...)`): the game resumed
+after luaD_throw, icall reached 14941, game_frames=3,
+render_frames=449, no D3D/NV2A sync, no KeBugCheck. Then it
+froze inside sub_0026E380 (caller sub_0026DDE0+0xC20) looking
+up "attempt to " (len 11), eax=0x00F9007E ecx=2 (bucket)
+edx=0x5183C1C2 (hash), t=+82 s to the last heartbeat
+t=+334 s. The heartbeat chain repair fired once (~t=+88 s):
+1-node self-loop at 0x00F9007E, bucket-2 slot 0x00F94D08
+zeroed (table 0x00F94770 base 0x00F94D00 count 64), register
+cursor cut -- and never freed the walk.
+
+Why the cut lost: by code the gate stays open every frozen
+beat (sampleFunc stays sub_0026DDE0, frozenSamples only
+grows -- the [DEADLOCK?] count climbs 6..240 s) and
+`*g_hb_eax = 0` repeats every beat, so this is not a latch
+or gate failure. The cut is a race: the generated walk
+(recomp_0016.c loc_0026E3E5) is `eax = MEM32(eax); cmp
+eax,0; jne` with eax = g_eax (TLS), so the heartbeat's 0
+only wins if it lands between the advance store and the
+compare's reload; any other write is overwritten by the
+next advance store (MEM32(0x00F9007E) == 0x00F9007E). It won
+within one beat in the three earlier episodes of the same
+log ("__gc", "end", "or") and lost ~125 beats in a row
+here -- the window is a few instructions of an iteration
+dominated by __emutls_get_address calls (most samples land
+there). The register cut cannot be the mechanism of record
+for a header/garbage back edge.
+
+Fix: GOT entry guard on sub_0026E380 (RECOMP_26E380_GUARD,
+default 1), validating the target bucket's chain before the
+walk loads the head -- deterministic, no race, every caller
+covered. Args at entry (esp = E): L=[E+4], str=[E+8],
+len=[E+0xC]; table=MEM32(L+0x10), base=MEM32(table),
+count=MEM32(table+8), head=MEM32(base + ((count-1) &
+hash)*4). The hash is replicated exactly from the generated
+code (step=(len>>5)+1; for i=len; i>=step; i-=step: hash ^=
+str[i-1] + (hash<<5) + (hash>>2), seeded with len) --
+verified against the log's edx values: "end"=0x3246B,
+"or"=0x162B, "__gc"=0x71CC66, "attempt to "=0x5183C1C2.
+The chain is traced with a 128-node visited set; a cycle, a
+misaligned node (a TString from the allocator is at least
+4-aligned; 0x00F9007E is not), an unreadable link, or a
+chain over 128 nodes zeroes the slot (re-read first, never
+blind) and the real lookup inserts a fresh entry. Orphaned
+entries stay valid memory; nothing in the heap header is
+written. Frame validation failure (unreadable args/table,
+non-power-of-two count, len > 64 KiB) passes through
+untouched. The heartbeat repair stays as backstop.
+
+Next log should show `[26E380] entry hook call #1 ...` and,
+at the first corrupt bucket, `[26E380] entry guard: bucket
+N slot ... -- chain cycle/misaligned node, slot zeroed
+(lookup will insert)`, with icall past 14941 and no freeze
+in the lookup.

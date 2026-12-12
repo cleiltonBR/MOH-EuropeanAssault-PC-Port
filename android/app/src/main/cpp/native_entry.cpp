@@ -2252,6 +2252,185 @@ static bool moh_1b9fc5_hook_install(void)
     return true;
 }
 
+/* Round 62: entry guard for sub_0026E380 (luaS_newlstr, the Lua
+ * string-table lookup).
+ *
+ * WHY (16:21 log, build 61, 420 lines, NO crash): the round-61
+ * insert guard fired 5x, the round-60 concat guard 2x, and the
+ * round-58 sole-slot trust fired for the first time -- the game
+ * resumed after luaD_throw, icall 14941 -- then froze inside
+ * sub_0026E380 (caller sub_0026DDE0+0xC20) looking up
+ * "attempt to " (len 11), eax=0x00F9007E ecx=2 (bucket)
+ * edx=0x5183C1C2 (hash), frozen t=+82 s..+334 s. The heartbeat
+ * chain repair fired once (~t=+88 s): 1-node self-loop at
+ * 0x00F9007E, bucket-2 slot 0x00F94D08 zeroed, register cursor
+ * cut -- and never freed the walk, though by code the gate
+ * stays open every frozen beat (sampleFunc stays
+ * sub_0026DDE0, frozenSamples only grows: the [DEADLOCK?]
+ * count climbs 6..240 s) and *g_hb_eax = 0 repeats every beat.
+ * The cut is a race: the generated walk (recomp_0016.c
+ * loc_0026E3E5) is `eax = MEM32(eax); cmp eax,0; jne` with
+ * eax = g_eax (TLS), so the heartbeat's 0 only wins if it
+ * lands between the advance store and the compare's reload;
+ * a write at any other point is overwritten by the next
+ * advance store (MEM32(0x00F9007E) == 0x00F9007E). It won
+ * within one beat in the three earlier episodes of the same
+ * log ("__gc", "end", "or") and lost ~125 beats in a row
+ * here -- the window is a few instructions of an iteration
+ * dominated by __emutls_get_address calls (most samples land
+ * there), so the register cut cannot be the mechanism of
+ * record for a header/garbage back edge.
+ *
+ * THE GUARD: validate the target bucket's chain at entry,
+ * before the walk loads the head -- deterministic, no race,
+ * every caller covered. Args at entry (esp = E): L=[E+4],
+ * str=[E+8], len=[E+0xC] (prologue: ebx=len, esi=str,
+ * table=MEM32(L+0x10), base=MEM32(table), count=MEM32(table+8),
+ * head=MEM32(base + ((count-1) & hash)*4)). The hash is
+ * replicated exactly from the generated code (step=(len>>5)+1;
+ * for i=len; i>=step; i-=step: hash ^= str[i-1] + (hash<<5) +
+ * (hash>>2), hash seeded with len) -- verified against the
+ * log's edx values: "end"=0x3246B, "or"=0x162B,
+ * "__gc"=0x71CC66, "attempt to "=0x5183C1C2. The chain is
+ * traced with a 128-node visited set; a cycle, a misaligned
+ * node (a TString from the allocator is at least 4-aligned;
+ * 0x00F9007E is not), an unreadable link, or a chain longer
+ * than 128 (the table holds dozens of names) means the bucket
+ * cannot be walked safely, so the slot is zeroed (re-read
+ * first, never blind) and the real lookup then sees an empty
+ * bucket and inserts a fresh entry. Orphaned entries stay
+ * valid memory; a later lookup re-interns. Nothing in the
+ * heap header is ever written. Any validation failure of the
+ * frame itself (unreadable args/table, non-power-of-two
+ * count, len > 64 KiB) passes through untouched -- the guard
+ * only ever zeroes a slot it proved corrupt. The heartbeat
+ * repair stays as backstop. Gated on RECOMP_26E380_GUARD
+ * (default 1); =0 skips the install. */
+static void (*g_26e380_real_fn)(void) = nullptr;
+static unsigned g_26e380_calls_logged = 0;
+static unsigned g_26e380_trips_logged = 0;
+
+extern "C" void moh_26e380_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t luaState = 0, str = 0, len = 0;
+    uint32_t table = 0, base = 0, count = 0;
+    bool frameOk = heapMem32(esp + 4u, &luaState) &&
+                   heapMem32(esp + 8u, &str) &&
+                   heapMem32(esp + 0xCu, &len) &&
+                   len <= 0x10000u &&
+                   heapMem32(luaState + 0x10u, &table) &&
+                   heapMem32(table, &base) && base != 0 &&
+                   heapMem32(table + 8u, &count) &&
+                   count != 0 && count <= 4096u &&
+                   (count & (count - 1u)) == 0;
+    uint32_t bucket = 0, head = 0;
+    bool bad = false;
+    const char* why = "";
+    if (frameOk) {
+        uint32_t hash = len;
+        const uint32_t step = (len >> 5) + 1u;
+        for (uint32_t i = len; i >= step; i -= step) {
+            uint8_t b = 0;
+            if (!heapMem8(str + i - 1u, &b)) {
+                frameOk = false;
+                break;
+            }
+            hash ^= (uint32_t)b + (hash << 5) + (hash >> 2);
+            if (i < step + step)
+                break;
+        }
+        if (frameOk) {
+            bucket = (count - 1u) & hash;
+            if (!heapMem32(base + bucket * 4u, &head))
+                frameOk = false;
+        }
+    }
+    if (frameOk && head != 0) {
+        uint32_t visited[128];
+        uint32_t nvis = 0;
+        uint32_t cur = head;
+        while (cur != 0) {
+            if ((cur & 3u) != 0) {
+                bad = true;
+                why = "misaligned node";
+                break;
+            }
+            bool repeat = false;
+            for (uint32_t i = 0; i < nvis; ++i)
+                if (visited[i] == cur)
+                    repeat = true;
+            if (repeat) {
+                bad = true;
+                why = "chain cycle";
+                break;
+            }
+            if (nvis >= 128u) {
+                bad = true;
+                why = "chain exceeds 128 nodes";
+                break;
+            }
+            visited[nvis++] = cur;
+            uint32_t next = 0;
+            if (!heapMem32(cur, &next)) {
+                bad = true;
+                why = "unreadable link";
+                break;
+            }
+            cur = next;
+        }
+    }
+    if (g_26e380_calls_logged < 4) {
+        ++g_26e380_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26E380] entry hook call #%u len=%u bucket=%u"
+                 " head=0x%08X (%s)",
+                 g_26e380_calls_logged, len, bucket, head,
+                 !frameOk ? "frame unreadable, pass"
+                          : (bad ? "bad" : "ok"));
+        appendRuntimeLog(line);
+    }
+    if (bad) {
+        uint32_t slotNow = 0;
+        const bool zeroed =
+            heapMem32(base + bucket * 4u, &slotNow) &&
+            slotNow == head &&
+            heapMem32Write(base + bucket * 4u, 0);
+        if (g_26e380_trips_logged < 8) {
+            ++g_26e380_trips_logged;
+            char line[320];
+            snprintf(line, sizeof(line),
+                     "[26E380] entry guard: bucket %u slot"
+                     " 0x%08X head 0x%08X len %u -- %s, slot %s"
+                     " (lookup will insert)",
+                     bucket, base + bucket * 4u, head, len, why,
+                     zeroed ? "zeroed" : "NOT zeroed (changed)");
+            appendRuntimeLog(line);
+        }
+    }
+    if (g_26e380_real_fn) g_26e380_real_fn();
+}
+
+static bool moh_26e380_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_26E380_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[26E380] entry hook skipped"
+                         " (RECOMP_26E380_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "26E380", "sub_0026E380",
+        (uintptr_t)&moh_26e380_entry_hook);
+    if (!real) return false;
+    g_26e380_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -6867,6 +7046,12 @@ void initializeXboxRuntimeLocked() {
      * logs; a garbage block then spins in the insert walk as
      * before, with the heartbeat repair as fallback. */
     moh_1b9fc5_hook_install();
+    /* Round 62: install the sub_0026E380 (luaS_newlstr) entry
+     * guard (PLT/GOT redirect) -- see moh_26e380_hook_install
+     * above. A failed install only logs; a corrupt bucket chain
+     * then spins in the lookup walk as before, with the
+     * heartbeat register cut as fallback. */
+    moh_26e380_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
