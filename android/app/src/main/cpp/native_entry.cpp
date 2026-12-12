@@ -2130,6 +2130,128 @@ static bool moh_26c660_hook_install(void)
     return true;
 }
 
+/* Round 61: entry guard for sub_001B9FC5 (game-heap free-list
+ * insert).
+ *
+ * WHY (15:19 log, build 60, 388 lines, NO crash): the round-60
+ * concat guard did not need to trip -- its one entry logged
+ * total=6 last=8 sumLen=36 (ok) -- and icall passed the old
+ * freeze (14117 -> 14456 -> 14630), the 1D2AA0 null-head cut
+ * fired, then the game froze at icall 14630 from t=+132 s to
+ * the last heartbeat t=+365 s, game_frames=3, no
+ * [LONGJMP]/KeBugCheck/D3D sync -- luaD_throw still not
+ * reached. The sampler puts the render thread inside
+ * sub_001B9FC5's address-ordered insert walk (caller
+ * sub_001BA030+0x19B8, the game free()), heartbeat registers
+ * frozen at eax=0xC1C89B24 ecx=0x756C6188 edx=0xFFFFFFFF.
+ * The round-31 heartbeat repair declined: "[1B9FC5] bin 0
+ * head unreadable (block 0x756C6188, mid 0xC1C89B24) -- no
+ * trace". The block being inserted is itself garbage
+ * (0x756C6188 is the ASCII bytes "halu"), so the walk
+ * follows +0x10/+0x14 links through mapped garbage forever
+ * -- 1B9FC5 has no null test -- and the repair, which keys
+ * off the block, cannot even name the bin. Whether free()
+ * was handed a garbage pointer or coalescing adopted a
+ * garbage neighbour (ebx=MEM32(ebx+0xC)), the insert is the
+ * choke point: every free() passes through it exactly once.
+ *
+ * THE GUARD: at entry eax=head, ecx=block (register args, no
+ * stack args; the function returns with esp+=4). Validate
+ * before the walk: head must be one of the 64 bin heads in
+ * the table at 0x5247F8 (free() loads it from there); block
+ * must lie in the game-heap arena, the 64 MiB physical alias
+ * [0x80000000, 0x84000000) where every observed block lives
+ * (0x81000010 sentinel region, 0x838xxxxx, 0x839xxxxx); and
+ * the sentinel's first/last (MEM32(head+0x20),
+ * MEM32(head+0x24)) must each be the sentinel itself
+ * (head+0x10) or an arena address -- anything else cannot
+ * walk safely and the tail writes (MEM32(edi+0x10)=ecx,
+ * MEM32(esi+0x14)=ecx) would be wild. On violation, skip the
+ * insert and return esp+4: the block leaks instead of
+ * spinning, and free() still runs its callback check and
+ * unlock, so no lock is leaked. Cycles in an otherwise sane
+ * list stay with the proven round-31/32/36 heartbeat repair
+ * (RECOMP_1B9FC5_REPAIR). Gated on RECOMP_1B9FC5_GUARD
+ * (default 1); =0 skips the install. */
+static void (*g_1b9fc5_real_fn)(void) = nullptr;
+static unsigned g_1b9fc5_calls_logged = 0;
+static unsigned g_1b9fc5_skips_logged = 0;
+
+static bool moh_1b9fc5_arena_addr(uint32_t va)
+{
+    return va >= 0x80000000u && va < 0x84000000u;
+}
+
+extern "C" void moh_1b9fc5_entry_hook(void)
+{
+    const uint32_t head = g_eax;
+    const uint32_t block = g_ecx;
+    bool headOk = false;
+    if (head != 0) {
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t entry = 0;
+            if (heapMem32(0x5247F8u + i * 4u, &entry) &&
+                entry == head) {
+                headOk = true;
+                break;
+            }
+        }
+    }
+    uint32_t first = 0, last = 0;
+    const bool linksOk = headOk &&
+        heapMem32(head + 0x20u, &first) &&
+        heapMem32(head + 0x24u, &last) &&
+        (first == head + 0x10u || moh_1b9fc5_arena_addr(first)) &&
+        (last == head + 0x10u || moh_1b9fc5_arena_addr(last));
+    const bool bad = !headOk || !moh_1b9fc5_arena_addr(block) ||
+                     !linksOk;
+    if (g_1b9fc5_calls_logged < 4) {
+        ++g_1b9fc5_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[1B9FC5] entry hook call #%u head=0x%08X"
+                 " block=0x%08X first=0x%08X last=0x%08X (%s)",
+                 g_1b9fc5_calls_logged, head, block, first, last,
+                 bad ? "bad" : "ok");
+        appendRuntimeLog(line);
+    }
+    if (!bad) {
+        if (g_1b9fc5_real_fn) g_1b9fc5_real_fn();
+        return;
+    }
+    if (g_1b9fc5_skips_logged < 8) {
+        ++g_1b9fc5_skips_logged;
+        char line[320];
+        snprintf(line, sizeof(line),
+                 "[1B9FC5] insert guard: head=0x%08X (in table=%d)"
+                 " block=0x%08X first=0x%08X last=0x%08X"
+                 " -- skipping insert, block leaked",
+                 head, headOk ? 1 : 0, block, first, last);
+        appendRuntimeLog(line);
+    }
+    g_eax = 0;
+    g_esp += 4u;
+}
+
+static bool moh_1b9fc5_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_1B9FC5_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[1B9FC5] entry hook skipped"
+                         " (RECOMP_1B9FC5_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "1B9FC5", "sub_001B9FC5",
+        (uintptr_t)&moh_1b9fc5_entry_hook);
+    if (!real) return false;
+    g_1b9fc5_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -6739,6 +6861,12 @@ void initializeXboxRuntimeLocked() {
      * above. A failed install only logs; a garbage-length
      * concat then copies through guest memory as before. */
     moh_26c660_hook_install();
+    /* Round 61: install the sub_001B9FC5 (game-heap free-list
+     * insert) entry guard (PLT/GOT redirect) -- see
+     * moh_1b9fc5_hook_install above. A failed install only
+     * logs; a garbage block then spins in the insert walk as
+     * before, with the heartbeat repair as fallback. */
+    moh_1b9fc5_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

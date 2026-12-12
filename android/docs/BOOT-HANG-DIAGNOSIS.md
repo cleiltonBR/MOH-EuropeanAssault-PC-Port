@@ -8247,3 +8247,41 @@ Next log should show `[26C660] concat guard: ... skipping
 concat, empty string result`, icall past 14117, and --
 if the throw is reached -- the round-58 sole-slot trust
 line. That is the next verdict point.
+
+## Round 61 -- garbage block in the game-heap free-list insert
+
+Build 60 log (15:19:45, 388 lines, no crash): the round-60
+concat guard did not need to trip -- its one entry logged
+`total=6 last=8 sumLen=36 (ok)` -- and icall passed the old
+freeze (14117 -> 14456 -> 14630). The 1D2AA0 null-head cut
+fired on object 0x83978600. Then the game froze at icall
+14630 from t=+132 s to the last heartbeat t=+365 s,
+game_frames=3, no [LONGJMP]/KeBugCheck/D3D sync; luaD_throw
+still not reached, round-58 sole-slot trust still untested.
+
+New freeze: sampler inside sub_001B9FC5's address-ordered
+insert walk, caller sub_001BA030+0x19B8 (game free()),
+registers frozen eax=0xC1C89B24 ecx=0x756C6188
+edx=0xFFFFFFFF. The round-31 heartbeat repair declined:
+`[1B9FC5] bin 0 head unreadable (block 0x756C6188, mid
+0xC1C89B24) -- no trace`. The block being inserted is
+itself garbage (0x756C6188 = ASCII "halu"); 1B9FC5 has no
+null test, so the walk follows +0x10/+0x14 links through
+mapped garbage forever, and the repair -- which keys off
+the block -- cannot even name the bin.
+
+Fix: GOT entry guard on sub_001B9FC5 (RECOMP_1B9FC5_GUARD,
+default 1). At entry eax=head, ecx=block. Validates: head
+is one of the 64 bin heads in the table at 0x5247F8; block
+lies in the game-heap arena [0x80000000, 0x84000000) (the
+64 MiB physical alias where every observed block lives);
+sentinel first/last (head+0x20/head+0x24) are each the
+sentinel (head+0x10) or an arena address. On violation it
+skips the insert and returns esp+4 -- the block leaks, and
+free() still runs its callback check and unlock, so no
+lock leaks. Cycles in a sane list stay with the proven
+round-31/32/36 heartbeat repair (RECOMP_1B9FC5_REPAIR).
+
+Next log should show `[1B9FC5] insert guard: ... skipping
+insert, block leaked`, icall past 14630, and -- if the
+throw is reached -- the round-58 sole-slot trust line.
