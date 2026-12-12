@@ -2392,6 +2392,45 @@ static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
 static RECOMP_TLS int             s_jmp_used;
 
 #ifdef __ANDROID__
+/* Round 65: the errorJmp a luaD_throw should have found. The
+ * 17:38 log (build 64) proves L->errorJmp is already NULL at
+ * the FIRST throw (call #1, L=0x00F94700, status=1) while the
+ * sole pcall slot (buf 0x00F7F3DC) is still armed -- so the
+ * throw takes the panic path into doexit, whose atexit chain
+ * throws again (call #2, garbage L), the round-58 trust
+ * longjmps out of the exit path back into the pcall, and the
+ * next throw (call #3, errorJmp still NULL) panics for real
+ * into KeBugCheck(0). The round-64 frame repair fired exactly
+ * as designed (6 cells, savedErrorJmp snapshot genuinely 0:
+ * no outer pcall), but it cannot help a throw that never
+ * reaches the pcall. Generated code (sub_0026A570) sets
+ * L->errorJmp = ebp-72 and arms buf = ebp-68, so the live
+ * errorJmp for a pcall slot is buf_va - 4; something in the
+ * protected execution zeroes L+0x50 before the throw. This
+ * helper returns that value for the newest slot that is
+ * structurally a luaD_pcall frame for this exact L
+ * (frame_ok, snapshot L matches) and still on the stack
+ * (cur_esp below the pcall ebp; after a normal pcall return
+ * the caller esp is above it, so a genuinely unprotected
+ * throw still panics). 0 = no live pcall for this L. */
+uint32_t recomp_longjmp_live_pcall_errorjmp(uint32_t lua_state,
+                                            uint32_t cur_esp)
+{
+    int j;
+    for (j = s_jmp_used - 1; j >= 0; j--) {
+        if (!s_jmp[j].frame_ok)
+            continue;
+        if (s_jmp[j].f_p8 != lua_state)
+            continue;
+        if (cur_esp >= s_jmp[j].ebp)
+            continue;
+        return s_jmp[j].buf_va - 4u;
+    }
+    return 0;
+}
+#endif
+
+#ifdef __ANDROID__
 /* Round 54: forward declaration -- moh_lj_logf is defined just
  * below (round 46); recomp_setjmp_slot logs slot-list
  * overflows through it so the lines reach moh-runtime.log. */

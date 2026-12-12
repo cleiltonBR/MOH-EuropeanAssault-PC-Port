@@ -8468,3 +8468,58 @@ KeBugCheck halt (icall/game_frames advancing, no
 `[KERNEL] *** KeBugCheck` line) or, if it still halts, the
 last [26A530]/[2BE46B] lines naming the exact path
 (errorJmp=0 panic vs a non-Lua abort caller).
+
+## Round 65: errorJmp already NULL at the first throw
+
+Log 17:38 (build 64, 674 lines, no crash). The round-64
+diagnostic hooks named the path exactly. Guards 60-63 all
+fired again (lookup 8x, rehash 8 slots zeroed, insert 5x,
+concat 2x) and the frame repair fired as designed
+(`[LONGJMP] frame repair: 6 pcall frame cell(s) restored
+... L 0xFFFFD8EF->0x00F94700 savedErrorJmp
+0x00F94700->0x00000000 ret 0x00F94700->0x00268AD5`). But
+the main thread still parked in KeBugCheck(0), because
+L->errorJmp was already NULL at the FIRST throw:
+
+- `[26A530] luaD_throw call #1 L=0x00F94700
+  errorJmp=0x00000000 status=1 ret=0x002706A7 (PANIC PATH)`
+  then `[2BE46B] abort/exit call #1 ret=0x0026A561 arg=1`.
+  The panic path runs doexit; its atexit chain (1D2AA0
+  release, free-list inserts) throws again:
+- `[26A530] call #2 L=0x0034B270 errorJmp=0x206E6920
+  status=5` -- the round-58 sole-slot trust longjmps out of
+  the exit path back into the pcall (frame repair above),
+  one error message formats cleanly (concat #4 ok), then:
+- `[26A530] call #3 L=0x00F94700 errorJmp=0x00000000
+  status=1 (PANIC PATH)`, abort #2, KeBugCheck(0) halt.
+  game_frames=3 throughout; the icall storm after the halt
+  is workers in CS/wait, not progress.
+
+The savedErrorJmp snapshot is genuinely 0 (no outer pcall),
+so the epilogue restore was correct; the defect is earlier:
+something in the protected execution zeroes L+0x50 before
+the first throw, while the sole pcall slot (buf
+0x00F7F3DC) is still armed. Generated sub_0026A570 sets
+L->errorJmp = ebp-72 and arms buf = ebp-68, so the live
+errorJmp is buf-4.
+
+Fix: the luaD_throw entry hook now repairs a NULL
+errorJmp when a live pcall frame for that exact L is still
+on the stack. New helper
+recomp_longjmp_live_pcall_errorjmp(lua_state, cur_esp) in
+xbox_memory_layout.c returns buf_va-4 for the newest slot
+that is structurally a luaD_pcall frame (frame_ok,
+snapshot L matches) with cur_esp below the pcall ebp --
+after a normal pcall return the caller esp is above it, so
+a genuinely unprotected throw still panics. The hook
+writes L+0x50 before the real luaD_throw runs and logs
+`(errorJmp repaired from live pcall slot)`. Gated on
+RECOMP_26A530_REPAIR (default 1); =0 restores the
+diagnostic-only hook. Windows build untouched (helper is
+__ANDROID__-only, hook is Android-only).
+
+Next log should show `[26A530] luaD_throw call #1 ...
+(errorJmp repaired from live pcall slot)`, no [2BE46B]
+panic line, no KeBugCheck, and the pcall caller handling
+status=1 -- icall/game_frames advancing past this point,
+or the next stall named by the sampler/guards.

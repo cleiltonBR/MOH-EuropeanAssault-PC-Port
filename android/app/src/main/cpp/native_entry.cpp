@@ -2639,6 +2639,24 @@ static bool moh_26e240_hook_install(void)
 static void (*g_26a530_real_fn)(void) = nullptr;
 static unsigned g_26a530_calls_logged = 0;
 
+/* Round 65: errorJmp repair. The 17:38 log (build 64) proves
+ * L->errorJmp is already NULL at the first luaD_throw while
+ * the sole pcall slot is still armed, so the throw panics
+ * into doexit; the atexit chain throws again, the round-58
+ * trust longjmps out of the exit path, and the next throw
+ * panics into KeBugCheck(0). The round-64 frame repair fired
+ * as designed but cannot help a throw that never reaches the
+ * pcall. If a live pcall frame for this exact L is still on
+ * the stack (recomp_longjmp_live_pcall_errorjmp in
+ * xbox_memory_layout.c), restore L->errorJmp = buf-4 before
+ * the real luaD_throw runs, so it longjmps to the pcall and
+ * the caller sees the error status. A genuinely unprotected
+ * throw (no live pcall, or pcall already returned) is left
+ * alone and still panics. Gated on RECOMP_26A530_REPAIR
+ * (default 1); =0 restores the diagnostic-only hook. */
+extern "C" uint32_t recomp_longjmp_live_pcall_errorjmp(
+    uint32_t lua_state, uint32_t cur_esp);
+
 extern "C" void moh_26a530_entry_hook(void)
 {
     const uint32_t esp = g_esp;
@@ -2648,6 +2666,18 @@ extern "C" void moh_26a530_entry_hook(void)
     heapMem32(esp + 8u, &status);
     if (luaState)
         heapMem32(luaState + 0x50u, &errorJmp);
+    bool repaired = false;
+    if (luaState && errorJmp == 0) {
+        const char* off = getenv("RECOMP_26A530_REPAIR");
+        if (!off || *off != '0') {
+            const uint32_t live =
+                recomp_longjmp_live_pcall_errorjmp(luaState, esp);
+            if (live && heapMem32Write(luaState + 0x50u, live)) {
+                errorJmp = live;
+                repaired = true;
+            }
+        }
+    }
     if (g_26a530_calls_logged < 16) {
         ++g_26a530_calls_logged;
         char line[256];
@@ -2656,7 +2686,10 @@ extern "C" void moh_26a530_entry_hook(void)
                  " errorJmp=0x%08X status=%u ret=0x%08X%s",
                  g_26a530_calls_logged, luaState, errorJmp,
                  status, ret,
-                 errorJmp == 0 ? " (PANIC PATH: no errorJmp)" : "");
+                 repaired
+                     ? " (errorJmp repaired from live pcall slot)"
+                     : errorJmp == 0
+                           ? " (PANIC PATH: no errorJmp)" : "");
         appendRuntimeLog(line);
     }
     if (g_26a530_real_fn) g_26a530_real_fn();
