@@ -2423,6 +2423,46 @@ static int recomp_lj_pcall_retaddr_ok(const uint8_t *mem,
  * still shows exactly where the chain breaks. Same switch,
  * RECOMP_LONGJMP_TRUST_SLOT (default 1).
  *
+ * Round 58 (22:12 log, build 57, NO crash): pass 2 rejected
+ * again -- trust skip structural=1 chain=0 retok=0
+ * retaddr=0x00F859A0 walk_n=1 walk_stop=2, same slot buf
+ * 0x00F7F464, same deltas, (slots=1 live=1), then refusal +
+ * KeBugCheck halt; the game thread froze at icall 15148 and
+ * only other threads advanced icall after the halt. Both
+ * round-56/57 proofs read guest stack cells (the saved-ebp
+ * chain, [ebp+4]) in the very region the corruption
+ * overwrote: [ebp+4] now holds the same heap pointer
+ * 0x00F859A0 decoded from the buf deltas, and the walk's
+ * first link is already non-increasing. No guest-memory
+ * check can prove this frame live -- that is what the
+ * corruption took. What remains is the round-56 elimination
+ * proof itself, which needs no guest memory: the throw is
+ * inside a luaD_pcall, the setjmp site arms a slot
+ * unconditionally on every luaD_pcall entry, no removal path
+ * ran, and the list holds exactly ONE entry -- so that entry
+ * IS the live pcall's slot. THE FIX: pass 2 also trusts on
+ * structural AND sole-slot (s_jmp_used == 1); with more than
+ * one slot the chain/retaddr proofs are still required, so a
+ * stale entry among many is never trusted on elimination
+ * alone. Correction to round 57's reasoning: [ebp+4] is NOT
+ * load-bearing in the recompiled code -- sub_0026A570's
+ * generated epilogue is "esp = ebp; POP32(esp, ebp);
+ * esp += 4; return", a native C return to the real caller;
+ * [ebp+4] is never read as a code address. The frame cells
+ * the epilogue DOES read are [ebp+8] (L), [ebp-72] (saved
+ * errorJmp), [ebp-4] (status -- written by the take-over),
+ * the esi pop cell and [ebp] (saved caller ebp); the
+ * trusting line now logs them all so the next log shows
+ * exactly what the epilogue consumed. Two take-over repairs
+ * ride along: g_esp is restored to the slot's setjmp-time
+ * esp (not esp-4 -- the generated setjmp site captures the
+ * slot BEFORE pushing the return address, so esp-4 left the
+ * epilogue's "esp += 8; POP32(esp, esi)" reading the pushed
+ * 0 argument instead of the saved esi), and the esi pop cell
+ * [ebp-0x4C] is rewritten from the slot copy before the
+ * longjmp. Same switch, RECOMP_LONGJMP_TRUST_SLOT
+ * (default 1); =0 restores round-53 behavior exactly.
+ *
  * Takes the fallback (longjmps, never returns) or declines
  * (returns normally). */
 static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
@@ -2445,7 +2485,8 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
      * take-over restores from the slot copy despite the buffer
      * disagreeing; t_* carry the deltas for its log line. */
     int trust_slot = 0;
-    int t_chain = 0, t_retok = 0;
+    int t_chain = 0, t_retok = 0, t_sole = 0;
+    uint32_t t_f_m72 = 0, t_f_0 = 0, t_f_p4 = 0, t_f_p8 = 0;
     int32_t t_esp = 0, t_ebp = 0, t_ebx = 0, t_edi = 0, t_esi = 0;
 
     /* The game's own fixed global jmp_bufs (recomp_0015.c: sub_0023F580
@@ -2532,7 +2573,7 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
             for (j = s_jmp_used - 1; j >= 0; j--) {
                 uint32_t cand = s_jmp[j].buf_va;
                 int32_t d_esp, d_ebp, d_ebx, d_edi, d_esi;
-                int structural, chain, retok;
+                int structural, chain, retok, sole;
                 uint32_t retaddr = 0;
                 if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
                     continue;
@@ -2567,20 +2608,30 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
                 retok = structural &&
                     recomp_lj_pcall_retaddr_ok(mem, stack_lo, stack_hi,
                                                s_jmp[j].ebp, &retaddr);
-                if (!chain && !retok) {
+                /* Round 58: both proofs above read guest stack
+                 * cells in the region the corruption overwrote
+                 * (build 57: retaddr=0x00F859A0, walk broken at
+                 * step 1), so neither can ever pass here. When
+                 * the list holds exactly one slot, the round-56
+                 * elimination proof identifies it as the live
+                 * pcall's slot without reading guest memory at
+                 * all. With more than one slot, chain/retaddr
+                 * are still required. */
+                sole = structural && s_jmp_used == 1;
+                if (!chain && !retok && !sole) {
                     if (s_lj_fb_trust_skip_logged < 5) {
                         s_lj_fb_trust_skip_logged++;
                         fprintf(stderr,
                             "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
-                            "(structural=%d chain=%d retok=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)\n",
-                            cand, structural, chain, retok, retaddr, s_lj_walk_n, s_lj_walk_stop,
+                            "(structural=%d chain=%d retok=%d sole=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)\n",
+                            cand, structural, chain, retok, sole, retaddr, s_lj_walk_n, s_lj_walk_stop,
                             s_lj_walk_trace[0], s_lj_walk_trace[1], s_lj_walk_trace[2], s_lj_walk_trace[3], bad_buf);
                         fflush(stderr);
 #ifdef __ANDROID__
                         moh_lj_logf(
                             "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
-                            "(structural=%d chain=%d retok=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)",
-                            cand, structural, chain, retok, retaddr, s_lj_walk_n, s_lj_walk_stop,
+                            "(structural=%d chain=%d retok=%d sole=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)",
+                            cand, structural, chain, retok, sole, retaddr, s_lj_walk_n, s_lj_walk_stop,
                             s_lj_walk_trace[0], s_lj_walk_trace[1], s_lj_walk_trace[2], s_lj_walk_trace[3], bad_buf);
 #endif
                     }
@@ -2591,7 +2642,7 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
                 trust_slot = 1;
                 t_esp = d_esp; t_ebp = d_ebp; t_ebx = d_ebx;
                 t_edi = d_edi; t_esi = d_esi;
-                t_chain = chain; t_retok = retok;
+                t_chain = chain; t_retok = retok; t_sole = sole;
                 break;
             }
         }
@@ -2622,13 +2673,40 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
     status = g_edx;
     if (status < 2 || status > 5)
         status = 2;
+    /* Round 58: snapshot the frame cells sub_0026A570's
+     * generated epilogue will read ([ebp-72] saved errorJmp,
+     * [ebp] saved caller ebp, [ebp+4] return address -- never
+     * read as code by the recompiled epilogue, [ebp+8] L) so
+     * the trusting line shows exactly what it consumed.
+     * Bounds-checked; 0 when out of the stack range. */
+    {
+        uint32_t f_ebp = s_jmp[i].ebp;
+        if (f_ebp >= stack_lo + 72u && f_ebp + 12u < stack_hi) {
+            t_f_m72 = *(const uint32_t *)(mem + f_ebp - 72);
+            t_f_0   = *(const uint32_t *)(mem + f_ebp);
+            t_f_p4  = *(const uint32_t *)(mem + f_ebp + 4);
+            t_f_p8  = *(const uint32_t *)(mem + f_ebp + 8);
+        }
+        /* Round 58: rewrite the esi pop cell [ebp-0x4C] from
+         * the slot copy. The epilogue's POP32(esp, esi) reads
+         * it after "esp += 8" from the restored esp; the cell
+         * sits in the corrupt stack region, the copy does not. */
+        if (trust_slot && f_ebp >= stack_lo + 0x4Cu && f_ebp < stack_hi)
+            *(uint32_t *)(wmem + f_ebp - 0x4C) = s_jmp[i].esi;
+    }
     *(uint32_t *)(wmem + slot_buf + 0x40) = status;
 
-    /* Restore the setjmp-time registers from the slot copy. */
+    /* Restore the setjmp-time registers from the slot copy.
+     * Round 58: g_esp is the slot's setjmp-time esp itself,
+     * not esp-4. The generated setjmp site captures the slot
+     * BEFORE pushing the return address (esp = ebp-0x54, args
+     * already pushed), and the epilogue cleans up with
+     * "esp += 8; POP32(esp, esi)"; esp-4 would land the pop
+     * on the pushed 0 argument instead of the saved esi. */
     g_ebx = s_jmp[i].ebx;
     g_edi = s_jmp[i].edi;
     g_esi = s_jmp[i].esi;
-    g_esp = s_jmp[i].esp - 4;
+    g_esp = s_jmp[i].esp;
     g_seh_ebp = s_jmp[i].ebp;
     g_ebp     = g_seh_ebp;
 
@@ -2639,14 +2717,14 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
             if (trust_slot) {
                 fprintf(stderr,
                     "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
-                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d)\n",
-                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok);
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d sole=%d frame=[ebp-72]=0x%08X [ebp]=0x%08X [ebp+4]=0x%08X [ebp+8]=0x%08X)\n",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok, t_sole, t_f_m72, t_f_0, t_f_p4, t_f_p8);
                 fflush(stderr);
 #ifdef __ANDROID__
                 moh_lj_logf(
                     "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
-                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d)",
-                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok);
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d sole=%d frame=[ebp-72]=0x%08X [ebp]=0x%08X [ebp+4]=0x%08X [ebp+8]=0x%08X)",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok, t_sole, t_f_m72, t_f_0, t_f_p4, t_f_p8);
 #endif
             } else {
                 fprintf(stderr,

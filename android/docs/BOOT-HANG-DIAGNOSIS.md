@@ -8045,3 +8045,106 @@ re-measured.
    all and the longjmp resumed a dead frame. That
    refutes the round-56 elimination proof; report the
    crash pc, not the halt.
+
+## Round 58: both guest-memory proofs fail -- trust the sole slot on the elimination proof (22:12 log, build 57, 2724 lines, NO crash)
+
+### What the 22:12 log proved: build 57 exercised, 5th refusal
+
+- Log `moh-android-log-20261211-221235_4_u115.zip`, generated
+  2026-12-11 22:12:35 -03. Session started 21:31:40, game
+  start tapped 21:32:11; the log runs to heartbeat
+  t=+2452 s (~41 min, mostly post-halt other-thread spin).
+  2724 lines, NO crash marker, NO SIGSEGV/SIGABRT. Build 57
+  PROVEN by the log itself: the `retok=`/`retaddr=` fields
+  on the trust-skip line exist only in build 57.
+- Trajectory: icall 2821 -> 14039 -> 14125 -> 14510 ->
+  14676 -> 15140 -> **15148 frozen** (game thread, before
+  the throw); `game_frames=3`, `render_frames=1198`,
+  `game_vb=0`. Rehash repair zeroed 20 bucket slots +
+  cursor memory cut on 0x00F8007E; 26DDE0 call #1
+  espFix=+0. `[NEG1] guest -1 read emulated as 0` fired
+  twice (2 total); no -1 write fault this session. Zero
+  `[TYPENAME]` lines: round 52 still untested.
+- The game reached `luaD_throw` again ("attempt to ",
+  "concatenate", " a ", "lookup str unreadable (len 0)"),
+  then:
+  `[LONGJMP] fallback skip: slot buf 0x00F7F464 disagrees
+  with setjmp-time copy (d_esp=-13719244 d_ebp=-13722941
+  d_ebx=+16275872 d_edi=-3 d_esi=+0) (bad buf 0x206E6924)`
+  `[LONGJMP] trust skip: slot buf 0x00F7F464 disagrees
+  with setjmp-time copy (structural=1 chain=0 retok=0
+  retaddr=0x00F859A0 walk_n=1 walk_stop=2
+  walk=0x00F7F19C,0x00000000,...) (bad buf 0x206E6924)`
+  `[LONGJMP] fallback declined: ... (slots=1 live=1)`,
+  refusal, KeBugCheck code 0 + halt. Same slot, same
+  deltas, same bad buf as rounds 53/54/56/57 -- the FIFTH
+  refusal. After the halt icall climbs only from other
+  threads (18401 at t=+158 s -> 3690473 at t=+2452 s).
+
+### Diagnosis: no guest-memory check can prove this frame
+
+- Both pass-2 proofs read guest stack cells in the region
+  the corruption overwrote: the saved-ebp chain (broken at
+  step 1, walk_stop=2 non-increasing link) and [ebp+4]
+  (now 0x00F859A0, the same heap pointer decoded from the
+  buf deltas in rounds 56/57). A stack slice was copied
+  over buf AND frame; any check reading that region fails
+  by construction.
+- Correction to round 57: [ebp+4] is NOT load-bearing in
+  the recompiled code. sub_0026A570's generated epilogue is
+  `esp = ebp; POP32(esp, ebp); esp += 4; return` -- a
+  native C return to the real caller; [ebp+4] is never
+  read as a code address. The cells the epilogue does read
+  are [ebp+8] (L), [ebp-72] (saved errorJmp), [ebp-4]
+  (status, written by the take-over), the esi pop cell
+  [ebp-0x4C] and [ebp] (saved caller ebp).
+- What remains is the round-56 elimination proof, which
+  reads no guest memory: throw inside a luaD_pcall, slot
+  armed unconditionally on every luaD_pcall entry, no
+  removal path ran, list holds exactly ONE entry -- that
+  entry IS the live pcall's slot.
+
+### The fix (this round)
+
+- Pass 2 trusts on structural AND (chain OR retok OR
+  sole-slot `s_jmp_used == 1`). With more than one slot,
+  chain/retaddr are still required, so a stale entry among
+  many is never trusted on elimination alone. `sole=` is
+  logged on both trust lines. Same switch
+  `RECOMP_LONGJMP_TRUST_SLOT` (default 1); `=0` restores
+  round-53 behavior exactly.
+- Take-over repairs: g_esp restored to the slot's
+  setjmp-time esp (not esp-4 -- the generated setjmp site
+  captures the slot before pushing the return address, so
+  esp-4 left the epilogue's `esp += 8; POP32(esp, esi)`
+  reading the pushed 0 argument instead of the saved esi),
+  and the esi pop cell [ebp-0x4C] is rewritten from the
+  slot copy before the longjmp.
+- The trusting line now logs the frame cells the epilogue
+  consumes: `frame=[ebp-72]=... [ebp]=... [ebp+4]=...
+  [ebp+8]=...`, so the next log shows exactly what it
+  read (notably whether [ebp+8] L and [ebp] survived).
+
+### Verification
+
+- Local NDK syntax-only compile of xbox_memory_layout.c
+  (aarch64-linux-android26-clang): exit 0, ZERO errors,
+  9 warnings all pre-existing, none from the new code.
+  Verification of the fix itself is the device log.
+
+### What the next log should show
+
+1. `[LONGJMP] garbage buf 0x206E6924 -- live pcall slot
+   buf 0x00F7F464 buffer disagrees (...) -- trusting slot
+   copy (status=2 chain=0 retok=0 sole=1 frame=...)` and
+   then the game thread advancing past the throw (icall
+   beyond 15148 with game progress, not other-thread
+   spin). That is the fix working; the next freeze/error
+   is a new round.
+2. Trusting line followed immediately by a host crash or
+   wild icall -- read the frame= cells: [ebp+8] garbage
+   means the epilogue wrote the saved errorJmp through a
+   corrupt L; [ebp] garbage means the caller resumed with
+   a corrupt ebp. Either names the next repair.
+3. Trust skip again -- only possible if slots>1 or
+   structural=0; the line now carries sole= to say which.
