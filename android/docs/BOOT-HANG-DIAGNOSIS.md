@@ -8202,3 +8202,48 @@ self-loop (garbage, heap-header) -- memory cut` and the
 game advancing past icall 14008; whether it then reaches
 the luaD_throw point (15148) and what the round-58
 sole-slot trust does there is the real codegen verdict.
+
+## Round 60: round-59 cut proven, new freeze in luaV_concat copying a garbage-length string (14:34 log, 417 lines, NO crash)
+
+Build 59 (head c6e3347, CI run 48994878998). Log
+generated 14:34:01; session to heartbeat t=+336 s,
+game_frames=3, render_frames=436, no D3D/NV2A sync line,
+no [LONGJMP]/KeBugCheck.
+
+The round-59 fix worked: `[26E380] rehash cursor
+0x00F9007E self-loop (garbage, heap-header) -- memory cut,
+retrying each beat (new bucket 27)` fired, and icall
+passed the old freeze: 2817 -> 13944 (game_frames 0 -> 3)
+-> 14011 -> 14065 -> 14117, frozen at 14117 from t=+103 s
+to t=+336 s. The luaD_throw point (~15148) was not
+reached; the round-58 sole-slot trust remains unexercised.
+
+New freeze: the sampler puts the render thread in
+luaV_concat (sub_0026C660) string-copy loop
+(recomp_0016.c:32216-32218) called from luaO_pushvfstring
+(sub_0026DDE0+0x2BCC), edx (dest) walking 0x00F94854 ->
+0x0195CDF4, eax holding copied data. One operand's TString
+length is garbage-huge; the copy sweeps unmapped guest
+space dword by dword, proven by the fault recoveries:
+[NEG1] writes skipped x5, reads emulated x2, typename
+emulation x102,400 (its gate also matches a plain dword
+load through 0x34B1A0+tag*4). Heap auditor: all 128 bins
+corrupt, lock slot cycling garbage while icall frozen --
+the copy trashes guest memory. No 26DDE0 depth marks: one
+concat call grinding, not recursion. Heap repair (22
+fixes/11 bins) and 26E380 cuts ("__gc", "end", "or") fired
+as before; rehash buckets 1-6 zeroed.
+
+Fix: GOT entry guard on sub_0026C660
+(RECOMP_26C660_GUARD, default 1). Validates total
+[2,256], last [0,1024], operand tags <= 8, string lengths
+<= 1 MiB each / 4 MiB summed, before the copy starts. On
+violation it skips the concat and leaves an empty-string
+TValue (tag 4 -> zeroed TString at scratch 0x1300) in the
+result slot, so the error path reaches luaD_throw with an
+empty message instead of copying garbage forever.
+
+Next log should show `[26C660] concat guard: ... skipping
+concat, empty string result`, icall past 14117, and --
+if the throw is reached -- the round-58 sole-slot trust
+line. That is the next verdict point.

@@ -1969,6 +1969,167 @@ static bool moh_bf900_hook_install(void)
     return true;
 }
 
+/* Round 60: entry guard for sub_0026C660 (luaV_concat).
+ *
+ * WHY (14:34 log, build 59, 417 lines, NO crash): the round-59
+ * rehash memory cut fired exactly as designed
+ * (`[26E380] rehash cursor 0x00F9007E self-loop (garbage,
+ * heap-header) -- memory cut`, new bucket 27) and icall passed
+ * the old freeze (14008 -> 14065 -> 14117), then froze at
+ * 14117 from t=+103 s to the last heartbeat t=+336 s,
+ * game_frames=3, no [LONGJMP]/KeBugCheck/D3D sync -- the
+ * luaD_throw point was never reached. The sampler puts the
+ * render thread inside luaV_concat's string-copy loop
+ * (recomp_0016.c:32216-32218, the rep movsd/movsb element
+ * loop) called from luaO_pushvfstring (sub_0026DDE0+0x2BCC),
+ * with edx (dest) walking 0x00F94854 -> 0x0195CDF4 and eax
+ * holding copied data patterns: one operand's TString length
+ * (MEM32(str+0xC)) is garbage-huge, so the copy sweeps
+ * through unmapped guest space dword by dword. The fault
+ * recoveries prove the sweep: [NEG1] writes skipped x5,
+ * reads emulated x2, and the round-52 typename emulation --
+ * whose gate also matches a plain dword load through
+ * 0x34B1A0+tag*4 -- fired 102,400 times. The heap auditor
+ * shows all 128 bins corrupt and the lock slot cycling
+ * garbage while icall is frozen: the copy is trashing guest
+ * memory, not waiting. The 26DDE0 recursion guard never
+ * logged a depth mark, so this is one concat call grinding,
+ * not recursion.
+ *
+ * THE GUARD: at entry (guest esp = E) luaV_concat(L, total,
+ * last) has L=[E+4], total=[E+8], last=[E+0xC] (stack index;
+ * operands are TValues at MEM32(L+0xC) + (last-total+1+i)*8,
+ * verified against the prologue/tail of recomp_0016.c
+ * sub_0026C660). Validate before the copy starts: total in
+ * [2,256], last in [0,1024], every operand readable, no tag
+ * > 8, no string length > 1 MiB, summed lengths <= 4 MiB.
+ * Legitimate concats in this boot path are error-message
+ * fragments of a few dozen bytes, so the caps have orders of
+ * magnitude of headroom. On violation, skip the concat and
+ * leave a valid empty-string TValue (tag 4 -> zeroed TString
+ * seeded at scratch 0x1300, len at +0xC, chars at +0x10) in
+ * the result slot, returning esp+4 (cdecl; callers pop the
+ * args). The error path then reaches luaD_throw with an
+ * empty message instead of copying garbage forever, which
+ * finally exercises the round-58 sole-slot trust. If total
+ * itself is garbage the result slot is not computable; the
+ * empty string goes to the last operand slot when that is
+ * sane, else nothing is written -- bounded damage against a
+ * proven infinite copy. Gated on RECOMP_26C660_GUARD
+ * (default 1); =0 skips the install. */
+static void (*g_26c660_real_fn)(void) = nullptr;
+static unsigned g_26c660_calls_logged = 0;
+static unsigned g_26c660_skips_logged = 0;
+
+extern "C" void moh_26c660_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t luaState = 0, totalRaw = 0, lastRaw = 0;
+    const bool argsOk = heapMem32(esp + 4u, &luaState) &&
+                        heapMem32(esp + 8u, &totalRaw) &&
+                        heapMem32(esp + 0xCu, &lastRaw);
+    const int32_t total = (int32_t)totalRaw;
+    const int32_t last = (int32_t)lastRaw;
+    uint32_t base = 0;
+    bool bad = !argsOk || total < 2 || total > 256 ||
+               last < 0 || last > 1024 || last - total + 1 < 0 ||
+               !heapMem32(luaState + 0xCu, &base) || base == 0;
+    uint64_t sumLen = 0;
+    uint32_t badTag = 0, badLen = 0;
+    if (!bad) {
+        for (int32_t i = 0; i < total; ++i) {
+            const uint32_t slot =
+                base + (uint32_t)(last - total + 1 + i) * 8u;
+            uint32_t tag = 0, value = 0;
+            if (!heapMem32(slot, &tag) ||
+                !heapMem32(slot + 4u, &value)) {
+                bad = true;
+                break;
+            }
+            if (tag > 8u) {
+                bad = true;
+                badTag = tag;
+                break;
+            }
+            if (tag == 4u) {
+                uint32_t len = 0;
+                if (!heapMem32(value + 0xCu, &len) ||
+                    len > 0x100000u) {
+                    bad = true;
+                    badLen = len;
+                    break;
+                }
+                sumLen += len;
+                if (sumLen > 0x400000u) {
+                    bad = true;
+                    badLen = (uint32_t)sumLen;
+                    break;
+                }
+            }
+        }
+    }
+    if (g_26c660_calls_logged < 4) {
+        ++g_26c660_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26C660] entry hook call #%u total=%d last=%d"
+                 " sumLen=%llu (%s)",
+                 g_26c660_calls_logged, total, last,
+                 (unsigned long long)sumLen, bad ? "bad" : "ok");
+        appendRuntimeLog(line);
+    }
+    if (!bad) {
+        if (g_26c660_real_fn) g_26c660_real_fn();
+        return;
+    }
+    /* Seed the empty TString in low scratch (0x1300: clear of
+     * the typename "unknown" at 0x1200 and the 1D2AA0 scratch
+     * scan at 0x1004..0x1100). */
+    for (uint32_t off = 0; off <= 0x10u; off += 4u)
+        (void)heapMem32Write(0x1300u + off, 0u);
+    uint32_t resultSlot = 0;
+    if (base != 0 && total >= 2 && total <= 256 && last >= 0 &&
+        last <= 1024 && last - total + 1 >= 0)
+        resultSlot = base + (uint32_t)(last - total + 1) * 8u;
+    else if (base != 0 && last >= 0 && last <= 1024)
+        resultSlot = base + (uint32_t)last * 8u;
+    bool wrote = false;
+    if (resultSlot != 0)
+        wrote = heapMem32Write(resultSlot, 4u) &&
+                heapMem32Write(resultSlot + 4u, 0x1300u);
+    if (g_26c660_skips_logged < 4) {
+        ++g_26c660_skips_logged;
+        char line[320];
+        snprintf(line, sizeof(line),
+                 "[26C660] concat guard: total=%d last=%d"
+                 " badTag=0x%08X badLen=0x%08X -- skipping concat,"
+                 " empty string result (wrote=%d)",
+                 total, last, badTag, badLen, wrote ? 1 : 0);
+        appendRuntimeLog(line);
+    }
+    g_eax = 0;
+    g_esp = esp + 4u;
+}
+
+static bool moh_26c660_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_26C660_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[26C660] entry hook skipped"
+                         " (RECOMP_26C660_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "26C660", "sub_0026C660",
+        (uintptr_t)&moh_26c660_entry_hook);
+    if (!real) return false;
+    g_26c660_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 static int heapRead32Adapter(uint32_t va, uint32_t* out, void* ctx)
 {
     (void)ctx;
@@ -6573,6 +6734,11 @@ void initializeXboxRuntimeLocked() {
      * failed install only logs; the loader recursion then crashes
      * as before with a host+guest stack overflow. */
     moh_26dde0_hook_install();
+    /* Round 60: install the sub_0026C660 (luaV_concat) entry
+     * guard (PLT/GOT redirect) -- see moh_26c660_hook_install
+     * above. A failed install only logs; a garbage-length
+     * concat then copies through guest memory as before. */
+    moh_26c660_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
