@@ -2601,6 +2601,126 @@ static bool moh_26e240_hook_install(void)
     return true;
 }
 
+/* Round 66: entry guard for sub_001F25F7 (the CRT heap free /
+ * free-block insert, RtlFreeHeap family).
+ *
+ * WHY (18:21 log, build 65, 464 lines, NO crash): the round-65
+ * errorJmp repair WORKED -- "[26A530] luaD_throw call #1 ...
+ * (errorJmp repaired from live pcall slot)", longjmp restored
+ * setjmp-time regs, NO panic/abort, NO KeBugCheck. But the main
+ * thread then parked in the CRT heap free path: icall frozen at
+ * 14058 from t~+36 s to +632 s, game_frames=3, sampler frameLR
+ * in sub_001F25F7 (59 samples), heartbeat ecx=0x00F90180 (the
+ * bin-0 head), thread holding the heap CS. The auditor proves
+ * why: bin-0 head flink=0x00F900A6 (misaligned, blink=
+ * 0x00F94CDC, header 0) and +12 more corrupt bins -- the
+ * address-ordered bin-0 insert walk (loc_001F285E: esi=
+ * MEM32(esi) until esi==ecx=head or size fits) follows the
+ * corrupt links forever. The heartbeat heap repair never fired
+ * here: its gate only accepts the sampler naming the allocator
+ * sub_001F2CC5 or the malloc wrappers, and this spin is in the
+ * FREE path. The early repair (t~+24 s, 22 fixes/11 bins) ran
+ * before this corruption landed.
+ *
+ * THE GUARD: same deterministic pattern as rounds 60-63 --
+ * validate before the walk, at free entry. Args at entry
+ * (esp=E): heap=[E+4] (prologue ebx=MEM32(ebp+8), lock slot at
+ * heap+0x580). Cheap scan of the 128 bin-head flinks
+ * (heap+0x180+8*i): a head whose flink is neither itself nor
+ * an aligned readable node means the insert walk cannot be
+ * trusted, so run the proven bin repairs (rounds 23/24:
+ * moh_heap_repair_bin0 + moh_heap_repair_all_bins) BEFORE the
+ * real free walks anything. Clean heads cost 128 guest reads
+ * and no writes. The heartbeat repair gate is also widened to
+ * the free-path sampler names as backstop. Gated on
+ * RECOMP_1F25F7_GUARD (default 1); =0 skips the install. */
+static void (*g_1f25f7_real_fn)(void) = nullptr;
+static unsigned g_1f25f7_calls_logged = 0;
+static unsigned g_1f25f7_trips_logged = 0;
+
+extern "C" void moh_1f25f7_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t heap = 0, lockSlot = 0;
+    const bool frameOk = heapMem32(esp + 4u, &heap) &&
+                         (heap & 0xFFFu) == 0 && heap != 0 &&
+                         heapMem32(heap + 0x580u, &lockSlot) &&
+                         lockSlot >= heap &&
+                         lockSlot < heap + 0x10000u;
+    unsigned badHeads = 0;
+    if (frameOk) {
+        for (uint32_t i = 0; i < 128u; ++i) {
+            const uint32_t head = heap + 0x180u + i * 8u;
+            uint32_t flink = 0;
+            if (!heapMem32(head, &flink)) {
+                ++badHeads;
+                continue;
+            }
+            if (flink == head)
+                continue;
+            uint32_t probe = 0;
+            if ((flink & 3u) != 0 || flink < heap + 0x580u ||
+                !heapMem32(flink, &probe))
+                ++badHeads;
+        }
+        if (badHeads != 0) {
+            const uint32_t mapped =
+                (uint32_t)xbox_GetMappedSize();
+            char repair[1024];
+            (void)moh_heap_repair_bin0(heapRead32Adapter,
+                                       heapWrite32Adapter,
+                                       nullptr, heap, mapped,
+                                       repair, sizeof(repair));
+            char repairRest[1024];
+            const int restFixes = moh_heap_repair_all_bins(
+                heapRead32Adapter, heapWrite32Adapter, nullptr,
+                heap, mapped, repairRest, sizeof(repairRest));
+            if (g_1f25f7_trips_logged < 8) {
+                ++g_1f25f7_trips_logged;
+                char line[1200];
+                snprintf(line, sizeof(line),
+                         "[1F25F7] entry guard: %u bad bin head(s)"
+                         " on heap 0x%08X -- repaired before free"
+                         " walk (rest fixes=%d) %s",
+                         badHeads, heap, restFixes, repair);
+                appendRuntimeLog(line);
+                if (restFixes != 0)
+                    appendRuntimeLog(repairRest);
+            }
+        }
+    }
+    if (g_1f25f7_calls_logged < 4) {
+        ++g_1f25f7_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[1F25F7] entry hook call #%u heap=0x%08X"
+                 " badHeads=%u (%s)",
+                 g_1f25f7_calls_logged, heap, badHeads,
+                 frameOk ? "ok" : "frame unreadable, pass");
+        appendRuntimeLog(line);
+    }
+    if (g_1f25f7_real_fn) g_1f25f7_real_fn();
+}
+
+static bool moh_1f25f7_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_1F25F7_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[1F25F7] entry hook skipped"
+                         " (RECOMP_1F25F7_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "1F25F7", "sub_001F25F7",
+        (uintptr_t)&moh_1f25f7_entry_hook);
+    if (!real) return false;
+    g_1f25f7_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Round 64: diagnostic entry hooks for sub_0026A530 (luaD_throw)
  * and sub_002BE46B (the CRT abort/exit wrapper that reaches
  * KeBugCheck(0) through sub_002BE3A7/doexit).
@@ -4145,13 +4265,26 @@ void heartbeatThreadMain() {
                 static bool heapRepairAttempted = false;
                 if (frozenSamples == 0)
                     heapRepairAttempted = false;
+                /* Round 66: the gate also accepts the CRT heap
+                 * FREE path (sub_001F25F7 insert walk, its callee
+                 * sub_001F1E0F): the 18:21 log froze there for
+                 * ~596 s with corrupt bins proven by the auditor
+                 * and this repair never fired because the sampler
+                 * named neither the allocator nor the wrappers.
+                 * The rescue below keeps the allocator-only gate:
+                 * its eax=head write is specific to the allocator
+                 * search walk, the free walk's cursor is esi. */
                 if (!heapRepairAttempted && frozenSamples >= 3 &&
                     (strcmp(sampleFunc, "sub_001F2CC5") == 0 ||
                      strcmp(samplePcFunc, "sub_001F2CC5") == 0 ||
                      strcmp(sampleFunc, "sub_002BED7C") == 0 ||
                      strcmp(samplePcFunc, "sub_002BED7C") == 0 ||
                      strcmp(sampleFunc, "sub_002BEDA3") == 0 ||
-                     strcmp(samplePcFunc, "sub_002BEDA3") == 0) &&
+                     strcmp(samplePcFunc, "sub_002BEDA3") == 0 ||
+                     strcmp(sampleFunc, "sub_001F25F7") == 0 ||
+                     strcmp(samplePcFunc, "sub_001F25F7") == 0 ||
+                     strcmp(sampleFunc, "sub_001F1E0F") == 0 ||
+                     strcmp(samplePcFunc, "sub_001F1E0F") == 0) &&
                     moh_heap_repair_enabled()) {
                     heapRepairAttempted = true;
                     char repair[1024];
@@ -7361,6 +7494,12 @@ void initializeXboxRuntimeLocked() {
      * fix, these hooks only name the path if KeBugCheck(0)
      * recurs. */
     moh_26a530_hook_install();
+    /* Round 66: install the sub_001F25F7 (CRT heap free) entry
+     * guard (PLT/GOT redirect) -- see moh_1f25f7_hook_install
+     * above. A failed install only logs; a corrupt bin list then
+     * spins in the free insert walk as before, with the widened
+     * heartbeat repair gate as fallback. */
+    moh_1f25f7_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

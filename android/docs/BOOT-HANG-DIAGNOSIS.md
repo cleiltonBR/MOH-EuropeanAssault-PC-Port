@@ -8523,3 +8523,54 @@ Next log should show `[26A530] luaD_throw call #1 ...
 panic line, no KeBugCheck, and the pcall caller handling
 status=1 -- icall/game_frames advancing past this point,
 or the next stall named by the sampler/guards.
+
+## Round 66: errorJmp repair proven; free-path bin walk spin
+
+Device log 2026-12-12 18:21:48 (464 lines, no crash), build
+65. The round-65 repair fired exactly as designed:
+`[26A530] luaD_throw call #1 L=0x00F94700 errorJmp=0x00F7F3D8
+status=1 ret=0x002706A7 (errorJmp repaired from live pcall
+slot)`, the longjmp restored setjmp-time regs, and there is
+NO panic/abort line and NO KeBugCheck -- the throw path is
+through. Guards 62/63 fired again (lookup 8x, rehash 8 slots
+zeroed, grow 32->64 completed).
+
+The main thread then parked in the CRT heap free path:
+icall frozen at 14058 from t~+36 s to the last heartbeat
+t=+632 s, game_frames=3, render_frames=246, no D3D/NV2A
+sync, sampler frameLR in sub_001F25F7 (59 samples, PC in
+sub_001F1E0F / TLS helper), heartbeat ecx=0x00F90180 (the
+bin-0 head), thread holding the heap CS 0x00F90610. The
+auditor names the cause at t=+36.216 s: bin-0 head flink
+0x00F900A6 (misaligned; blink 0x00F94CDC, header 0) and +12
+more corrupt bins. sub_001F25F7 is the CRT heap free /
+free-block insert (args heap=[esp+4], lock slot heap+0x580;
+single call site 0x001F3557, JUMP_SLOT confirmed in the
+local .so); its address-ordered bin-0 insert walk
+(loc_001F285E: esi=MEM32(esi) until esi==ecx=head or the
+size fits) follows the corrupt links forever.
+
+The heartbeat heap repair never fired in this freeze: its
+gate only accepts the sampler naming the allocator
+sub_001F2CC5 or the malloc wrappers sub_002BED7C/2BEDA3,
+and this spin is in the free path. The repair that did run
+(t~+24 s, 22 fixes across 11 bins) predates this corruption.
+
+Fix: entry guard GOT on sub_001F25F7 (RECOMP_1F25F7_GUARD,
+default 1), the rounds 60-63 pattern. At free entry it scans
+the 128 bin-head flinks (heap+0x180+8*i, heap from [esp+4],
+validated by the lock slot at heap+0x580); a head whose
+flink is neither itself nor an aligned readable node above
+the heap header triggers the proven bin repairs
+(moh_heap_repair_bin0 + moh_heap_repair_all_bins, rounds
+23/24) BEFORE the real free walks anything. Clean heads
+cost 128 guest reads and no writes. Backstop: the heartbeat
+heap-repair gate also accepts the free-path sampler names
+sub_001F25F7/sub_001F1E0F (the eax=head rescue keeps its
+allocator-only gate -- the free walk's cursor is esi, not
+eax). Windows build untouched.
+
+Next log should show `[1F25F7] entry guard: N bad bin
+head(s) ... repaired before free walk`, icall past 14058
+and game_frames advancing -- or the next stall named by the
+sampler/guards.
