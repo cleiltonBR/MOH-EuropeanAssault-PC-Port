@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "kernel.h"
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -74,6 +75,32 @@ XBOX_ANSI_STRING xbox_XeImageFileName = {
  * Allocated dynamically and zeroed for normal game boot. */
 static XBOX_LAUNCH_DATA_PAGE g_launch_data_page = {0};
 XBOX_LAUNCH_DATA_PAGE* xbox_LaunchDataPage = &g_launch_data_page;
+
+static ULONG video_flags(void)
+{
+    /* The flags sit in bits 16-23, as XAPI's XGetVideoFlags reads them
+     * ((value >> 16) & 0x5F): 0x10000 widescreen, 0x20000 720p, 0x40000
+     * 1080i, 0x80000 480p, 0x100000 letterbox, 0x400000 60 Hz.
+     *
+     * RECOMP_VIDEO_FLAGS=<hex> (the MoH port's switch) wins outright and
+     * is returned exactly, with nothing OR-ed in. Otherwise the base is
+     * 60 Hz, RECOMP_VIDEO_WIDESCREEN=1 / RECOMP_VIDEO_480P=1 add their
+     * bit each, and RECOMP_WIDESCREEN=1 (the port's older switch) adds
+     * widescreen + 480p. */
+    const char *exact = getenv("RECOMP_VIDEO_FLAGS");
+    const char *widescreen = getenv("RECOMP_VIDEO_WIDESCREEN");
+    const char *progressive = getenv("RECOMP_VIDEO_480P");
+    const char *ws = getenv("RECOMP_WIDESCREEN");
+    ULONG flags = XC_VIDEO_FLAGS_60Hz;
+
+    if (exact && *exact)
+        return (ULONG)strtoul(exact, NULL, 16);
+    if ((widescreen && strcmp(widescreen, "1") == 0) || (ws && *ws == '1'))
+        flags |= XC_VIDEO_FLAGS_WIDESCREEN;
+    if ((progressive && strcmp(progressive, "1") == 0) || (ws && *ws == '1'))
+        flags |= XC_VIDEO_FLAGS_HDTV_480p;
+    return flags;
+}
 
 /* ============================================================================
  * Section Loading
@@ -222,22 +249,9 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* The video flags sit in bits 16-23, as XAPI's XGetVideoFlags reads
-         * them ((value >> 16) & 0x5F): 0x10000 widescreen, 0x20000 720p,
-         * 0x40000 1080i, 0x80000 480p, 0x100000 letterbox. The constants
-         * this used before (0x01 | 0x02) were in the low bits, so every
-         * title saw no flags at all. RECOMP_VIDEO_FLAGS=<hex> sets the
-         * value; RECOMP_WIDESCREEN=1 is widescreen + 480p. Default: none,
-         * which is what titles have always seen here. */
+        /* NTSC 4:3, 480i at 60 Hz unless the host advertises opt-in modes. */
         if (ValueLength >= sizeof(ULONG)) {
-            const char *vf = getenv("RECOMP_VIDEO_FLAGS");
-            const char *ws = getenv("RECOMP_WIDESCREEN");
-            ULONG v = 0;
-            if (vf && *vf)
-                v = (ULONG)strtoul(vf, NULL, 16);
-            else if (ws && *ws == '1')
-                v = 0x00010000u | 0x00080000u;
-            *(PULONG)Value = v;
+            *(PULONG)Value = video_flags();
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -333,7 +347,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         memcpy(blk + 0x28, &s_tz.std_bias, 4);
         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
         { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
-        { ULONG v = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV; memcpy(blk + 0x34, &v, 4); }
+        { ULONG v = video_flags(); memcpy(blk + 0x34, &v, 4); }
         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
         if (Type) *Type = 3;
@@ -383,6 +397,11 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(
 ULONG __stdcall xbox_PhyGetLinkState(BOOLEAN Verify)
 {
     (void)Verify;
+    /* RECOMP_ETH_LINK=0: no cable. With a link and no NIC model behind it,
+     * XNet's DHCP waits out its timeouts. */
+    const char *e = getenv("RECOMP_ETH_LINK");
+    if (e && e[0] == '0')
+        return 0;
     /* Return link up, 100 Mbps, full duplex */
     return 0x01; /* XNET_ETHERNET_LINK_ACTIVE */
 }
