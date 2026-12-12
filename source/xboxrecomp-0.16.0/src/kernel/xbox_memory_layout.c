@@ -2344,7 +2344,49 @@ typedef struct {
      * copies agree; the slot copy lives in host TLS, where the game's
      * heap corruption cannot reach it. See recomp_guest_longjmp. */
     uint32_t ebx, edi, esi, ebp, esp;
+    /* Round 64: arming-time snapshot of the luaD_pcall frame cells
+     * its epilogue reads after a longjmp lands ([ebp-72] saved
+     * errorJmp, [ebp] saved caller ebp, [ebp+4] return address,
+     * [ebp+8] L, [ebp+0xC] func, [ebp+0x10] ud). The 17:19 log
+     * (build 63) proves those cells are corrupt by the time the
+     * round-58 sole-slot trust resumes the pcall: frame=
+     * [ebp-72]=0x00F94700 [ebp]=0x00F94700 [ebp+4]=0x00F94700
+     * [ebp+8]=0xFFFFD8EF -- L is garbage, so the epilogue's
+     * L->errorJmp restore writes to an unmapped address and is
+     * dropped, and POP ebp loads 0x00F94700. The game then
+     * formats one more error message (concat #4 ok) and dies in
+     * KeBugCheck(0) via sub_002BE46B -> sub_002BE3A7 (doexit)
+     * with no second [LONGJMP] line. Snapshot only when the buf
+     * is structurally a luaD_pcall buf (buf + 68 == g_ebp, the
+     * frame layout sub_0026A570 arms); the fallback take-over
+     * rewrites the cells from this host-TLS copy before jumping.
+     * frame_ok=0 for every other setjmp site. */
+    uint32_t f_m72, f_0, f_p4, f_p8, f_p12, f_p16;
+    int frame_ok;
 } recomp_jmp_slot;
+
+/* Round 64: capture the pcall frame cells (see the struct comment
+ * above). Called at arming time, when g_ebp is the arming frame's
+ * ebp and the cells still hold their prologue values. */
+static void recomp_jmp_snapshot_frame(recomp_jmp_slot *slot,
+                                      uint32_t buf_va)
+{
+    const uint8_t *mem = (const uint8_t *)g_memory_offset;
+    uint32_t ebp = g_ebp;
+    slot->frame_ok = 0;
+    if (buf_va + 68u != ebp)
+        return;
+    if (ebp < XBOX_STACK_BASE + 72u ||
+        ebp + 20u >= XBOX_STACK_BASE + XBOX_STACK_SIZE)
+        return;
+    slot->f_m72 = *(const uint32_t *)(mem + ebp - 72);
+    slot->f_0   = *(const uint32_t *)(mem + ebp);
+    slot->f_p4  = *(const uint32_t *)(mem + ebp + 4);
+    slot->f_p8  = *(const uint32_t *)(mem + ebp + 8);
+    slot->f_p12 = *(const uint32_t *)(mem + ebp + 12);
+    slot->f_p16 = *(const uint32_t *)(mem + ebp + 16);
+    slot->frame_ok = 1;
+}
 
 static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
 static RECOMP_TLS int             s_jmp_used;
@@ -2368,6 +2410,7 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
             s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
             s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
             s_jmp[i].esp = g_esp;
+            recomp_jmp_snapshot_frame(&s_jmp[i], buf_va);
             return &s_jmp[i].native;
         }
     if (s_jmp_used >= RECOMP_JMPBUF_SLOTS) {
@@ -2448,6 +2491,7 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
     s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
     s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
     s_jmp[s_jmp_used].esp = g_esp;
+    recomp_jmp_snapshot_frame(&s_jmp[s_jmp_used], buf_va);
     return &s_jmp[s_jmp_used++].native;
 }
 
@@ -2984,6 +3028,60 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
          * sits in the corrupt stack region, the copy does not. */
         if (trust_slot && f_ebp >= stack_lo + 0x4Cu && f_ebp < stack_hi)
             *(uint32_t *)(wmem + f_ebp - 0x4C) = s_jmp[i].esi;
+        /* Round 64: rewrite the pcall frame cells from the
+         * arming-time snapshot (see recomp_jmp_snapshot_frame).
+         * Build 63 resumed the pcall with [ebp+8] (L) =
+         * 0xFFFFD8EF and [ebp] = [ebp+4] = [ebp-72] =
+         * 0x00F94700, so the epilogue dropped the L->errorJmp
+         * restore and popped a garbage ebp; the game then died
+         * in KeBugCheck(0) one error-message later. Only cells
+         * that differ are written, and the repair is logged with
+         * the before/after L and saved errorJmp so the next log
+         * proves what the epilogue consumed. Gated on
+         * RECOMP_LONGJMP_FRAME_REPAIR (default 1); =0 restores
+         * round-63 behavior exactly. */
+        {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
+            if ((!repair || atoi(repair) != 0) && s_jmp[i].frame_ok &&
+                f_ebp >= stack_lo + 72u && f_ebp + 20u < stack_hi) {
+                uint32_t *cells[6];
+                uint32_t snap[6];
+                int k, fixed = 0;
+                cells[0] = (uint32_t *)(wmem + f_ebp - 72);
+                cells[1] = (uint32_t *)(wmem + f_ebp);
+                cells[2] = (uint32_t *)(wmem + f_ebp + 4);
+                cells[3] = (uint32_t *)(wmem + f_ebp + 8);
+                cells[4] = (uint32_t *)(wmem + f_ebp + 12);
+                cells[5] = (uint32_t *)(wmem + f_ebp + 16);
+                snap[0] = s_jmp[i].f_m72; snap[1] = s_jmp[i].f_0;
+                snap[2] = s_jmp[i].f_p4;  snap[3] = s_jmp[i].f_p8;
+                snap[4] = s_jmp[i].f_p12; snap[5] = s_jmp[i].f_p16;
+                for (k = 0; k < 6; k++)
+                    if (*cells[k] != snap[k]) {
+                        *cells[k] = snap[k];
+                        fixed++;
+                    }
+                if (fixed) {
+                    static volatile int s_lj_frame_repair_logged;
+                    if (s_lj_frame_repair_logged < 5) {
+                        s_lj_frame_repair_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] frame repair: %d pcall frame cell(s) restored from arming snapshot "
+                            "(L 0x%08X->0x%08X savedErrorJmp 0x%08X->0x%08X ret 0x%08X->0x%08X)\\n",
+                            fixed, t_f_p8, snap[3], t_f_m72, snap[0],
+                            t_f_p4, snap[2]);
+                        fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] frame repair: %d pcall frame cell(s) restored from arming snapshot "
+                            "(L 0x%08X->0x%08X savedErrorJmp 0x%08X->0x%08X ret 0x%08X->0x%08X)",
+                            fixed, t_f_p8, snap[3], t_f_m72, snap[0],
+                            t_f_p4, snap[2]);
+#endif
+                    }
+                }
+            }
+        }
     }
     *(uint32_t *)(wmem + slot_buf + 0x40) = status;
 

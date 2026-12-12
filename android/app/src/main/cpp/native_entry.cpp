@@ -2601,6 +2601,114 @@ static bool moh_26e240_hook_install(void)
     return true;
 }
 
+/* Round 64: diagnostic entry hooks for sub_0026A530 (luaD_throw)
+ * and sub_002BE46B (the CRT abort/exit wrapper that reaches
+ * KeBugCheck(0) through sub_002BE3A7/doexit).
+ *
+ * WHY (17:19 log, build 63, NO crash): the round-63 rehash guard
+ * completed the grow (oldCount=32 newCount=64), the round-58
+ * sole-slot trust resumed the pcall after luaD_throw
+ * (status=5 sole=1, slot buf 0x00F7F3DC), one more error
+ * message formatted cleanly ([26C660] call #4 ok total=6
+ * sumLen=36, [26DDE0] call #4) -- then KeBugCheck(0) parked
+ * the main thread (caller 0x002BE455, ord 95, stack_ret
+ * 0x002BE474). Generated code proves the fatal chain:
+ * sub_0026A530 with L->errorJmp == NULL (or a refused longjmp)
+ * falls to loc_0026A550 (panic callback) and calls
+ * sub_002BE46B, which calls sub_002BE3A7 (doexit) with (0,0);
+ * doexit with [ebp+0xC] == 0 indirect-calls the kernel thunk
+ * at 0x2FE798 with 0 -- ordinal 95, KeBugCheck(0), return
+ * address 0x002BE455, exactly the heartbeat caller. No second
+ * [LONGJMP] line precedes the halt, so the second throw (if
+ * any) never reached recomp_guest_longjmp: errorJmp was NULL
+ * on that path, or sub_002BE46B was reached from one of its
+ * three non-Lua callers (0x00013B46, 0x0023F5F0, 0x002450E8).
+ * The trust line also proves the resumed pcall frame was
+ * corrupt ([ebp+8] L = 0xFFFFD8EF, [ebp]/[ebp+4]/[ebp-72] all
+ * 0x00F94700); the round-64 frame repair in
+ * xbox_memory_layout.c rewrites those cells from the
+ * arming-time snapshot. These hooks are the decisive
+ * diagnostic if the halt recurs: every luaD_throw logs L,
+ * L->errorJmp, status and the guest return address, and every
+ * sub_002BE46B entry logs its guest return address
+ * (0x0026A561 = luaD_throw panic; anything else names the
+ * abort caller). Diagnostic only; guest state untouched.
+ * Gated on RECOMP_26A530_HOOK (default 1); =0 skips both
+ * installs. JUMP_SLOTs for both symbols confirmed in the
+ * local build19 .so. */
+static void (*g_26a530_real_fn)(void) = nullptr;
+static unsigned g_26a530_calls_logged = 0;
+
+extern "C" void moh_26a530_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t ret = 0, luaState = 0, status = 0, errorJmp = 0;
+    heapMem32(esp, &ret);
+    heapMem32(esp + 4u, &luaState);
+    heapMem32(esp + 8u, &status);
+    if (luaState)
+        heapMem32(luaState + 0x50u, &errorJmp);
+    if (g_26a530_calls_logged < 16) {
+        ++g_26a530_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26A530] luaD_throw call #%u L=0x%08X"
+                 " errorJmp=0x%08X status=%u ret=0x%08X%s",
+                 g_26a530_calls_logged, luaState, errorJmp,
+                 status, ret,
+                 errorJmp == 0 ? " (PANIC PATH: no errorJmp)" : "");
+        appendRuntimeLog(line);
+    }
+    if (g_26a530_real_fn) g_26a530_real_fn();
+}
+
+static void (*g_2be46b_real_fn)(void) = nullptr;
+static unsigned g_2be46b_calls_logged = 0;
+
+extern "C" void moh_2be46b_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t ret = 0, arg = 0;
+    heapMem32(esp, &ret);
+    heapMem32(esp + 4u, &arg);
+    if (g_2be46b_calls_logged < 16) {
+        ++g_2be46b_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[2BE46B] abort/exit call #%u ret=0x%08X"
+                 " arg=%u%s",
+                 g_2be46b_calls_logged, ret, arg,
+                 ret == 0x0026A561u
+                     ? " (luaD_throw panic path)" : "");
+        appendRuntimeLog(line);
+    }
+    if (g_2be46b_real_fn) g_2be46b_real_fn();
+}
+
+static bool moh_26a530_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_26A530_HOOK");
+    if (off && *off == '0') {
+        appendRuntimeLog("[26A530] entry hooks skipped"
+                         " (RECOMP_26A530_HOOK=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "26A530", "sub_0026A530",
+        (uintptr_t)&moh_26a530_entry_hook);
+    if (real)
+        g_26a530_real_fn = reinterpret_cast<void (*)(void)>(real);
+    void* real2 = moh_install_got_hook(
+        "2BE46B", "sub_002BE46B",
+        (uintptr_t)&moh_2be46b_entry_hook);
+    if (real2)
+        g_2be46b_real_fn = reinterpret_cast<void (*)(void)>(real2);
+    return real != nullptr;
+}
+
 /* Heartbeat while entry() runs: every 2 s one line with the stage, the
  * frame counters and the guest registers sampled through the captured TLS
  * pointers, plus the indirect-call ring. A stuck boot now shows exactly
@@ -7213,6 +7321,13 @@ void initializeXboxRuntimeLocked() {
      * chain then spins in the rehash walk as before, with the
      * heartbeat rehash repair as fallback. */
     moh_26e240_hook_install();
+    /* Round 64: install the sub_0026A530 (luaD_throw) and
+     * sub_002BE46B (abort/exit) diagnostic entry hooks -- see
+     * moh_26a530_hook_install above. A failed install only
+     * logs; the frame repair in xbox_memory_layout.c is the
+     * fix, these hooks only name the path if KeBugCheck(0)
+     * recurs. */
+    moh_26a530_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");

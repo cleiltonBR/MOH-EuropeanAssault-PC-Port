@@ -8398,3 +8398,73 @@ bucket N slot ... -- chain cycle/heap-header node, slot
 zeroed (rehash will skip)`, with the rehash completing and
 icall past 14016 (and past 14941 if the session repeats the
 round-61 trajectory through luaD_throw).
+
+## Round 64 -- pcall frame repair after the sole-slot trust + luaD_throw/abort diagnostic hooks
+
+17:19 log (build 63, 684 lines, NO crash): the round-63 rehash
+guard completed the grow (8 slots zeroed, oldCount=32
+newCount=64), the lookup guard fired 8x, the insert guard 5x,
+the concat guard 2x, the 1D2AA0 cut 1x, icall passed the
+14941 record, and the round-58 sole-slot trust resumed the
+pcall after luaD_throw (slot buf 0x00F7F3DC, bad buf
+0x206E6924, status=5 sole=1). One more error message then
+formatted cleanly ([26C660] call #4 ok total=6 sumLen=36,
+[26DDE0] call #4) -- and the main thread parked in
+KeBugCheck(0) (tid=1003, caller guest 0x002BE455, ord 95,
+stack_ret 0x002BE474, game_frames=3, render_frames=2257
+frozen; the icall growth after the halt is worker storm, not
+progress).
+
+The fatal chain is proven from generated code.
+sub_0026A530 (luaD_throw) with L->errorJmp == NULL -- or a
+refused longjmp -- falls to loc_0026A550 (the panic callback
+through global_State+0x28) and calls sub_002BE46B, which
+calls sub_002BE3A7 (doexit) with (0,0); doexit with
+[ebp+0xC] == 0 indirect-calls MEM32(0x2FE798) with esi=0,
+return address 0x002BE455 -- kernel ordinal 95, KeBugCheck(0),
+exactly the heartbeat caller, and stack_ret 0x002BE474 is the
+return into sub_002BE46B. No second [LONGJMP] line precedes
+the halt, so a second throw never reached
+recomp_guest_longjmp: on that path errorJmp was NULL (panic
+branch), or sub_002BE46B was reached from one of its three
+non-Lua callers (0x00013B46, 0x0023F5F0, 0x002450E8).
+
+What the trust line proves about the resumed frame:
+frame=[ebp-72]=0x00F94700 [ebp]=0x00F94700
+[ebp+4]=0x00F94700 [ebp+8]=0xFFFFD8EF. The luaD_pcall
+epilogue (loc_0026A5BB) reads [ebp+8] as L, so the
+L->errorJmp restore wrote the saved errorJmp to
+0xFFFFD8EF+0x50 (unmapped, dropped), and POP ebp loaded
+0x00F94700. The round-58 take-over repaired the registers
+and the esi pop cell, but not the frame cells the epilogue
+consumes.
+
+Fix, two parts. (1) Frame repair in xbox_memory_layout.c
+(RECOMP_LONGJMP_FRAME_REPAIR, default 1): recomp_setjmp_slot
+snapshots the pcall frame cells ([ebp-72] saved errorJmp,
+[ebp], [ebp+4], [ebp+8] L, [ebp+0xC], [ebp+0x10]) into the
+host-TLS slot at arming time, only when the buf is
+structurally a luaD_pcall buf (buf + 68 == g_ebp); the
+fallback take-over rewrites any differing cell from that
+snapshot before jumping and logs `[LONGJMP] frame repair:
+N pcall frame cell(s) restored from arming snapshot (L
+0x...->0x... savedErrorJmp 0x...->0x... ret 0x...->0x...)`.
+(2) Diagnostic GOT entry hooks in native_entry.cpp
+(RECOMP_26A530_HOOK, default 1): every sub_0026A530
+(luaD_throw) entry logs L, L->errorJmp, status and the guest
+return address (flagging the NULL-errorJmp panic path), and
+every sub_002BE46B entry logs its guest return address
+(0x0026A561 = luaD_throw panic; anything else names the
+abort caller). Diagnostic only, guest state untouched.
+JUMP_SLOTs for sub_0026A530 and sub_002BE46B confirmed in
+the local build19 .so. Syntax-only NDK checks pass for both
+files (only pre-existing warnings).
+
+Next log should show `[26A530] entry hook installed` /
+`[2BE46B] entry hook installed`, a `[26A530] luaD_throw
+call #N ...` line at the throw, `[LONGJMP] frame repair:
+...` at the take-over, and then either progress past the
+KeBugCheck halt (icall/game_frames advancing, no
+`[KERNEL] *** KeBugCheck` line) or, if it still halts, the
+last [26A530]/[2BE46B] lines naming the exact path
+(errorJmp=0 panic vs a non-Lua abort caller).
