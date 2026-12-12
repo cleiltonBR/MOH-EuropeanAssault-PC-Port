@@ -8347,3 +8347,54 @@ at the first corrupt bucket, `[26E380] entry guard: bucket
 N slot ... -- chain cycle/misaligned node, slot zeroed
 (lookup will insert)`, with icall past 14941 and no freeze
 in the lookup.
+
+## Round 63 -- entry guard for the string-table grow/rehash (sub_0026E240)
+
+16:48 log (build 62, 405 lines, NO crash): the round-62 lookup
+entry guard fired 8x -- bucket 6 chain cycle (head 0x00F90308),
+then the misaligned 0x00F9007E head in buckets 23/20/11/24/17
+-- so the guard is proven. But this session stalled EARLIER
+than the last one, inside the rehash itself: icall frozen at
+14016 from t~+35 s to the last heartbeat at +408 s,
+game_frames=3, render_frames=412, no [LONGJMP]/[NEG1]/
+[TYPENAME]/KeBugCheck and no D3D/NV2A sync -- luaD_throw was
+not reached this time. The sampler sits in sub_0026E240
+(caller sub_0026E2E0, the insert) with eax alternating
+0x00F9006C <-> 0x00F90308: a 2-cycle between two heap-HEADER
+addresses (bucket 6's head was 0x00F9006C, bucket 23's was
+0x00F90308). The heartbeat rehash repair zeroed 8 old bucket
+slots (1,2,3,4,6,7,11,23) but its cursor cut DECLINED and
+latched (`rehash cursor 0x00F9006C cut DECLINED (MEM32(8) !=
+0)`): both cursor values are 4-aligned and >= the heap base,
+so `garb` is false and neither memory-cut branch applies
+(round 59 only widened it to misaligned self-loops), and the
+register-cut fallback still requires MEM32(8)==0. The inner
+loop (loc_0026E290: next=MEM32(eax); MEM32(eax)=newHead;
+MEM32(newBucket)=eax; eax=next) walks the 2-cycle forever --
+next is never 0.
+
+Fix: GOT entry guard on sub_0026E240 (luaS_resize,
+RECOMP_26E240_GUARD, default 1), the same deterministic
+pattern as rounds 60-62 -- validate every old bucket chain
+at grow entry, before the rehash walks it. Args at entry
+(esp = E): L=[E+4], newCount=[E+8]; table=MEM32(L+0x10),
+oldBase=MEM32(table), oldCount=MEM32(table+8). Each chain is
+traced with a 128-node visited set; a cycle, a misaligned
+node, a heap-header node (when the heap base resolves from
+the blocked CS), an unreadable link, or a chain over 128
+nodes zeroes the slot (re-read first, never blind) and the
+rehash skips that bucket -- the old array is discarded after
+the grow, so zeroing an old slot orphans only entries a later
+lookup re-interns. Frame validation failure (unreadable
+args/table, non-power-of-two counts) passes through
+untouched. The heartbeat rehash repair stays as backstop.
+JUMP_SLOT for sub_0026E240 confirmed in the local .so (3 PLT
+call sites). Syntax-only NDK check passes (2 pre-existing
+warnings).
+
+Next log should show `[26E240] entry hook call #1 ...` and,
+at the first corrupt old bucket, `[26E240] entry guard:
+bucket N slot ... -- chain cycle/heap-header node, slot
+zeroed (rehash will skip)`, with the rehash completing and
+icall past 14016 (and past 14941 if the session repeats the
+round-61 trajectory through luaD_throw).

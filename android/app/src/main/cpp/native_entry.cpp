@@ -2446,6 +2446,161 @@ static int heapWrite32Adapter(uint32_t va, uint32_t value, void* ctx)
     return heapMem32Write(va, value) ? 1 : 0;
 }
 
+/* Round 63: entry guard for sub_0026E240 (luaS_resize, the Lua
+ * string-table grow/rehash).
+ *
+ * WHY (16:48 log, build 62, 405 lines, NO crash): the round-62
+ * lookup entry guard fired 8x (bucket-6 chain cycle, then the
+ * misaligned 0x00F9007E head in buckets 23/20/11/24/17), but
+ * this session then stalled EARLIER than the last one, inside
+ * the rehash itself: icall frozen at 14016 from t~+35 s to
+ * +408 s, sampler in sub_0026E240 (caller sub_0026E2E0, the
+ * insert), eax alternating 0x00F9006C <-> 0x00F90308 -- a
+ * 2-cycle between two heap-HEADER addresses (bucket 6's head
+ * was 0x00F9006C, bucket 23's was 0x00F90308). The heartbeat
+ * rehash repair zeroed 8 old bucket slots but its cursor cut
+ * DECLINED and latched: both cursor values are 4-aligned and
+ * >= the heap base, so `garb` is false and neither memory-cut
+ * branch applies (round 59 only widened it to MISALIGNED
+ * self-loops), and the register-cut fallback still requires
+ * MEM32(8)==0. The inner loop (loc_0026E290: next=MEM32(eax);
+ * MEM32(eax)=newHead; MEM32(newBucket)=eax; eax=next) then
+ * walks the 2-cycle forever -- next is never 0.
+ *
+ * THE GUARD: same deterministic pattern as rounds 60-62 --
+ * validate every old bucket chain at grow entry, before the
+ * rehash walks it. Args at entry (esp = E): L=[E+4],
+ * newCount=[E+8] (prologue: edi=L, table=MEM32(L+0x10)=ebx,
+ * oldBase=MEM32(table), oldCount=MEM32(table+8)). Each chain
+ * is traced with a 128-node visited set; a cycle, a misaligned
+ * node, a heap-header node (when the heap base resolves from
+ * the blocked CS), an unreadable link, or a chain longer than
+ * 128 means the rehash cannot walk that bucket safely, so the
+ * slot is zeroed (re-read first, never blind) and the rehash
+ * skips it -- the old array is discarded after the grow, so
+ * zeroing an old slot orphans only entries a later lookup
+ * re-interns. Frame validation failure (unreadable args/table,
+ * non-power-of-two counts) passes through untouched. The
+ * heartbeat rehash repair stays as backstop. Gated on
+ * RECOMP_26E240_GUARD (default 1); =0 skips the install. */
+static void (*g_26e240_real_fn)(void) = nullptr;
+static unsigned g_26e240_calls_logged = 0;
+static unsigned g_26e240_trips_logged = 0;
+
+extern "C" void moh_26e240_entry_hook(void)
+{
+    const uint32_t esp = g_esp;
+    uint32_t luaState = 0, newCount = 0;
+    uint32_t table = 0, oldBase = 0, oldCount = 0;
+    bool frameOk = heapMem32(esp + 4u, &luaState) &&
+                   heapMem32(esp + 8u, &newCount) &&
+                   heapMem32(luaState + 0x10u, &table) &&
+                   heapMem32(table, &oldBase) &&
+                   heapMem32(table + 8u, &oldCount) &&
+                   oldCount <= 4096u &&
+                   (oldCount & (oldCount - 1u)) == 0 &&
+                   newCount != 0 && newCount <= 8192u &&
+                   (newCount & (newCount - 1u)) == 0;
+    unsigned zeroedCount = 0;
+    if (frameOk && oldBase != 0 && oldCount != 0) {
+        const uint32_t heapBase = g_moh_blocked_cs_va
+            ? moh_heap_resolve_base(heapRead32Adapter, nullptr,
+                                    g_moh_blocked_cs_va)
+            : 0;
+        for (uint32_t i = 0; i < oldCount; ++i) {
+            uint32_t head = 0;
+            if (!heapMem32(oldBase + i * 4u, &head) || head == 0)
+                continue;
+            uint32_t visited[128];
+            uint32_t nvis = 0;
+            uint32_t cur = head;
+            const char* why = nullptr;
+            while (cur != 0) {
+                if ((cur & 3u) != 0) {
+                    why = "misaligned node";
+                    break;
+                }
+                if (heapBase != 0 && cur >= heapBase &&
+                    cur < heapBase + 0x580u) {
+                    why = "heap-header node";
+                    break;
+                }
+                bool repeat = false;
+                for (uint32_t j = 0; j < nvis; ++j)
+                    if (visited[j] == cur)
+                        repeat = true;
+                if (repeat) {
+                    why = "chain cycle";
+                    break;
+                }
+                if (nvis >= 128u) {
+                    why = "chain exceeds 128 nodes";
+                    break;
+                }
+                visited[nvis++] = cur;
+                uint32_t next = 0;
+                if (!heapMem32(cur, &next)) {
+                    why = "unreadable link";
+                    break;
+                }
+                cur = next;
+            }
+            if (why) {
+                uint32_t slotNow = 0;
+                const bool zeroed =
+                    heapMem32(oldBase + i * 4u, &slotNow) &&
+                    slotNow == head &&
+                    heapMem32Write(oldBase + i * 4u, 0);
+                if (zeroed)
+                    ++zeroedCount;
+                if (g_26e240_trips_logged < 8) {
+                    ++g_26e240_trips_logged;
+                    char line[320];
+                    snprintf(line, sizeof(line),
+                             "[26E240] entry guard: bucket %u slot"
+                             " 0x%08X head 0x%08X -- %s, slot %s"
+                             " (rehash will skip)",
+                             i, oldBase + i * 4u, head, why,
+                             zeroed ? "zeroed"
+                                    : "NOT zeroed (changed)");
+                    appendRuntimeLog(line);
+                }
+            }
+        }
+    }
+    if (g_26e240_calls_logged < 4) {
+        ++g_26e240_calls_logged;
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[26E240] entry hook call #%u oldCount=%u"
+                 " newCount=%u zeroed=%u (%s)",
+                 g_26e240_calls_logged, oldCount, newCount,
+                 zeroedCount,
+                 frameOk ? "ok" : "frame unreadable, pass");
+        appendRuntimeLog(line);
+    }
+    if (g_26e240_real_fn) g_26e240_real_fn();
+}
+
+static bool moh_26e240_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_26E240_GUARD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[26E240] entry hook skipped"
+                         " (RECOMP_26E240_GUARD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "26E240", "sub_0026E240",
+        (uintptr_t)&moh_26e240_entry_hook);
+    if (!real) return false;
+    g_26e240_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Heartbeat while entry() runs: every 2 s one line with the stage, the
  * frame counters and the guest registers sampled through the captured TLS
  * pointers, plus the indirect-call ring. A stuck boot now shows exactly
@@ -7052,6 +7207,12 @@ void initializeXboxRuntimeLocked() {
      * then spins in the lookup walk as before, with the
      * heartbeat register cut as fallback. */
     moh_26e380_hook_install();
+    /* Round 63: install the sub_0026E240 (luaS_resize) entry
+     * guard (PLT/GOT redirect) -- see moh_26e240_hook_install
+     * above. A failed install only logs; a corrupt old bucket
+     * chain then spins in the rehash walk as before, with the
+     * heartbeat rehash repair as fallback. */
+    moh_26e240_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
