@@ -110,12 +110,21 @@ VOID EnterCriticalSection(LPCRITICAL_SECTION cs)
     if (!cs->LockSemaphore) InitializeCriticalSection(cs);
     pthread_mutex_lock((pthread_mutex_t *)cs->LockSemaphore);
     cs->RecursionCount++;
+    /* Win32 semantics: OwningThread names the owning thread. Nothing in
+     * this file ever wrote it, so on POSIX it stayed NULL forever and
+     * every contention report said "held by thread 0" — the 2026-12-06
+     * Android boot hang's holder could not be named from the log. */
+    cs->OwningThread = (void *)(uintptr_t)GetCurrentThreadId();
 }
 
 VOID LeaveCriticalSection(LPCRITICAL_SECTION cs)
 {
     if (!cs->LockSemaphore) return;
     cs->RecursionCount--;
+    if (cs->RecursionCount <= 0) {
+        cs->RecursionCount = 0;
+        cs->OwningThread = NULL;
+    }
     pthread_mutex_unlock((pthread_mutex_t *)cs->LockSemaphore);
 }
 
@@ -124,6 +133,7 @@ BOOL TryEnterCriticalSection(LPCRITICAL_SECTION cs)
     if (!cs->LockSemaphore) InitializeCriticalSection(cs);
     if (pthread_mutex_trylock((pthread_mutex_t *)cs->LockSemaphore) == 0) {
         cs->RecursionCount++;
+        cs->OwningThread = (void *)(uintptr_t)GetCurrentThreadId();
         return TRUE;
     }
     return FALSE;
@@ -1405,7 +1415,18 @@ VOID OutputDebugStringA(LPCSTR str)
     if (str) fputs(str, stderr);
 }
 
-VOID ExitProcess(UINT exitCode) { exit((int)exitCode); }
+/* Round 9: _exit, not exit. On Windows ExitProcess() does NOT run atexit
+ * handlers or C++ static destructors; exit() does both. Our Android .so
+ * owns a joinable global std::thread (g_thread, the render thread in
+ * native_entry.cpp), whose destructor calls std::terminate() -> abort()
+ * when the process exits from that very thread -- proven locally: a
+ * joinable global std::thread + exit(0) from the thread aborts with
+ * SIGABRT (exit code 134), the exact signature of the 17:40 crash. The
+ * title calls HalReturnToFirmware(2) -> ExitProcess(0) on the render
+ * thread, so exit() could never succeed on this path. _exit() matches
+ * Windows semantics (the watchdog already uses _exit for the same
+ * reason); stdio is flushed first so the exit line is not lost. */
+VOID ExitProcess(UINT exitCode) { fflush(NULL); _exit((int)exitCode); }
 
 BOOL IsDebuggerPresent(void)
 {

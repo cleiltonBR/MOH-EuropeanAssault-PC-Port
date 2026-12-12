@@ -290,6 +290,12 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 /* Android input is injected into the shared virtual-key table by the native
  * activity. Until a host-controller provider is attached, do not pretend a
  * physical gamepad is connected. */
+/* MOH Android: touch / physical gamepad / autopilot write one port-0 pad
+ * state through moh_android_input.c (android/app/src/main/cpp). Merged here
+ * because both guest paths -- the USB report and the kernel XInput ordinals
+ * -- read through xbox_InputGetState. */
+extern void moh_android_pad_merge(XBOX_INPUT_STATE *state);
+extern int moh_android_pad_present(void);
 static DWORD g_android_packet[XBOX_MAX_CONTROLLERS];
 
 void xbox_InputSetMainPump(int on) { (void)on; }
@@ -300,8 +306,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
-    if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
-        return ERROR_SUCCESS;
+    if (dwPort == 0) {
+        int kb = xbox_InputKeyboardPoll(pState);
+        if (!kb) {
+            memset(pState, 0, sizeof(*pState));
+            pState->dwPacketNumber = ++g_android_packet[dwPort];
+        }
+        moh_android_pad_merge(pState);
+        /* A present pad answers even at rest; a missing one stays
+         * NOT_CONNECTED, exactly as before this change. */
+        if (kb || moh_android_pad_present())
+            return ERROR_SUCCESS;
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
     memset(pState, 0, sizeof(*pState));
     pState->dwPacketNumber = ++g_android_packet[dwPort];
     return ERROR_DEVICE_NOT_CONNECTED;

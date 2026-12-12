@@ -474,6 +474,7 @@ struct MCPXAPUState {
     bool set_irq;
 
     QemuThread apu_thread;
+    QemuThread apu_doorbell_thread;   /* DSP doorbell ack, off the frame thread */
     QemuMutex lock;
     QemuCond cond;
     QemuCond idle_cond;

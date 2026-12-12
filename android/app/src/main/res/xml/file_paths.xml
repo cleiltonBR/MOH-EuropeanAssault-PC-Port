@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paths served by the FileProvider declared in AndroidManifest.xml.
+     Only the diagnostic-log ZIPs MainActivity writes to cacheDir/shared-logs
+     are exposed; no other app file is reachable through the provider. -->
+<paths>
+    <cache-path name="shared-logs" path="shared-logs/" />
+</paths>

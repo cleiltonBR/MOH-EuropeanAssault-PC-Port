@@ -179,7 +179,30 @@ NTSTATUS __stdcall xbox_KeDelayExecutionThread(
         return STATUS_SUCCESS;
     }
 
-    if (Interval->QuadPart < 0) {
+    if (Interval->QuadPart == (LONGLONG)0x8000000000000000LL) {
+        /* Round 5: the Sleep(INFINITE) sentinel. sub_001ED69D builds
+         * this LARGE_INTEGER when the CRT asks for an infinite sleep, and
+         * the 2026-12-06 boot froze with worker tid 1011 parked here.
+         * The generic path below would turn it into a huge ms via
+         * -QuadPart (signed overflow on INT64_MIN); cap it like the NULL
+         * timeout in xbox_nt_timeout_to_ms so the thread wakes, retries,
+         * and -- if it holds a lock across the sleep -- releases it.
+         * With the cap off (RECOMP_WAIT_CAP_MS=0) it stays effectively
+         * infinite, as before. */
+        long cap = xbox_wait_cap_ms();
+        if (cap > 0) {
+            static int capped_logs = 0;
+            if (capped_logs < 8) {
+                capped_logs++;
+                fprintf(stderr, "  [WAIT] capped Sleep(INFINITE) -> %ld ms"
+                                " (RECOMP_WAIT_CAP_MS)\n", cap);
+                fflush(stderr);
+            }
+            ms = (DWORD)cap;
+        } else {
+            ms = INFINITE;
+        }
+    } else if (Interval->QuadPart < 0) {
         /* Negative = relative time in 100ns units. Convert to milliseconds. */
         LONGLONG relative_100ns = -Interval->QuadPart;
         ms = (DWORD)(relative_100ns / 10000);

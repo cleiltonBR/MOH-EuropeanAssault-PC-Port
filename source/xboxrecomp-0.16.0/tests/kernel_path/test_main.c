@@ -325,6 +325,75 @@ static void test_save_dir_root(void)
     }
 }
 
+/* Round 11: the 22:23 device log showed MOH failing every D: open
+ * because the disc carries the files in a different case than the
+ * title asks for -- D:\data\game.xml (11x), version.xml (11x),
+ * game.cfg (21x) all PATH_NOT_FOUND while the image has DATA\, and
+ * D:\eaglrm.o FILE_NOT_FOUND while the file is EAGLRM.O. The Xbox
+ * filesystem is case-insensitive; the POSIX open is not. The
+ * translator must resolve the on-disk casing.
+ *
+ * The expectations branch on RECOMP_FILE_CASE_INSENSITIVE so the
+ * binary can be run twice: default (correction on) and with the
+ * switch set to 0 (old behaviour). */
+static void make_file(const char *p)
+{
+    FILE *f = fopen(p, "w");
+    if (f) fclose(f);
+}
+
+static void test_case_insensitive_d_drive(void)
+{
+    char dir[700], file[700], want[1200];
+    int disabled = 0;
+    const char *sw = getenv("RECOMP_FILE_CASE_INSENSITIVE");
+
+    printf("D: opens with on-disk casing differing from the title's\n");
+    if (sw && strcmp(sw, "0") == 0)
+        disabled = 1;
+    set_env("RECOMP_SAVE_DIR", NULL);
+    snprintf(dir, sizeof dir, "%s" SEP "DATA", g_game);
+    make_dir(dir);
+    snprintf(dir, sizeof dir, "%s" SEP "DATA" SEP "LOADING", g_game);
+    make_dir(dir);
+    snprintf(file, sizeof file, "%s" SEP "DATA" SEP "game.xml", g_game);
+    make_file(file);
+    snprintf(file, sizeof file, "%s" SEP "DATA" SEP "version.xml", g_game);
+    make_file(file);
+    snprintf(file, sizeof file, "%s" SEP "DATA" SEP "game.cfg", g_game);
+    make_file(file);
+    snprintf(file, sizeof file, "%s" SEP "EAGLRM.O", g_game);
+    make_file(file);
+    xbox_path_init(g_game, g_save);
+
+    if (disabled) {
+        snprintf(want, sizeof want, "%s" SEP "data" SEP "game.xml", g_game);
+        expect("D:\\data\\game.xml", want,
+               "switch off: D:\\data\\game.xml stays uncorrected");
+        snprintf(want, sizeof want, "%s" SEP "eaglrm.o", g_game);
+        expect("D:\\eaglrm.o", want,
+               "switch off: D:\\eaglrm.o stays uncorrected");
+        return;
+    }
+    snprintf(want, sizeof want, "%s" SEP "DATA" SEP "game.xml", g_game);
+    expect("D:\\data\\game.xml", want,
+           "D:\\data\\game.xml resolves to the on-disk DATA\\game.xml");
+    snprintf(want, sizeof want, "%s" SEP "DATA" SEP "version.xml", g_game);
+    expect("D:\\data\\version.xml", want,
+           "D:\\data\\version.xml resolves to DATA\\version.xml");
+    snprintf(want, sizeof want, "%s" SEP "DATA" SEP "game.cfg", g_game);
+    expect("D:\\data\\game.cfg", want,
+           "D:\\data\\game.cfg resolves to DATA\\game.cfg");
+    snprintf(want, sizeof want, "%s" SEP "EAGLRM.O", g_game);
+    expect("D:\\eaglrm.o", want,
+           "D:\\eaglrm.o resolves to the on-disk EAGLRM.O");
+    /* A genuinely missing leaf is left as requested (only the
+     * existing parent's casing is corrected). */
+    snprintf(want, sizeof want, "%s" SEP "DATA" SEP "missing.xml", g_game);
+    expect("D:\\data\\missing.xml", want,
+           "D:\\data\\missing.xml keeps its leaf, parent corrected");
+}
+
 int main(int argc, char **argv)
 {
     /* argv[1]: write the report there (Proton drops a console exe's stdout) */
@@ -355,6 +424,7 @@ int main(int argc, char **argv)
     test_default_root();
     test_save_dir_root();
     test_legacy_saves();
+    test_case_insensitive_d_drive();
     remove_root();
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures, failures == 1 ? "" : "s");

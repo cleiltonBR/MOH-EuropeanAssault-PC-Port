@@ -793,6 +793,8 @@ translate:
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <strings.h>
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
@@ -939,6 +941,133 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
              s_game_dir, s_save_dir, s_user_dir);
 }
 
+/* Round 11: case-insensitive host-path resolution (POSIX only).
+ *
+ * The Xbox filesystem is case-insensitive and titles rely on it: MOH
+ * asks for D:\data\game.xml while the disc image carries DATA\, and
+ * D:\eaglrm.o while the file is EAGLRM.O. The rule table above already
+ * matches prefixes case-insensitively, but the POSIX open() the
+ * translation feeds is case-sensitive, so every such open failed --
+ * PATH_NOT_FOUND for the directory (22:23 log: D:\data\game.xml 11x,
+ * version.xml 11x, game.cfg 21x) and FILE_NOT_FOUND for the leaf
+ * (D:\eaglrm.o, D:\DATA\LOADING\START.XSH, whose parent DATA\LOADING
+ * exists in uppercase) -- and the title retried, gave up, and froze
+ * in D3D-init malloc. Win32 needs none of this: its filesystem is
+ * case-insensitive already.
+ *
+ * Only runs when the exact path does not exist (stat fails): each
+ * missing component is looked up case-insensitively in its parent
+ * directory (readdir + strcasecmp) and replaced by the on-disk casing
+ * when found. A component with no case-variant match is left as-is
+ * (and the rest of the path with it), so a genuinely missing file
+ * still fails exactly as before. RECOMP_FILE_CASE_INSENSITIVE=0
+ * restores the old behaviour. */
+static int case_insensitive_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* v = getenv("RECOMP_FILE_CASE_INSENSITIVE");
+        enabled = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return enabled;
+}
+
+static void xbox_case_insensitive_resolve(char* path, size_t buf_size)
+{
+    struct stat st;
+    char work[MAX_PATH];
+    char out[MAX_PATH];
+    size_t out_len;
+    char* p;
+    int changed = 0;
+
+    if (!case_insensitive_enabled() || !path || !path[0])
+        return;
+    if (stat(path, &st) == 0)
+        return; /* exact path exists: nothing to do */
+    if (strlen(path) >= sizeof(work))
+        return;
+    strcpy(work, path);
+
+    out[0] = '\0';
+    out_len = 0;
+    p = work;
+    if (*p == '/') {
+        strcpy(out, "/");
+        out_len = 1;
+        ++p;
+    }
+    while (*p) {
+        char* slash = strchr(p, '/');
+        size_t comp_len = slash ? (size_t)(slash - p) : strlen(p);
+        char comp[MAX_PATH];
+        char cand[MAX_PATH];
+        if (comp_len == 0) { /* doubled slash: skip */
+            ++p;
+            continue;
+        }
+        if (comp_len >= sizeof(comp))
+            return; /* give up: leave the path unchanged */
+        memcpy(comp, p, comp_len);
+        comp[comp_len] = '\0';
+        if (out_len == 0)
+            snprintf(cand, sizeof(cand), "%s", comp);
+        else if (out_len == 1 && out[0] == '/')
+            snprintf(cand, sizeof(cand), "/%s", comp);
+        else
+            snprintf(cand, sizeof(cand), "%s/%s", out, comp);
+        if (stat(cand, &st) == 0) {
+            /* Exists exactly: keep it. */
+        } else if (strcmp(comp, ".") != 0 && strcmp(comp, "..") != 0) {
+            DIR* d = opendir(out_len == 0 ? "." : out);
+            int found = 0;
+            if (d) {
+                struct dirent* e;
+                while ((e = readdir(d)) != NULL) {
+                    if (strcmp(e->d_name, ".") == 0 ||
+                        strcmp(e->d_name, "..") == 0)
+                        continue;
+                    if (strcasecmp(e->d_name, comp) == 0) {
+                        if (out_len == 0)
+                            snprintf(cand, sizeof(cand), "%s", e->d_name);
+                        else if (out_len == 1 && out[0] == '/')
+                            snprintf(cand, sizeof(cand), "/%s", e->d_name);
+                        else
+                            snprintf(cand, sizeof(cand), "%s/%s", out,
+                                     e->d_name);
+                        found = 1;
+                        changed = 1;
+                        break;
+                    }
+                }
+                closedir(d);
+            }
+            if (!found) {
+                /* No case variant: append this and all later components
+                 * unchanged, and stop. */
+                size_t rest_len = strlen(p);
+                int need_slash = (out_len > 0 &&
+                                  !(out_len == 1 && out[0] == '/')) ? 1 : 0;
+                if (out_len + (size_t)need_slash + rest_len >= sizeof(out))
+                    return;
+                if (need_slash)
+                    out[out_len++] = '/';
+                memcpy(out + out_len, p, rest_len + 1);
+                out_len += rest_len;
+                break;
+            }
+        }
+        /* "." / ".." and exact components are kept as-is (cand holds them). */
+        if (strlen(cand) >= sizeof(out))
+            return;
+        strcpy(out, cand);
+        out_len = strlen(out);
+        p = slash ? slash + 1 : p + comp_len;
+    }
+    if (changed && strlen(out) < buf_size)
+        strcpy(path, out);
+}
+
 BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, DWORD buf_size)
 {
     const char* remainder = NULL;
@@ -1013,6 +1142,13 @@ translate:
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
         }
+
+        /* Round 11: the Xbox filesystem is case-insensitive; the
+         * POSIX open below is not. Resolve the casing of any
+         * component that does not exist exactly (D:\data\... vs the
+         * disc's DATA\...), so a case-only miss opens the file the
+         * title meant. */
+        xbox_case_insensitive_resolve(host_path_buf, buf_size);
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         /* As the Win32 backend does: the bridge reads back the host path

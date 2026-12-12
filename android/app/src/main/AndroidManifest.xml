@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Background mode (GameService): keep the user-started game alive
+         while the app is in the background. FOREGROUND_SERVICE_SPECIAL_USE
+         is the permission for the specialUse service type. No
+         POST_NOTIFICATIONS permission is needed: a foreground service may
+         start without it (its notice is exempt). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application
         android:allowBackup="false"
         android:label="Medal of Honor: European Assault"
@@ -8,11 +16,41 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden|uiMode"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="landscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Foreground service for background mode. Type specialUse: no
+             predefined type covers a user-started game that must keep
+             running in the background. This is a sideloaded debug build
+             (no Play Store submission); the use case is declared below.
+             The service runs only while the game is running, holds a
+             partial wake lock, and stops when the game stops or the
+             user exits. -->
+        <service
+            android:name=".GameService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user-started Xbox game running while the app is in the background so a long boot/test can finish without keeping the screen on" />
+        </service>
+        <!-- Serves the diagnostic-log ZIP created by MainActivity via a content URI.
+             The authority uses ${applicationId} because the debug build appends
+             ".debug" to the application ID; MainActivity resolves the same
+             authority at runtime from packageName. Only files under
+             cacheDir/shared-logs are exposed (see res/xml/file_paths.xml). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>
