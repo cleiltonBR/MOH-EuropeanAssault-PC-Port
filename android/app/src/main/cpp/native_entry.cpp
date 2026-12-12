@@ -4287,7 +4287,27 @@ void heartbeatThreadMain() {
                         (curEax & 7u) != 0 ||
                         (lastKnownHeapBase != 0 &&
                          curEax < lastKnownHeapBase);
-                    if (!hdr && garb &&
+                    /* Round 59 (first 0.19.0 device log,
+                     * 2026-12-12): the heap moved to 0x00F90000
+                     * under the new runtime layout, so the same
+                     * bogus node family now lands at heap+0x7E --
+                     * INSIDE the header region. The round-30 gate
+                     * (!hdr && garb) therefore declined, the
+                     * register-cut fallback declined on MEM32(8),
+                     * and the rehash self-loop spun ~586 s at
+                     * icall 14008. A misaligned self-looping
+                     * cursor cannot be a real string node wherever
+                     * it sits, and the guest loop itself stomps
+                     * MEM32(cursor) every iteration, so the memory
+                     * cut is no worse -- provided the 4-byte write
+                     * cannot reach the bin heads / lock slot at
+                     * [heap+0x180, heap+0x584). If it would, fall
+                     * back to retrying the register cut each beat
+                     * instead of latching a decline. */
+                    const bool writeHitsBins =
+                        hdr && curEax + 4u > lastKnownHeapBase + 0x180u &&
+                        curEax < lastKnownHeapBase + 0x584u;
+                    if (garb && !writeHitsBins &&
                         heapMem32(curEax, &curNext) &&
                         curNext == curEax) {
                         /* Self-looping garbage node: memory cut,
@@ -4308,12 +4328,30 @@ void heartbeatThreadMain() {
                                 snprintf(btxt, sizeof(btxt), "?");
                             snprintf(rline, sizeof(rline),
                                      "[26E380] rehash cursor 0x%08X"
-                                     " self-loop (garbage) -- memory"
+                                     " self-loop (garbage%s) -- memory"
                                      " cut%s, retrying each beat (new"
                                      " bucket %s)",
                                      curEax,
+                                     hdr ? ", heap-header" : "",
                                      wrote ? "" : " FAILED (no write)",
                                      btxt);
+                            appendRuntimeLog(rline);
+                        }
+                    } else if (garb && writeHitsBins &&
+                               heapMem32(curEax, &curNext) &&
+                               curNext == curEax) {
+                        /* Round 59: memory cut would stomp bin
+                         * heads/lock; retry the register cut every
+                         * frozen beat instead of declining once. */
+                        *g_hb_eax = 0;
+                        if (!rehashCursorLogged) {
+                            rehashCursorLogged = true;
+                            snprintf(rline, sizeof(rline),
+                                     "[26E380] rehash cursor 0x%08X"
+                                     " self-loop (garbage, heap-header,"
+                                     " write would hit bins) --"
+                                     " register cut, retrying each beat",
+                                     curEax);
                             appendRuntimeLog(rline);
                         }
                     } else if (!rehashCursorLogged) {

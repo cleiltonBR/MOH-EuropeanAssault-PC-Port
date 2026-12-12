@@ -8148,3 +8148,57 @@ re-measured.
    a corrupt ebp. Either names the next repair.
 3. Trust skip again -- only possible if slots>1 or
    structural=0; the line now carries sole= to say which.
+
+## Round 59: first 0.19.0 device log -- same corruption family, rehash cut declined on the new heap layout (12:28 log, clean install, 482 lines, NO crash)
+
+Regenerated game code (xboxrecomp 0.19.0) + merged 0.19
+runtime, CI run 48988727867. Start tapped 12:17:44 after
+a clean install (game directory re-copied 12:13:16); log
+generated 12:28:25. No crash marker, no SIGSEGV/SIGABRT,
+no [NEG1]/[LONGJMP]/[TYPENAME]/KeBugCheck -- the game
+never got that far.
+
+Trajectory: icall 2799 -> 13868 (game_frames 0 -> 3) ->
+13879 -> 13933 -> 13973 -> 14008, frozen from t=+330 s
+(~46 s after start) to the last heartbeat t=+916 s
+(~586 s frozen). game_frames=3, game_vb=0, no D3D/NV2A
+sync line. Files opened as before (eaglrm.o, game.xml,
+version.xml, game.cfg, START.XSH x2).
+
+The corruption family is unchanged: heap repair fired
+(22 fixes across 11 bins), 26E380 chain-cycle cuts fired
+("__gc", "end", "or"), rehash bucket slots 1-6 zeroed
+(was 0x00F9007E / 0x00F90011 / 0x00100100 / 0x00F90308 /
+0x00F9006C). So the codegen hypothesis is NOT confirmed
+by this log: whatever writes the bogus below/at-heap
+nodes is still writing them under 0.19.0 codegen. (One
+log, and the freeze below stopped the session earlier
+than the 0.16 builds reached, so this does not refute a
+partial codegen contribution either.)
+
+Why it stopped earlier than build 57 (icall 14008 vs
+15148): the heap moved. Under the 0.19 runtime layout
+the CRT heap base is 0x00F90000 (blocked_cs 0x00F90610),
+so the recurring bogus node 0x..007E now sits at
+heap+0x7E -- inside the header region -- instead of
+below the heap (0x00F8007E vs base 0x00F81000). The
+round-30 rehash memory cut required (!hdr && garb); hdr
+is now true, so it declined, the register-cut fallback
+declined on MEM32(8) != 0 and latched, and the rehash
+self-loop (sampled caller sub_0026E2E0) spun forever:
+`[26E380] rehash cursor 0x00F9007E cut DECLINED`.
+
+Fix: a misaligned self-looping rehash cursor gets the
+memory cut even inside the header region -- it cannot be
+a real string node, and the guest loop itself stomps
+MEM32(cursor) every iteration -- provided the 4-byte
+write cannot reach the bin heads / lock slot at
+[heap+0x180, heap+0x584). If it would, retry the
+register cut every frozen beat instead of declining
+once. Same switch RECOMP_26E380_REPAIR (default 1).
+
+Next log should show `[26E380] rehash cursor 0x00F9007E
+self-loop (garbage, heap-header) -- memory cut` and the
+game advancing past icall 14008; whether it then reaches
+the luaD_throw point (15148) and what the round-58
+sole-slot trust does there is the real codegen verdict.
