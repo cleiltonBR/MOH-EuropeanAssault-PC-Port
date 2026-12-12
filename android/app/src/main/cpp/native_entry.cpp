@@ -2482,7 +2482,22 @@ static int heapWrite32Adapter(uint32_t va, uint32_t value, void* ctx)
  * re-interns. Frame validation failure (unreadable args/table,
  * non-power-of-two counts) passes through untouched. The
  * heartbeat rehash repair stays as backstop. Gated on
- * RECOMP_26E240_GUARD (default 1); =0 skips the install. */
+ * RECOMP_26E240_GUARD (default 1); =0 skips the install.
+ *
+ * Round 67: that pass-through was the hole. In the 18:42 log
+ * (build 66) the round-66 free guard fired and repaired 11 bad
+ * bin heads, but execution then reached luaS_resize with a
+ * garbage frame -- call #3 oldCount=0 newCount=0, call #4
+ * oldCount=196857 newCount=393714, both logged "frame
+ * unreadable, pass" -- and the real rehash spun forever walking
+ * garbage chains (icall frozen 14053, sampler in sub_0026E240,
+ * eax cycling ASCII values). A resize whose frame is
+ * implausible (unreadable args/table, non-power-of-two or
+ * absurd counts, oldCount without an old array) cannot be a
+ * real grow, so the guard now SKIPS it (eax=0, esp+4, the
+ * rounds 60/61 skip pattern) instead of passing it through.
+ * A plausible grow above the scan caps still passes through
+ * unscanned, heartbeat repair as backstop. */
 static void (*g_26e240_real_fn)(void) = nullptr;
 static unsigned g_26e240_calls_logged = 0;
 static unsigned g_26e240_trips_logged = 0;
@@ -2492,15 +2507,37 @@ extern "C" void moh_26e240_entry_hook(void)
     const uint32_t esp = g_esp;
     uint32_t luaState = 0, newCount = 0;
     uint32_t table = 0, oldBase = 0, oldCount = 0;
-    bool frameOk = heapMem32(esp + 4u, &luaState) &&
-                   heapMem32(esp + 8u, &newCount) &&
-                   heapMem32(luaState + 0x10u, &table) &&
-                   heapMem32(table, &oldBase) &&
-                   heapMem32(table + 8u, &oldCount) &&
-                   oldCount <= 4096u &&
-                   (oldCount & (oldCount - 1u)) == 0 &&
-                   newCount != 0 && newCount <= 8192u &&
-                   (newCount & (newCount - 1u)) == 0;
+    const bool readable = heapMem32(esp + 4u, &luaState) &&
+                          heapMem32(esp + 8u, &newCount) &&
+                          heapMem32(luaState + 0x10u, &table) &&
+                          heapMem32(table, &oldBase) &&
+                          heapMem32(table + 8u, &oldCount);
+    /* Round 67: an implausible frame is not a real grow -- skip
+     * the resize instead of passing it to a rehash that spins
+     * on garbage chains. Plausible-but-huge still passes. */
+    const bool plausible = readable &&
+                           oldCount <= (1u << 20) &&
+                           (oldCount & (oldCount - 1u)) == 0 &&
+                           newCount != 0 && newCount <= (1u << 20) &&
+                           (newCount & (newCount - 1u)) == 0 &&
+                           !(oldCount != 0 && oldBase == 0);
+    if (!plausible) {
+        static unsigned skipsLogged = 0;
+        if (skipsLogged < 8) {
+            ++skipsLogged;
+            char line[256];
+            snprintf(line, sizeof(line),
+                     "[26E240] resize guard: implausible frame"
+                     " L=0x%08X table=0x%08X oldCount=%u"
+                     " newCount=%u -- skipping resize",
+                     luaState, table, oldCount, newCount);
+            appendRuntimeLog(line);
+        }
+        g_eax = 0;
+        g_esp = esp + 4u;
+        return;
+    }
+    bool frameOk = oldCount <= 4096u && newCount <= 8192u;
     unsigned zeroedCount = 0;
     if (frameOk && oldBase != 0 && oldCount != 0) {
         const uint32_t heapBase = g_moh_blocked_cs_va
@@ -2576,7 +2613,7 @@ extern "C" void moh_26e240_entry_hook(void)
                  " newCount=%u zeroed=%u (%s)",
                  g_26e240_calls_logged, oldCount, newCount,
                  zeroedCount,
-                 frameOk ? "ok" : "frame unreadable, pass");
+                 frameOk ? "ok" : "above scan caps, pass");
         appendRuntimeLog(line);
     }
     if (g_26e240_real_fn) g_26e240_real_fn();

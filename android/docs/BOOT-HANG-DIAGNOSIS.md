@@ -8574,3 +8574,31 @@ Next log should show `[1F25F7] entry guard: N bad bin
 head(s) ... repaired before free walk`, icall past 14058
 and game_frames advancing -- or the next stall named by the
 sampler/guards.
+
+## Round 67 — garbage luaS_resize frame skipped, not passed
+
+Log build 66 (18:42, 407 lines, no crash): the round-66 free
+guard fired and repaired 11 bad bin heads before the free walk
+(bin 0 cut 0x00F900A6, 23 fixes across 12 bins) -- proven. But
+execution then reached luaS_resize (sub_0026E240) with a garbage
+frame: call #3 oldCount=0 newCount=0 and call #4
+oldCount=196857 newCount=393714, both logged "frame unreadable,
+pass" by the round-63 guard, and the real rehash spun forever on
+garbage chains (icall frozen 14053, game_frames=3, sampler in
+sub_0026E240, eax cycling ASCII values, heartbeat rehash repair
+declined: table unreadable).
+
+The round-63 pass-through on frame-validation failure was the
+hole: an implausible frame (unreadable args/table,
+non-power-of-two or absurd counts, oldCount without an old
+array) cannot be a real grow. Fix: the 26E240 entry guard now
+SKIPS such a resize (eax=0, esp+4, the rounds 60/61 skip
+pattern) and logs `[26E240] resize guard: implausible frame ...
+-- skipping resize`. A plausible grow above the scan caps
+(oldCount>4096 or newCount>8192, still power-of-two) passes
+through unscanned, heartbeat repair as backstop. Same switch
+RECOMP_26E240_GUARD. Windows build untouched.
+
+Next log should show the resize-guard skip line, icall past
+14053 and game_frames advancing -- or the next stall named by
+the sampler/guards.
