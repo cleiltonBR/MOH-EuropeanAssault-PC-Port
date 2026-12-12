@@ -41,7 +41,6 @@ static int nv2a_CreateDirectoryA(const char *path, void *security)
     (void)security;
     return mkdir(path, 0777) == 0 || errno == EEXIST;
 }
-#define CreateDirectoryA(path, security) nv2a_CreateDirectoryA((path), (security))
 #endif
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
@@ -68,6 +67,11 @@ static int nv2a_CreateDirectoryA(const char *path, void *security)
 #define NV_TLS __thread
 /* ARM hosts have no x86 TSC; use the monotonic host clock for profiling. */
 #define NV_TSC_READ() xbox_HostNowNs()
+#endif
+#if !defined(_WIN32)
+/* Defined after the includes: win32_compat.h (0.19) declares
+ * CreateDirectoryA, and this macro would corrupt that declaration. */
+#define CreateDirectoryA(path, security) nv2a_CreateDirectoryA((path), (security))
 #endif
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
