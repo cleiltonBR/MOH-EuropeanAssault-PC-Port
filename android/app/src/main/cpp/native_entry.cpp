@@ -92,6 +92,14 @@ extern "C" int moh_android_is_foreground(void);
 
 extern "C" void d3d8_android_set_egl_surface(
     EGLDisplay display, EGLSurface surface, int width, int height);
+/* Lote D: guest-frame presentation (fb_present_android.c). */
+extern "C" void xbox_FramebufferAndroidSetEgl(void* display, void* surface,
+                                              void* context);
+extern "C" void xbox_FramebufferPresentStats(
+    unsigned long long* flips, unsigned long long* presents,
+    unsigned long long* shown, unsigned long long* fail,
+    unsigned int* draws, unsigned int* fb_va, unsigned int* pitch,
+    long long* age_ms);
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3278,6 +3286,23 @@ void heartbeatThreadMain() {
          * count (xbox_VblankCount, 0 while RECOMP_VBLANK is off or
          * no raise ever happened) and the title's own counter at
          * 0x38DC8C, which only game_vblank_callback advances. */
+        /* Lote D: presentation counters (fb_present_android.c) --
+         * flips=guest FLIP_STALLs, presents=Present calls, shown=frames
+         * that reached the screen, present_fail, last draws/fb/pitch and
+         * age of the last shown frame. */
+        char presentInfo[256] = {0};
+        {
+            unsigned long long pFlips = 0, pPresents = 0, pShown = 0, pFail = 0;
+            unsigned int pDraws = 0, pFb = 0, pPitch = 0;
+            long long pAge = -1;
+            xbox_FramebufferPresentStats(&pFlips, &pPresents, &pShown, &pFail,
+                                         &pDraws, &pFb, &pPitch, &pAge);
+            snprintf(presentInfo, sizeof(presentInfo),
+                     " flips=%llu presents=%llu shown=%llu present_fail=%llu"
+                     " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld",
+                     pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
+                     pAge);
+        }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
         (void)heapMem32(0x38DC8Cu, &gameVb);
@@ -3290,7 +3315,7 @@ void heartbeatThreadMain() {
                  " cs_enters=%d cs_leaves=%d"
                  " cpu_owner=%lu cpu_waiting=%d"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
-                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s",
+                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s%s",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
                  g_frames.load(), g_game_frames.load(), vblankCount, gameVb, esp, eax, ecx, edx,
                  (unsigned long long)g_icall_count, lastIcall,
@@ -3306,7 +3331,7 @@ void heartbeatThreadMain() {
                  g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 3u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 4u) & 15u],
-                 allocInfo);
+                 allocInfo, presentInfo);
         /* Round 7: rate-limit identical heartbeats while frozen. The
          * 16:20 shared log was 48 KiB of identical 2 s heartbeats and
          * the early lines (init, [WAIT] caps, [CS] RE-ENTRY) were cut
@@ -7234,7 +7259,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
-    appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C: RECOMP_BACK_EDGE at every loop back edge), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
+    appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
 #else
     appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");
 #endif
@@ -7351,6 +7376,9 @@ void initializeXboxRuntimeLocked() {
         {"RECOMP_APU_LAG_BA", "00001E70-00001E7C"},
         {"RECOMP_APU_LAG_LOOP", "2400"},
         {"RECOMP_WAIT_CAP_MS", "10000"},
+        /* Lote D: present each guest flip on the EGL surface
+         * (fb_present_android.c); =0 restores capture-only. */
+        {"RECOMP_ANDROID_PRESENT", "1"},
     };
     for (const auto &kv : kMohRuntimeDefaults) {
         if (!getenv(kv[0]) && setenv(kv[0], kv[1], 1) != 0) {
@@ -7702,6 +7730,7 @@ void renderLoop(ANativeWindow* window) {
             surface = EGL_NO_SURFACE;
         }
         d3d8_android_set_egl_surface(EGL_NO_DISPLAY, EGL_NO_SURFACE, 0, 0);
+        xbox_FramebufferAndroidSetEgl(nullptr, nullptr, nullptr);
         if (window) { ANativeWindow_release(window); window = nullptr; }
         surface_attached = false;
     };
@@ -7720,6 +7749,7 @@ void renderLoop(ANativeWindow* window) {
         window = newWindow;
         surface_attached = true;
         d3d8_android_set_egl_surface(display, surface, (int)w, (int)h);
+        xbox_FramebufferAndroidSetEgl(display, surface, context);
         return true;
     };
     if (!attachSurface(window)) {
@@ -7779,8 +7809,19 @@ void renderLoop(ANativeWindow* window) {
                 appendRuntimeLog("UI: render thread accepted game start request");
                 std::lock_guard<std::mutex> lock(g_game_dir_mutex);
                 appendRuntimeLog("UI: game start request acquired game directory mutex");
+                /* Lote D: entry() blocks this thread for the whole
+                 * session, so the loop's Clear/Present never runs while
+                 * the game does (render_frames frozen, blue clear on
+                 * screen). Release the EGL context so the flip path
+                 * (fb_present_android.c, on the guest thread that kicked
+                 * the pushbuffer) can acquire it per present. */
+                eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                               EGL_NO_CONTEXT);
                 shutdownXboxRuntimeLocked();
                 initializeXboxRuntimeLocked();
+                if (surface_attached) {
+                    eglMakeCurrent(display, surface, surface, context);
+                }
                 {
                     char line[256];
                     snprintf(line, sizeof(line),

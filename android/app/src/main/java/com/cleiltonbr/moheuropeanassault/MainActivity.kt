@@ -159,22 +159,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         (getSystemService(INPUT_SERVICE) as InputManager)
             .registerInputDeviceListener(deviceListener, handler)
 
+        // Lote D: status/log recolhível — uma linha no topo (toque para
+        // expandir/recolher), nunca cobrindo os botões do controle.
+        var statusExpanded = false
         status = TextView(this).apply {
-            text = "Medal of Honor: European Assault\n\nImporte a pasta do jogo para preparar os arquivos."
-            textSize = 14f
+            text = "Medal of Honor: European Assault — importe a pasta do jogo."
+            textSize = 12f
             gravity = Gravity.CENTER
-            setPadding(24, 16, 24, 16)
-            setBackgroundColor(0x99000000.toInt())
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(24, 8, 24, 8)
+            setBackgroundColor(0x66000000.toInt())
+            setOnClickListener {
+                statusExpanded = !statusExpanded
+                maxLines = if (statusExpanded) 12 else 1
+                setBackgroundColor(if (statusExpanded) 0xCC000000.toInt() else 0x66000000.toInt())
+            }
         }
         root.addView(status, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
         val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             setPadding(8, 4, 8, 8)
         }
         val startButton = Button(this).apply {
-            text = "INICIAR JOGO"
+            text = "INICIAR"
             setOnClickListener {
                 appendLocalLog("UI: start button tapped")
                 nativeRequestGameStart()
@@ -186,7 +196,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         val importButton = Button(this).apply {
-            text = "IMPORTAR PASTA DO JOGO"
+            text = "IMPORTAR"
             setOnClickListener {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
@@ -195,21 +205,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         val shareLogsButton = Button(this).apply {
-            text = "COMPARTILHAR LOGS"
+            text = "LOGS"
             setOnClickListener { shareDiagnostics() }
         }
         val shareLogsZipButton = Button(this).apply {
-            text = "COMPARTILHAR LOG (ZIP)"
+            text = "LOG ZIP"
             setOnClickListener { shareDiagnosticsZip() }
         }
         val autopilotButton = Button(this).apply {
-            text = "AUTOPILOT: TÍTULO → MENU"
+            text = "AUTOPILOT"
             setOnClickListener {
                 val script = try {
                     assets.open("title_to_menu.padscript").bufferedReader().readText()
                 } catch (e: Exception) { appendLocalLog("Autopilot: script missing: $e"); return@setOnClickListener }
                 val errors = mutableListOf<String>()
-                val ap = Autopilot { state ->
+                val ap = Autopilot(onLog = { msg -> appendLocalLog(msg) }) { state ->
                     autoState.buttons = state.buttons
                     autoState.analog = state.analog.copyOf()
                     autoState.lx = state.lx; autoState.ly = state.ly
@@ -226,13 +236,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 Toast.makeText(this@MainActivity, "Autopilot a correr.", Toast.LENGTH_SHORT).show()
             }
         }
+        // Lote D: menu recolhível — some ao iniciar (não cobre o controle)
+        // e volta pelo botão MENU, sempre visível no centro inferior.
+        val menuToggle = Button(this).apply {
+            text = "MENU"
+            textSize = 11f
+            setOnClickListener {
+                actions.visibility =
+                    if (actions.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        startButton.setOnClickListener {
+            appendLocalLog("UI: start button tapped")
+            nativeRequestGameStart()
+            startBackgroundService()
+            actions.visibility = View.GONE
+            Toast.makeText(this@MainActivity, "Inicialização do jogo solicitada.", Toast.LENGTH_SHORT).show()
+        }
         actions.addView(startButton)
         actions.addView(importButton)
         actions.addView(shareLogsButton)
         actions.addView(shareLogsZipButton)
         actions.addView(autopilotButton)
         root.addView(actions, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        root.addView(menuToggle, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END))
         setContentView(root)
         handler.post(refreshStatus)
     }

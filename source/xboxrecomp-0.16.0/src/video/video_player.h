@@ -67,6 +67,15 @@ int  xbox_FramebufferDumpBmp(const char *path);
  * UTF-16 title (40 chars max); the stats come from each flip. */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
 void xbox_FramebufferWindowFrameStats(uint32_t draws);
+#if defined(__ANDROID__)
+/* Lote D: hand the activity EGL display/surface/context to the Android
+ * framebuffer adapter so flips present on screen (void* = EGL handles). */
+void xbox_FramebufferAndroidSetEgl(void *display, void *surface, void *context);
+void xbox_FramebufferPresentStats(uint64_t *flips, uint64_t *presents,
+                                  uint64_t *shown, uint64_t *fail,
+                                  uint32_t *draws, uint32_t *fb_va,
+                                  uint32_t *pitch, int64_t *age_ms);
+#endif
 
 #if !defined(_WIN32)
 /* POSIX hosts: the framebuffer window needs the process main thread (AppKit

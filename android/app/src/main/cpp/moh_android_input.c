@@ -6,6 +6,9 @@
 
 #include <pthread.h>
 #include <string.h>
+#include <stdio.h>
+
+extern void moh_android_log(const char *message);
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static XBOX_GAMEPAD s_pad;
@@ -26,6 +29,25 @@ void moh_android_pad_set(uint16_t buttons, const uint8_t analog[8],
     s_present = 1;
     s_packet++;
     pthread_mutex_unlock(&s_lock);
+    /* Lote D: name every button edge (touch/autopilot -> native) so the
+     * log proves whether Start ever arrived; guest delivery is counted
+     * in moh_android_pad_merge below. */
+    {
+        static uint16_t last_buttons;
+        static uint8_t last_analog[8];
+        if (buttons != last_buttons ||
+            (analog && memcmp(analog, last_analog, 8) != 0)) {
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "[PAD] set buttons=0x%04X A=%u B=%u X=%u Y=%u LT=%u RT=%u",
+                     buttons, analog ? analog[0] : 0, analog ? analog[1] : 0,
+                     analog ? analog[2] : 0, analog ? analog[3] : 0,
+                     analog ? analog[6] : 0, analog ? analog[7] : 0);
+            moh_android_log(line);
+            last_buttons = buttons;
+            if (analog) memcpy(last_analog, analog, 8);
+        }
+    }
 }
 
 void moh_android_pad_clear(void)
@@ -87,6 +109,16 @@ void moh_android_pad_merge(XBOX_INPUT_STATE *state)
         state->Gamepad.sThumbRY = snap.sThumbRY;
         contributed = 1;
     }
-    if (contributed)
+    if (contributed) {
         state->dwPacketNumber = ++s_packet;
+        /* Lote D: first guest reads carrying buttons prove delivery. */
+        static unsigned delivered;
+        if (delivered < 8) {
+            char line[128];
+            snprintf(line, sizeof(line),
+                     "[PAD] guest read #%u buttons=0x%04X (report entregue)",
+                     ++delivered, state->Gamepad.wButtons);
+            moh_android_log(line);
+        }
+    }
 }

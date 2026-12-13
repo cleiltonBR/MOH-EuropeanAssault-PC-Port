@@ -1,11 +1,21 @@
 /*
- * Android framebuffer adapter.
+ * Android framebuffer adapter (Lote D: real presentation).
  *
- * The game is displayed by the main EGL/GLES surface owned by native_entry.
- * This adapter preserves the guest framebuffer capture path used by the
- * pushbuffer executor without creating a second SDL/Win32 window. A requested
- * capture is copied from guest memory on the render thread, where the guest
- * surface is stable, and can be written as a BMP for diagnostics.
+ * Until Lote D this adapter never displayed anything: Present was a no-op
+ * unless a capture env was set, and even then it only copied pixels to RAM.
+ * The guest title does not call the host D3D8 device (it writes NV2A
+ * pushbuffer commands; the executor flips here), and the render loop's
+ * Clear/Present stops the moment entry() blocks that thread -- so the
+ * screen kept the launcher's dark-blue clear (0xFF17365D) forever while
+ * game_frames advanced. Now each flip copies the finished guest surface
+ * and draws it as a fullscreen quad on the activity EGL surface.
+ *
+ * Threading: the flip runs on whichever guest thread kicked the
+ * pushbuffer. native_entry releases the EGL context before entry() and
+ * this adapter acquires it per present and releases it right after the
+ * swap, so any guest thread can present and the render thread can take
+ * the context back when entry() returns. Presents are serialized by a
+ * mutex. RECOMP_ANDROID_PRESENT=0 restores the capture-only behaviour.
  */
 #include "video_player.h"
 #include "platform/xbox_winnt.h"
@@ -16,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
 
 #define FB_W 640u
 #define FB_H 480u
@@ -97,11 +110,11 @@ static int capture_guest_surface(uint32_t fb_va, uint32_t pitch)
         if (bpp == 4) {
             const uint32_t *p = (const uint32_t *)row;
             for (x = 0; x < FB_W; x++)
-                dst[x] = 0xFF000000u | (p[x] & 0x00FFFFFFu);
+                dst[x] = 0xFF000000u | ((p[x] & 0xFFu) << 16) | (p[x] & 0xFF00u) | ((p[x] >> 16) & 0xFFu); /* ARGB -> RGBA bytes */
         } else if (bpp == 8) {
             const uint32_t *p = (const uint32_t *)row;
             for (x = 0; x < FB_W; x++)
-                dst[x] = 0xFF000000u | (p[x * 2] & 0x00FFFFFFu);
+                dst[x] = 0xFF000000u | ((p[x * 2] & 0xFFu) << 16) | (p[x * 2] & 0xFF00u) | ((p[x * 2] >> 16) & 0xFFu);
         } else {
             const uint16_t *p = (const uint16_t *)row;
             for (x = 0; x < FB_W; x++) {
@@ -109,22 +122,212 @@ static int capture_guest_surface(uint32_t fb_va, uint32_t pitch)
                 const uint32_t r = ((v >> 11) & 0x1Fu) * 255u / 31u;
                 const uint32_t g = ((v >> 5) & 0x3Fu) * 255u / 63u;
                 const uint32_t b = (v & 0x1Fu) * 255u / 31u;
-                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                dst[x] = 0xFF000000u | (b << 16) | (g << 8) | r; /* RGBA bytes */
             }
         }
     }
     return 0;
 }
 
+/* ---- Lote D: EGL presentation of the finished guest surface ---- */
+extern void moh_android_log(const char *message);
+
+static pthread_mutex_t s_present_mutex = PTHREAD_MUTEX_INITIALIZER;
+static EGLDisplay s_egl_display = EGL_NO_DISPLAY;
+static EGLSurface s_egl_surface = EGL_NO_SURFACE;
+static EGLContext s_egl_context = EGL_NO_CONTEXT;
+static uint64_t s_presents, s_shown, s_present_fail;
+static uint32_t s_last_fb_va, s_last_pitch;
+static uint64_t s_last_shown_ms;
+static int s_present_logged, s_present_fail_logged;
+
+void xbox_FramebufferAndroidSetEgl(void *display, void *surface,
+                                   void *context)
+{
+    pthread_mutex_lock(&s_present_mutex);
+    s_egl_display = (EGLDisplay)display;
+    s_egl_surface = (EGLSurface)surface;
+    s_egl_context = (EGLContext)context;
+    pthread_mutex_unlock(&s_present_mutex);
+}
+
+void xbox_FramebufferPresentStats(uint64_t *flips, uint64_t *presents,
+                                  uint64_t *shown, uint64_t *fail,
+                                  uint32_t *draws, uint32_t *fb_va,
+                                  uint32_t *pitch, int64_t *age_ms)
+{
+    if (flips) *flips = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
+    if (presents) *presents = __atomic_load_n(&s_presents, __ATOMIC_RELAXED);
+    if (shown) *shown = __atomic_load_n(&s_shown, __ATOMIC_RELAXED);
+    if (fail) *fail = __atomic_load_n(&s_present_fail, __ATOMIC_RELAXED);
+    if (draws) *draws = __atomic_load_n(&s_frame_draws, __ATOMIC_RELAXED);
+    if (fb_va) *fb_va = __atomic_load_n(&s_last_fb_va, __ATOMIC_RELAXED);
+    if (pitch) *pitch = __atomic_load_n(&s_last_pitch, __ATOMIC_RELAXED);
+    if (age_ms) {
+        uint64_t last = __atomic_load_n(&s_last_shown_ms, __ATOMIC_RELAXED);
+        *age_ms = last ? (int64_t)(now_ms() - last) : -1;
+    }
+}
+
+static int present_enabled(void)
+{
+    const char *v = getenv("RECOMP_ANDROID_PRESENT");
+    return !(v && *v == '0');
+}
+
+static GLuint s_gl_prog, s_gl_tex, s_gl_vao, s_gl_vbo;
+static EGLContext s_gl_context = EGL_NO_CONTEXT;
+
+static GLuint compile_shader(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(sh); return 0; }
+    return sh;
+}
+
+static int gl_init_locked(void)
+{
+    if (s_gl_context == s_egl_context && s_gl_prog)
+        return 1;
+    static const char *vs =
+        "#version 300 es\n"
+        "layout(location=0) in vec2 a_pos;\n"
+        "layout(location=1) in vec2 a_uv;\n"
+        "out vec2 v_uv;\n"
+        "void main(){ v_uv=a_uv; gl_Position=vec4(a_pos,0.0,1.0); }\n";
+    static const char *fs =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "uniform sampler2D u_tex;\n"
+        "in vec2 v_uv; out vec4 o;\n"
+        "void main(){ o=texture(u_tex,v_uv); }\n";
+    GLuint v = compile_shader(GL_VERTEX_SHADER, vs);
+    GLuint f = compile_shader(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) return 0;
+    s_gl_prog = glCreateProgram();
+    glAttachShader(s_gl_prog, v);
+    glAttachShader(s_gl_prog, f);
+    glLinkProgram(s_gl_prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(s_gl_prog, GL_LINK_STATUS, &ok);
+    if (!ok) { s_gl_prog = 0; return 0; }
+    /* Guest FB row 0 is the top; v=0 must sample it at NDC y=+1. */
+    static const float quad[] = {
+        -1, -1, 0, 1,   1, -1, 1, 1,   -1, 1, 0, 0,   1, 1, 1, 0,
+    };
+    glGenVertexArrays(1, &s_gl_vao);
+    glBindVertexArray(s_gl_vao);
+    glGenBuffers(1, &s_gl_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s_gl_vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
+    glGenTextures(1, &s_gl_tex);
+    glBindTexture(GL_TEXTURE_2D, s_gl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FB_W, FB_H, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    s_gl_context = s_egl_context;
+    return 1;
+}
+
+/* Caller holds s_present_mutex. Returns 1 when a frame reached the screen. */
+static int gl_present_locked(void)
+{
+    if (s_egl_display == EGL_NO_DISPLAY || s_egl_surface == EGL_NO_SURFACE ||
+        s_egl_context == EGL_NO_CONTEXT)
+        return 0;
+    if (!eglMakeCurrent(s_egl_display, s_egl_surface, s_egl_surface,
+                        s_egl_context))
+        return 0;
+    int shown = 0;
+    if (gl_init_locked()) {
+        EGLint w = 0, h = 0;
+        eglQuerySurface(s_egl_display, s_egl_surface, EGL_WIDTH, &w);
+        eglQuerySurface(s_egl_display, s_egl_surface, EGL_HEIGHT, &h);
+        if (w > 0 && h > 0) {
+            /* Letterbox the 4:3 guest frame inside the surface. */
+            int vw = w, vh = w * 3 / 4;
+            if (vh > h) { vh = h; vw = h * 4 / 3; }
+            glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_BLEND);
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(1, 1, 1, 1);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(s_gl_prog);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s_gl_tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FB_W, FB_H,
+                            GL_RGBA, GL_UNSIGNED_BYTE, s_pixels);
+            glBindVertexArray(s_gl_vao);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            shown = eglSwapBuffers(s_egl_display, s_egl_surface) ? 1 : 0;
+        }
+    }
+    /* Release so the next flip (possibly another guest thread) and the
+     * render thread after entry() can acquire the context. */
+    eglMakeCurrent(s_egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                   EGL_NO_CONTEXT);
+    return shown;
+}
+
 void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 {
-    if (!s_capture_enabled)
-        return;
     if (!fb_va)
         fb_va = s_fb_va;
     if (!pitch)
         pitch = s_fb_pitch;
-    (void)capture_guest_surface(fb_va, pitch);
+    __atomic_add_fetch(&s_presents, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_last_fb_va, fb_va, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_last_pitch, pitch, __ATOMIC_RELAXED);
+    if (!present_enabled()) {
+        if (s_capture_enabled)
+            (void)capture_guest_surface(fb_va, pitch);
+        return;
+    }
+    pthread_mutex_lock(&s_present_mutex);
+    int shown = 0;
+    if (capture_guest_surface(fb_va, pitch) == 0)
+        shown = gl_present_locked();
+    pthread_mutex_unlock(&s_present_mutex);
+    if (shown) {
+        uint64_t n = __atomic_add_fetch(&s_shown, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_last_shown_ms, now_ms(), __ATOMIC_RELAXED);
+        if (!s_present_logged) {
+            s_present_logged = 1;
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "[PRESENT] first guest frame shown (Lote D): fb=0x%08X pitch=%u shown=%llu",
+                     fb_va, pitch, (unsigned long long)n);
+            moh_android_log(line);
+        }
+    } else {
+        __atomic_add_fetch(&s_present_fail, 1, __ATOMIC_RELAXED);
+        if (!s_present_fail_logged) {
+            s_present_fail_logged = 1;
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "[PRESENT] flip did NOT reach screen: fb=0x%08X pitch=%u egl=%d/%d/%d (heartbeat present_* names it)",
+                     fb_va, pitch,
+                     s_egl_display != EGL_NO_DISPLAY,
+                     s_egl_surface != EGL_NO_SURFACE,
+                     s_egl_context != EGL_NO_CONTEXT);
+            moh_android_log(line);
+        }
+    }
 }
 
 int xbox_FramebufferDumpBmp(const char *path)
@@ -178,9 +381,9 @@ int xbox_FramebufferDumpBmp(const char *path)
         const uint32_t *src = s_pixels + (size_t)(FB_H - 1u - y) * FB_W;
         for (uint32_t x = 0; x < FB_W; x++) {
             const uint32_t px = src[x];
-            row[x * 3u + 0u] = (uint8_t)px;
+            row[x * 3u + 0u] = (uint8_t)(px >> 16);
             row[x * 3u + 1u] = (uint8_t)(px >> 8);
-            row[x * 3u + 2u] = (uint8_t)(px >> 16);
+            row[x * 3u + 2u] = (uint8_t)px;
         }
         if (fwrite(row, 1, padded, f) != padded) {
             free(row);
