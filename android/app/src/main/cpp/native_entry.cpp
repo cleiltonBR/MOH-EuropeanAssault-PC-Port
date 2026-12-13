@@ -2813,6 +2813,8 @@ static unsigned g_26a530_calls_logged = 0;
  * (default 1); =0 restores the diagnostic-only hook. */
 extern "C" uint32_t recomp_longjmp_live_pcall_errorjmp(
     uint32_t lua_state, uint32_t cur_esp);
+extern "C" uint32_t recomp_longjmp_any_live_pcall(
+    uint32_t cur_esp, uint32_t* out_lua_state);
 
 extern "C" void moh_26a530_entry_hook(void)
 {
@@ -2824,14 +2826,37 @@ extern "C" void moh_26a530_entry_hook(void)
     if (luaState)
         heapMem32(luaState + 0x50u, &errorJmp);
     bool repaired = false;
-    if (luaState && errorJmp == 0) {
+    bool repairedL = false;
+    if (errorJmp == 0) {
         const char* off = getenv("RECOMP_26A530_REPAIR");
         if (!off || *off != '0') {
-            const uint32_t live =
-                recomp_longjmp_live_pcall_errorjmp(luaState, esp);
+            const uint32_t live = luaState
+                ? recomp_longjmp_live_pcall_errorjmp(luaState, esp)
+                : 0;
             if (live && heapMem32Write(luaState + 0x50u, live)) {
                 errorJmp = live;
                 repaired = true;
+            } else {
+                /* Round 68: garbage L. The 22:30 log (build
+                 * 67) shows throw #2 with L=0x00F94820 and
+                 * throw #3 (atexit) with L=0x0034B2A8, both
+                 * errorJmp NULL, panicking into KeBugCheck(0)
+                 * while the real pcall slot was still live.
+                 * Rewrite the L argument on the guest stack
+                 * to the live slot's snapshot L and restore
+                 * its errorJmp, so the throw longjmps to the
+                 * pcall instead of panicking. Same switch. */
+                uint32_t liveL = 0;
+                const uint32_t anyLive =
+                    recomp_longjmp_any_live_pcall(esp, &liveL);
+                if (anyLive && liveL &&
+                    heapMem32Write(esp + 4u, liveL) &&
+                    heapMem32Write(liveL + 0x50u, anyLive)) {
+                    luaState = liveL;
+                    errorJmp = anyLive;
+                    repaired = true;
+                    repairedL = true;
+                }
             }
         }
     }
@@ -2843,7 +2868,9 @@ extern "C" void moh_26a530_entry_hook(void)
                  " errorJmp=0x%08X status=%u ret=0x%08X%s",
                  g_26a530_calls_logged, luaState, errorJmp,
                  status, ret,
-                 repaired
+                 repairedL
+                     ? " (L+errorJmp repaired from live pcall slot)"
+                     : repaired
                      ? " (errorJmp repaired from live pcall slot)"
                      : errorJmp == 0
                            ? " (PANIC PATH: no errorJmp)" : "");

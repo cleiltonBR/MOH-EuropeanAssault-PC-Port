@@ -8602,3 +8602,34 @@ RECOMP_26E240_GUARD. Windows build untouched.
 Next log should show the resize-guard skip line, icall past
 14053 and game_frames advancing -- or the next stall named by
 the sampler/guards.
+
+## Round 68 — garbage-L luaD_throw repaired from live pcall
+
+Log build 67 (22:30, 563 lines, no crash): the round-67 resize
+guard fired as designed -- implausible luaS_resize frames
+(L=0x00F94820 table=0x4, then oldCount=2294318329) skipped, no
+rehash spin. Guards 62/63 fired again (lookup 8x, rehash 8 slots
+zeroed, grow 32->64) and the round-65 errorJmp repair resumed
+the pcall at throw #1 (L=0x00F94700). But the error path kept
+running on a corrupted frame: luaD_throw call #2 arrived with
+garbage L=0x00F94820 and errorJmp NULL, panicked into doexit,
+whose atexit chain threw call #3 with L=0x0034B2A8 (a .data
+address), panicked again and parked the main thread in
+KeBugCheck(0) (game_frames=3, render_frames=548 frozen; the
+icall climb to 464651 is worker storm, not progress).
+
+The round-65 repair only matches a live pcall for the exact L,
+so a garbage L cannot be repaired. Fix: when errorJmp is NULL
+and the exact-L repair finds nothing, the throw hook asks
+recomp_longjmp_any_live_pcall (xbox_memory_layout.c) for the
+newest live pcall slot regardless of L (same liveness test:
+frame_ok, cur_esp below the pcall ebp), rewrites the L argument
+on the guest stack to the slot's snapshot L and restores
+L->errorJmp = buf-4, logging `(L+errorJmp repaired from live
+pcall slot)`. A genuinely unprotected throw (no live pcall)
+still panics. Same switch RECOMP_26A530_REPAIR. Windows build
+untouched.
+
+Next log should show the L+errorJmp repair line, no panic/abort,
+no KeBugCheck, icall/game_frames advancing -- or the next stall
+named by the sampler/guards.

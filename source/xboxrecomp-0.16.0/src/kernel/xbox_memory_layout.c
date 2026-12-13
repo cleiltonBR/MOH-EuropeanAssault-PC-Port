@@ -2428,6 +2428,39 @@ uint32_t recomp_longjmp_live_pcall_errorjmp(uint32_t lua_state,
     }
     return 0;
 }
+
+/* Round 68: the 22:30 log (build 67) proves the throw can
+ * also arrive with a garbage L itself. After the round-65
+ * repair resumed the pcall (throw #1, L=0x00F94700), the
+ * error path kept running on a corrupted frame: resize and
+ * concat guards fired with L=0x00F94820, then luaD_throw
+ * call #2 came with that same garbage L and errorJmp NULL,
+ * panicked into doexit, whose atexit chain threw call #3
+ * with L=0x0034B2A8 (a .data address), panicked again and
+ * parked in KeBugCheck(0). The exact-L helper above cannot
+ * match a garbage L. This variant returns the newest live
+ * pcall slot regardless of L (same liveness test: frame_ok
+ * and cur_esp below the pcall ebp), handing back both the
+ * slot's snapshot L and its errorJmp (buf_va - 4) so the
+ * throw hook can rewrite the L argument on the guest stack
+ * before the real luaD_throw runs. 0 = no live pcall. */
+uint32_t recomp_longjmp_any_live_pcall(uint32_t cur_esp,
+                                       uint32_t *out_lua_state)
+{
+    int j;
+    for (j = s_jmp_used - 1; j >= 0; j--) {
+        if (!s_jmp[j].frame_ok)
+            continue;
+        if (!s_jmp[j].f_p8)
+            continue;
+        if (cur_esp >= s_jmp[j].ebp)
+            continue;
+        if (out_lua_state)
+            *out_lua_state = s_jmp[j].f_p8;
+        return s_jmp[j].buf_va - 4u;
+    }
+    return 0;
+}
 #endif
 
 #ifdef __ANDROID__
