@@ -100,9 +100,6 @@ extern "C" void xbox_FramebufferPresentStats(
     unsigned long long* shown, unsigned long long* fail,
     unsigned int* draws, unsigned int* fb_va, unsigned int* pitch,
     long long* age_ms, unsigned int* px_nonzero, unsigned int* px_max);
-/* Lote E: pad poll/delivery counters (moh_android_input.c). */
-extern "C" void moh_android_pad_stats(unsigned long long* reads,
-                                      unsigned long long* delivered);
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3299,7 +3296,7 @@ void heartbeatThreadMain() {
             unsigned int pDraws = 0, pFb = 0, pPitch = 0;
             unsigned int pPxNz = 0, pPxMax = 0;
             long long pAge = -1;
-            unsigned long long padReads = 0, padDelivered = 0;
+            uint64_t padReads = 0, padDelivered = 0;
             xbox_FramebufferPresentStats(&pFlips, &pPresents, &pShown, &pFail,
                                          &pDraws, &pFb, &pPitch, &pAge,
                                          &pPxNz, &pPxMax);
@@ -3310,7 +3307,9 @@ void heartbeatThreadMain() {
                      " px_nonzero=%u px_max=0x%06X"
                      " pad_reads=%llu pad_delivered=%llu",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
-                     pAge, pPxNz, pPxMax, padReads, padDelivered);
+                     pAge, pPxNz, pPxMax,
+                     (unsigned long long)padReads,
+                     (unsigned long long)padDelivered);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
