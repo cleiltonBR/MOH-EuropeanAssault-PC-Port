@@ -330,8 +330,6 @@ class TouchControls @JvmOverloads constructor(
         stickPointer = -1; lookPointer = -1; firePointer = -1; rStickPointer = -1
         knobX = stickBaseX; knobY = stickBaseY
         rKnobX = rStickBaseX; rKnobY = rStickBaseY
-        rStickBaseX = w * 0.66f; rStickBaseY = h * 0.74f
-        rKnobX = rStickBaseX; rKnobY = rStickBaseY
         state.clear()
         emit()
         invalidate()
