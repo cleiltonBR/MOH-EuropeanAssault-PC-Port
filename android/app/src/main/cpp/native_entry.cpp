@@ -7964,21 +7964,25 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStatus(JNIEnv* env, jo
      * answered "runtime ocupado" exactly while the guest was running. The
      * XBE fields below are import-time snapshots (see
      * nativeSetGameDirectory); everything else is atomic. */
-    char message[512];
+    char message[640];
     const bool xbeReady = hasGameXbe();
+    /* Lote D: shown= na linha de status da UI (frames guest na tela). */
+    unsigned long long pShown = 0, pFlips = 0;
+    xbox_FramebufferPresentStats(&pFlips, nullptr, &pShown, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr);
     const long long entryMs = g_entry_start_ms.load();
     if (g_entry_running.load() && entryMs >= 0) {
         const long long elapsed = bootElapsedMs() - entryMs;
         snprintf(message, sizeof(message),
-            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). entry_running=1 elapsed=%llds.",
-            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            "stage=%d render_frames=%llu game_frames=%llu flips=%llu shown=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). entry_running=1 elapsed=%llds.",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), pFlips, pShown, static_cast<unsigned int>(g_error.load()),
             xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
             g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str(),
             elapsed / 1000);
     } else {
         snprintf(message, sizeof(message),
-            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
-            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            "stage=%d render_frames=%llu game_frames=%llu flips=%llu shown=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), pFlips, pShown, static_cast<unsigned int>(g_error.load()),
             xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
             g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str());
     }
