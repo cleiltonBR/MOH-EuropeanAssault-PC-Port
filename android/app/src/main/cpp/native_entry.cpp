@@ -83,6 +83,10 @@ extern "C" void xbox_cs_blocked_holder(uint32_t cs_va, uint32_t* tid,
 extern "C" int xbox_GuestCpuOn(void);
 extern "C" unsigned long xbox_GuestCpuOwner(void);
 extern "C" int xbox_GuestCpuWaiting(void);
+/* Lote B: back-edge hand-off (kernel_guest_cpu.c) and its request flag,
+ * for the sub_00149400 yield wrapper below. */
+extern "C" void xbox_GuestCpuPreempt(uint32_t va);
+extern "C" int32_t g_xbox_guest_cpu_preempt;
 #endif
 extern "C" int moh_android_is_foreground(void);
 
@@ -1776,6 +1780,78 @@ static bool moh_26dde0_hook_install(void)
         (uintptr_t)&moh_26dde0_entry_hook);
     if (!real) return false;
     g_26dde0_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
+/* Lote B: guest-CPU yield at sub_00149400 entry (PLT/GOT redirect).
+ *
+ * WHY: the Lote A device log (2026-12-13) boots clean past every old
+ * guard, installs D3D/NV2A sync and then freezes before the menu:
+ * game_frames=3, cpu_owner=main, cpu_waiting=3-4 for 5 minutes. The
+ * main thread spins in sub_000C77A0, the EA stream object's
+ * wait-for-completion (obj 0x003C96F8, state +0x24 set to 1=open /
+ * 2=read by sub_000C8320/sub_000C83C0, cleared to 0 or 5 only by the
+ * XAPI overlapped completion routines sub_000C77E0/sub_000C78B0).
+ * That completion runs on the XAPI worker thread (tid 1011, parked in
+ * NtWaitForSingleObject on the queue event), which needs the guest
+ * CPU to run guest code. The wait loop's body -- sub_000115F0 (timer
+ * callback pump) and sub_00149400(0) (audio update) -- makes no
+ * kernel call (the thread snapshot's caller and cs_enters stay frozen
+ * for the whole session), and the generated code contains zero
+ * RECOMP_BACK_EDGE yields, so the holder never hands the CPU over:
+ * the exact deadlock kernel_guest_cpu.c's header warns about. On the
+ * console the scheduler preempts the spin; here nothing does. The CS
+ * in the heartbeat (holder 0, depth 0, enters==leaves) is stale
+ * snapshot state, not a CS deadlock.
+ *
+ * FIX: sub_00149400 is defined in recomp_0010.c and called cross-TU
+ * from the wait loop in recomp_0006.c, so a GOT wrapper sees every
+ * iteration. The wrapper applies RECOMP_BACK_EDGE semantics at that
+ * entry: only when a waiter past its quantum has raised
+ * g_xbox_guest_cpu_preempt does it hand the CPU over
+ * (xbox_GuestCpuPreempt, which itself refuses at DISPATCH_LEVEL and
+ * queues this thread behind the waiters), then runs the real audio
+ * update. No flag, no cost beyond one relaxed atomic load -- the
+ * same price a lifted back edge pays. Gated on RECOMP_149400_YIELD
+ * (default 1): =0 skips the install and the boot freezes as in the
+ * Lote A log. The generic root fix remains regenerating with
+ * --back-edge-yield; this is the incremental step that unblocks the
+ * boot without a new archive. */
+static void (*g_149400_real_fn)(void) = nullptr;
+static unsigned g_149400_yields_logged = 0;
+
+extern "C" void moh_149400_entry_hook(void)
+{
+    if (__atomic_load_n(&g_xbox_guest_cpu_preempt, __ATOMIC_RELAXED)) {
+        if (g_149400_yields_logged < 8) {
+            ++g_149400_yields_logged;
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "[149400] guest CPU yield #%u (cpu_waiting=%d)",
+                     g_149400_yields_logged, xbox_GuestCpuWaiting());
+            appendRuntimeLog(line);
+        }
+        xbox_GuestCpuPreempt(0x00149400u);
+    }
+    if (g_149400_real_fn) g_149400_real_fn();
+}
+
+static bool moh_149400_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_149400_YIELD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[149400] entry hook skipped"
+                         " (RECOMP_149400_YIELD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "149400", "sub_00149400",
+        (uintptr_t)&moh_149400_entry_hook);
+    if (!real) return false;
+    g_149400_real_fn = reinterpret_cast<void (*)(void)>(real);
     return true;
 }
 
@@ -7562,6 +7638,11 @@ void initializeXboxRuntimeLocked() {
      * spins in the free insert walk as before, with the widened
      * heartbeat repair gate as fallback. */
     moh_1f25f7_hook_install();
+    /* Lote B: install the sub_00149400 guest-CPU yield wrapper
+     * (PLT/GOT redirect) -- see moh_149400_hook_install above. A
+     * failed install only logs; the stream wait then starves the
+     * XAPI worker of the guest CPU as in the Lote A log. */
+    moh_149400_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
