@@ -126,6 +126,53 @@ static bool apu_loop_voice_off(void)
 extern void moh_android_log(const char *message);
 #endif
 
+/* Lote I: coalesce the loop-wrap notifier. Lote H device log proved
+ * the SSLA notifier fires and the guest ISR claims the IRQ
+ * (raise==claimed), but a 31-sample loop wraps ~1500x/s per voice:
+ * au_loop_notify reached 427518 in ~70 s (~6000 fires/s over 4
+ * voices, ~1500 IRQ raises/s), game_frames froze at 27 and the EA
+ * logo never left the screen -- the notifier/IRQ storm starves the
+ * guest main thread spinning on cs=0x002F48D8 (~700 CS enters/s vs
+ * ~1.39M/s in XRecomp). The notifier is a status byte + valid byte
+ * the guest handler consumes; re-firing while the previous status
+ * is still unconsumed is redundant. Fire only when the valid byte
+ * was consumed (cleared) or 100 ms elapsed since the last fire for
+ * this voice, so a later teardown still gets its completion even
+ * if the handler never clears the byte. RECOMP_APU_LOOP_COALESCE=0
+ * restores fire-on-every-wrap (Lote F/H behaviour). */
+static int s_loop_coalesce = -1;
+static uint32_t s_loop_notify_last_ms[256];
+
+static bool apu_loop_coalesce(void)
+{
+    if (s_loop_coalesce < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_COALESCE");
+        s_loop_coalesce = !(e && *e && !strcmp(e, "0"));
+    }
+    return s_loop_coalesce != 0;
+}
+
+static bool apu_loop_notify_due(MCPXAPUState *d, uint32_t v)
+{
+    if (!apu_loop_coalesce() || v >= 256)
+        return true;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_loop_notify_last_ms[v] >= 100) {
+        s_loop_notify_last_ms[v] = now;
+        return true;
+    }
+    hwaddr notify_offset = d->regs[NV_PAPU_FENADDR];
+    notify_offset += 16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                           v * MCPX_HW_NOTIFIER_COUNT +
+                           MCPX_HW_NOTIFIER_SSLA_DONE);
+    notify_offset += 14; /* valid byte (status is at +15) */
+    if (ldub_phys(address_space_memory, notify_offset) == 0) {
+        s_loop_notify_last_ms[v] = now;
+        return true;
+    }
+    return false;
+}
+
 /* ============================================================
  * Voice list register table
  * ============================================================ */
@@ -2694,7 +2741,7 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         } else {
             if (loop) {
                 cbo = lbo;
-                if (apu_loop_notify()) {
+                if (apu_loop_notify() && apu_loop_notify_due(d, v)) {
                     set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
                                       NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
                     if (apu_loop_voice_off())
