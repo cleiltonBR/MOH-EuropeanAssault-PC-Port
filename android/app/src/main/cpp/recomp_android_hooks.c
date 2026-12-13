@@ -11,7 +11,7 @@
 #include <time.h>
 
 /* Match the generated runtime's per-thread x86 register state. */
-extern __thread uint32_t g_esp;
+#include "kernel/xbox_memory_layout.h"   /* Lote A: g_esp is g_cpu.r_esp */
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* DirectSound FlushEx bookkeeping mirrored from the desktop manual hook.

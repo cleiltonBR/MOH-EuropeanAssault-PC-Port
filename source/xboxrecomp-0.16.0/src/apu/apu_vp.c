@@ -528,7 +528,7 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  * stack), the voice and the value written; the game function above DSOUND
  * that computes the pan is in there. Runs on whichever thread handles the
  * FE write: g_esp is that thread's guest stack pointer, 0 elsewhere. */
-extern RECOMP_TLS uint32_t g_esp;
+#include "../kernel/xbox_memory_layout.h"   /* Lote A: g_esp is g_cpu.r_esp */
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 static void vol_trace(MCPXAPUState *d, char kind, uint32_t argument)

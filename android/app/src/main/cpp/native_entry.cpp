@@ -50,15 +50,8 @@ extern "C" int recomp_dispatch_init(void);
 extern "C" MCPXAPUState* g_apu_state;
 /* The recompiler models x86 registers as thread-local state. MemoryLayoutInit
  * initializes ESP to XBOX_STACK_TOP on this render/guest thread. */
-#if defined(__GNUC__) || defined(__clang__)
-extern __thread uint32_t g_esp, g_eax, g_ecx, g_edx;
-extern __thread uint32_t g_ebx, g_esi, g_edi;
-extern __thread uint32_t g_ebp;
-#else
-extern uint32_t g_esp, g_eax, g_ecx, g_edx;
-extern uint32_t g_ebx, g_esi, g_edi;
-extern uint32_t g_ebp;
-#endif
+/* Lote A: registers are g_cpu fields via kernel/xbox_memory_layout.h
+ * (included above); the old per-register TLS globals are gone. */
 #if defined(MOH_GENERATED_RECOMP_LINKED)
 extern volatile uint32_t g_icall_trace[16];
 extern volatile uint32_t g_icall_trace_idx;
@@ -7164,6 +7157,11 @@ void initializeXboxRuntimeLocked() {
 
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
+#if defined(MOH_LOTE_A_XRECOMP_GEN)
+    appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
+#else
+    appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");
+#endif
     g_runtime_stage.store(1);
     g_runtime_status = "reserving the 4 GiB Xbox guest address window";
     /* Playbook ADR 0003: Android reserves the complete 32-bit guest VA range

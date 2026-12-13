@@ -21,8 +21,8 @@
  * (recomp_types.h); the _enter hooks below read the call argument
  * from g_ecx, and the sub_000BF900_enter hook reads its stack
  * argument through g_esp. */
-extern __thread uint32_t g_ecx;
-extern __thread uint32_t g_esp;
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
 
 void game_patch_000137C0(void);
 void game_patch_0017B210(void);
