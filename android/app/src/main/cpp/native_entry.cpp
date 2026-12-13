@@ -100,6 +100,9 @@ extern "C" void xbox_FramebufferPresentStats(
     unsigned long long* shown, unsigned long long* fail,
     unsigned int* draws, unsigned int* fb_va, unsigned int* pitch,
     long long* age_ms, unsigned int* px_nonzero, unsigned int* px_max);
+/* Lote F: AAudio underrun/queue stats for the crackling diagnosis. */
+extern "C" unsigned xa2_underruns(void);
+extern "C" int xa2_queued_samples(void);
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3305,11 +3308,13 @@ void heartbeatThreadMain() {
                      " flips=%llu presents=%llu shown=%llu present_fail=%llu"
                      " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
                      " px_nonzero=%u px_max=0x%06X"
-                     " pad_reads=%llu pad_delivered=%llu",
+                     " pad_reads=%llu pad_delivered=%llu"
+                     " au_underruns=%u au_queued=%d",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
                      pAge, pPxNz, pPxMax,
                      (unsigned long long)padReads,
-                     (unsigned long long)padDelivered);
+                     (unsigned long long)padDelivered,
+                     xa2_underruns(), xa2_queued_samples());
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
