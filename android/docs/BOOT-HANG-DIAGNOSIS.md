@@ -8633,3 +8633,37 @@ untouched.
 Next log should show the L+errorJmp repair line, no panic/abort,
 no KeBugCheck, icall/game_frames advancing -- or the next stall
 named by the sampler/guards.
+
+## Round 69 — direct-slot longjmp gets the pcall frame repair
+
+Log build 68 (22:54, 263 lines, crash): the round-68 repair
+worked -- throw #1 resumed the pcall (errorJmp repaired) and
+throw #2 arrived with garbage L=0x00F94820 and was repaired
+from the live pcall slot (`L+errorJmp repaired`), no panic, no
+KeBugCheck. But the longjmp matched the slot directly, and the
+direct path in recomp_guest_longjmp never got the round-64
+frame repair or the round-58 esi pop-cell rewrite (both lived
+only in the garbage-buf fallback), and its use_slot restore set
+g_esp = slot.esp - 4. Generated code proves that is 4 too low:
+the setjmp site captures slot.esp = ebp-0x54 (args pushed), the
+guest setjmp stores buf+0x10 = slot.esp - 4 (after the pushed
+return address), and the intact path resumes at buf+0x10 + 4 =
+slot.esp. At slot.esp - 4 the pcall epilogue's `esp += 8; POP
+esi` reads [ebp-0x50] instead of the saved-esi cell [ebp-0x4C].
+That off-by-4 after throw #1 is what handed the caller
+esi = 0x00F94820 -- the garbage L of throw #2 -- and after
+throw #2 the same pop plus the corrupt [ebp] cell sent the
+caller to a wild host PC (PC/LR = 0xF7FF4000000000, guest
+esp = ebp+8 = 0x00F7F428, esi = 0x00F94820, game_frames=3).
+
+Fix (xbox_memory_layout.c, direct slot path): restore
+g_esp = slot.esp and rewrite the esi pop cell plus the six
+pcall frame cells from the arming snapshot, mirroring the
+fallback, logging `[LONGJMP] direct frame repair: N cell(s)`.
+Same switch RECOMP_LONGJMP_FRAME_REPAIR (default 1); =0
+restores round-68 behavior exactly. Windows build untouched
+(same switch-gated pattern as rounds 44/58/64 in this file).
+
+Next log should show the direct frame repair line, the caller
+resuming with esi = L = 0x00F94700, no wild PC, and either
+game_frames advancing past 3 or the next stall named.

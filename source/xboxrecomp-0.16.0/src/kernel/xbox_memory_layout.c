@@ -3317,11 +3317,87 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
                 }
             }
         }
+        /* Round 69: the direct slot path needs the same pcall
+         * frame repair the round-64 fallback does. The 22:54 log
+         * (build 68) proves the round-68 L+errorJmp repair worked
+         * (throw #2 repaired, no panic, no KeBugCheck) but the
+         * longjmp then matched the slot directly, so neither the
+         * frame-cell repair nor the esi pop-cell rewrite ran, and
+         * use_slot restored g_esp = slot.esp - 4. Generated code
+         * proves that is 4 too low: the setjmp site captures the
+         * slot with the args pushed (slot.esp = ebp-0x54), the
+         * guest setjmp (sub_002C1510) stores buf+0x10 = esp after
+         * the pushed return address (slot.esp - 4), and the intact
+         * path above resumes at buf+0x10 + 4 = slot.esp -- exactly
+         * what the round-58 fallback restores. At slot.esp - 4 the
+         * pcall epilogue's "esp += 8; POP esi" reads [ebp-0x50]
+         * instead of the saved-esi cell [ebp-0x4C]: build 68
+         * popped esi = 0x00F94820 (the garbage L of throw #2 --
+         * this same off-by-4 after throw #1 is what handed the
+         * caller that garbage), then POP ebp consumed the corrupt
+         * [ebp] cell and the caller wild-jumped (host PC/LR =
+         * 0xF7FF4000000000, guest esp = ebp+8). Fix: restore
+         * g_esp = slot.esp, rewrite the esi pop cell and the six
+         * frame cells from the arming snapshot, mirroring the
+         * fallback. Gated on RECOMP_LONGJMP_FRAME_REPAIR
+         * (default 1); =0 restores round-68 behavior exactly,
+         * including the esp - 4. */
+        {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
+            if ((!repair || atoi(repair) != 0) && s_jmp[i].frame_ok) {
+                uint8_t *wmem = (uint8_t *)g_memory_offset;
+                uint32_t f_ebp = s_jmp[i].ebp;
+                if (f_ebp >= XBOX_STACK_BASE + 72u &&
+                    f_ebp + 20u < XBOX_STACK_BASE + XBOX_STACK_SIZE) {
+                    uint32_t *cells[6];
+                    uint32_t snap[6];
+                    int k, fixed = 0;
+                    cells[0] = (uint32_t *)(wmem + f_ebp - 72);
+                    cells[1] = (uint32_t *)(wmem + f_ebp);
+                    cells[2] = (uint32_t *)(wmem + f_ebp + 4);
+                    cells[3] = (uint32_t *)(wmem + f_ebp + 8);
+                    cells[4] = (uint32_t *)(wmem + f_ebp + 12);
+                    cells[5] = (uint32_t *)(wmem + f_ebp + 16);
+                    snap[0] = s_jmp[i].f_m72; snap[1] = s_jmp[i].f_0;
+                    snap[2] = s_jmp[i].f_p4;  snap[3] = s_jmp[i].f_p8;
+                    snap[4] = s_jmp[i].f_p12; snap[5] = s_jmp[i].f_p16;
+                    for (k = 0; k < 6; k++)
+                        if (*cells[k] != snap[k]) {
+                            *cells[k] = snap[k];
+                            fixed++;
+                        }
+                    if (*(uint32_t *)(wmem + f_ebp - 0x4C) !=
+                        s_jmp[i].esi) {
+                        *(uint32_t *)(wmem + f_ebp - 0x4C) =
+                            s_jmp[i].esi;
+                        fixed++;
+                    }
+                    if (fixed) {
+                        static volatile int s_lj_direct_repair_logged;
+                        if (s_lj_direct_repair_logged < 5) {
+                            s_lj_direct_repair_logged++;
+                            fprintf(stderr,
+                                "[LONGJMP] direct frame repair: %d pcall frame cell(s) restored from arming snapshot (buf 0x%08X L=0x%08X esi=0x%08X)\n",
+                                fixed, buf_va, snap[3], s_jmp[i].esi);
+                            fflush(stderr);
+#ifdef __ANDROID__
+                            moh_lj_logf(
+                                "[LONGJMP] direct frame repair: %d pcall frame cell(s) restored from arming snapshot (buf 0x%08X L=0x%08X esi=0x%08X)",
+                                fixed, buf_va, snap[3], s_jmp[i].esi);
+#endif
+                        }
+                    }
+                }
+            }
+        }
         if (use_slot) {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
             g_ebx = s_jmp[i].ebx;
             g_edi = s_jmp[i].edi;
             g_esi = s_jmp[i].esi;
-            g_esp = s_jmp[i].esp - 4;
+            g_esp = (!repair || atoi(repair) != 0)
+                        ? s_jmp[i].esp
+                        : s_jmp[i].esp - 4;
             g_seh_ebp = s_jmp[i].ebp;
             g_ebp     = g_seh_ebp;
         } else {
