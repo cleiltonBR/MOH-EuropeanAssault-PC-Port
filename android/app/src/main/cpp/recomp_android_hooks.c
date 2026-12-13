@@ -85,3 +85,60 @@ void sub_002ECD1F_enter(void)
         (void)nanosleep(&delay, NULL);
     }
 }
+
+/*
+ * Lote A: the XRecomp-tools translator emits entry-hook calls for every
+ * _enter hook declared in recomp_manual.c, including these two, which the
+ * previous generated code never referenced from the Android build. Both
+ * are implemented for real below, mirroring the desktop hooks.
+ *
+ * sub_002F3C24_enter: AC'97 channel reset. The guest writes RR to the
+ * channel control byte and spins while it reads back set; the runtime
+ * write trap clears RR as the write lands, but only while the page is
+ * still protected. Re-arm the trap before the write, exactly like the
+ * desktop hook.
+ */
+void xbox_Ac97EnsureTrap(void);
+
+void sub_002F3C24_enter(void)
+{
+    xbox_Ac97EnsureTrap();
+}
+
+/*
+ * sub_002F15BD_enter: CMcpxStream::GetStatus. Diagnostic only, matching
+ * this file's FlushEx bookkeeping contract: if the stream flushed by
+ * sub_002ECCBF_enter is still active 2 s later, log it once. It never
+ * edits the APU stream state or forces a stop (the desktop hook's
+ * force-stop path is opt-in via RECOMP_DS_FORCE_STOP and stays off).
+ */
+extern void moh_android_log(const char *message);
+
+void sub_002F15BD_enter(void)
+{
+    static volatile uint32_t dumped;
+    uint32_t mcpx = g_ecx;
+    uint16_t state;
+    uintptr_t state_host;
+    char buf[160];
+
+    if (!mcpx || mcpx != s_flush_mcpx)
+        return;
+    if (dumped == mcpx)
+        return;
+    if (monotonic_ms() - s_flush_monotonic_ms <= 2000u)
+        return;
+
+    state_host = (uintptr_t)((ptrdiff_t)(uintptr_t)(mcpx + 0x12u)
+                             + g_xbox_mem_offset);
+    state = *(volatile uint16_t *)state_host;
+    if ((state & 3u) != 3u)
+        return;
+
+    dumped = mcpx;
+    __builtin_snprintf(buf, sizeof(buf),
+                       "[LOTE-A][DSOUND] stream 0x%08X still active 2 s "
+                       "after FlushEx (state 0x%04X)",
+                       mcpx, state);
+    moh_android_log(buf);
+}

@@ -103,6 +103,9 @@ if(MOH_BUILD_GENERATED_RECOMP)
         set(RECOMP_GEN_DIR "${MOH_LOTE_A_DIR}/gen")
         set(RECOMP_ROOT_DIR "${MOH_LOTE_A_DIR}/gen")
         add_compile_definitions(MOH_LOTE_A_XRECOMP_GEN=1)
+        # moh_android was created above, so the directory definition does
+        # not reach native_entry.cpp's boot log; add it to the target.
+        target_compile_definitions(moh_android PRIVATE MOH_LOTE_A_XRECOMP_GEN=1)
         message(STATUS "Lote A: using XRecomp-generated code from ${MOH_LOTE_A_ARCHIVE}")
     endif()
     if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
