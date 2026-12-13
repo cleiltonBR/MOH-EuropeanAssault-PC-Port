@@ -1340,6 +1340,9 @@ static uint64_t s_irq_next_ns;
  * alone. voice-on and voice-off are the APU's own counts; notify = status bytes written to the game's notifier
  * memory; raise/claimed/declined/held/posted = what became of the interrupt. */
 volatile long g_apu_dbg_voice_on;
+#ifdef __ANDROID__
+extern void moh_android_log(const char *message);
+#endif
 int mcpx_apu_active_voices(MCPXAPUState *d);
 static void apu_watch_line(MCPXAPUState *d)
 {
@@ -1356,13 +1359,23 @@ static void apu_watch_line(MCPXAPUState *d)
     now = GetTickCount64();
     if (now < next)
         return;
-    if (next)
-        fprintf(stderr, "[SNDWATCH] t=%u voice-on %ld voice-off %ld notify %ld raise %ld claimed %ld declined %ld "
-                        "held %ld posted %ld line %ld IEN=%08X ISTS=%08X active-voices %d\n",
-                (unsigned)(now / 1000), g_apu_dbg_voice_on, g_apu_dbg_voice_off, g_apu_dbg_notify, s_dbg_raise,
-                s_dbg_claimed, s_dbg_declined, s_dbg_held, s_dbg_posted, (long)s_irq_line,
-                g_apu_dbg_regs ? g_apu_dbg_regs[NV_PAPU_IEN] : 0,
-                g_apu_dbg_regs ? g_apu_dbg_regs[NV_PAPU_ISTS] : 0, mcpx_apu_active_voices(d));
+    if (next) {
+        char line[256];
+        snprintf(line, sizeof(line),
+                 "[SNDWATCH] t=%u voice-on %ld voice-off %ld notify %ld raise %ld claimed %ld declined %ld "
+                 "held %ld posted %ld line %ld IEN=%08X ISTS=%08X active-voices %d",
+                 (unsigned)(now / 1000), g_apu_dbg_voice_on, g_apu_dbg_voice_off, g_apu_dbg_notify, s_dbg_raise,
+                 s_dbg_claimed, s_dbg_declined, s_dbg_held, s_dbg_posted, (long)s_irq_line,
+                 g_apu_dbg_regs ? g_apu_dbg_regs[NV_PAPU_IEN] : 0,
+                 g_apu_dbg_regs ? g_apu_dbg_regs[NV_PAPU_ISTS] : 0, mcpx_apu_active_voices(d));
+        fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+        /* Lote H: stderr never reaches the Android log ZIP; mirror the
+         * watch line so the next device log shows whether the APU IRQ
+         * is raised/claimed by the guest ISR at all. */
+        moh_android_log(line);
+#endif
+    }
     next = now + 5000;
 }
 

@@ -7277,7 +7277,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
-    appendRuntimeLog("[LOTE-G] loop-wrap notifier counter in heartbeat (au_loop_notify) + VOICE_OFF slot on wrap; ");
+    appendRuntimeLog("[LOTE-H] VOICE_OFF slot on wrap OFF by default (Lote G froze at EA logo); au_loop_notify counter + SNDWATCH in runtime log; ");
     appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
 #else
     appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");

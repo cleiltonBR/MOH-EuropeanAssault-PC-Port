@@ -102,10 +102,14 @@ static bool apu_loop_notify(void)
  * Android log ZIP does not capture, and the menu stayed black with
  * pad_reads=0. Count every fire in a global the heartbeat prints
  * (au_loop_notify=) and mirror the first few into the runtime log.
- * Also fire the VOICE_OFF notifier slot (3) on the wrap, behind
- * RECOMP_APU_LOOP_VOICE_OFF (default 1; =0 restores SSLA only): the
- * guest teardown may be listening on that slot for the completion
- * flag, not on SSLA_DONE. */
+ * Lote H: the VOICE_OFF slot (3) on the wrap is OFF by default
+ * (RECOMP_APU_LOOP_VOICE_OFF=1 re-enables). Lote G device test
+ * regressed: only 7 wraps fired (voices 64-67, 224-226, once each),
+ * then the voices stopped, game_frames froze at 29, flips at 38 and
+ * the EA logo stayed on screen -- the guest ISR/lib treated the
+ * VOICE_OFF status as voice-ended and wedged earlier than Lote F
+ * (which kept presenting the black menu at ~55 fps). SSLA_DONE only,
+ * as in Lote F, but now the counter proves whether it fires. */
 volatile long g_apu_loop_notify_fired;
 static int s_loop_voice_off = -1;
 
@@ -113,7 +117,7 @@ static bool apu_loop_voice_off(void)
 {
     if (s_loop_voice_off < 0) {
         const char *e = getenv("RECOMP_APU_LOOP_VOICE_OFF");
-        s_loop_voice_off = !(e && *e && !strcmp(e, "0"));
+        s_loop_voice_off = (e && *e && !strcmp(e, "1"));
     }
     return s_loop_voice_off != 0;
 }
