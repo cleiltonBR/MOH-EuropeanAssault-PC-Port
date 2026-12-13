@@ -77,6 +77,26 @@ static bool apu_ssl_advance(void)
     return s_ssl_advance != 0;
 }
 
+/* RECOMP_APU_LOOP_NOTIFY (default 1; =0 restores the old silence):
+ * a non-stream looping voice that wraps at its EBO fires the VP
+ * completion notifier + APU IRQ, as hardware does at the end of
+ * each pass. Without it, a DirectSound teardown waiting for a
+ * LOOPING buffer to finish (GetStatus while PLAYING, completion
+ * flag written by the guest notifier handler on the IRQ) waits
+ * forever: Medal of Honor: European Assault's front-end/mission
+ * load spins on voices of 31 silent samples looping endlessly
+ * (cs=0x002F48D8), menu black, pad never polled. */
+static int s_loop_notify = -1;
+
+static bool apu_loop_notify(void)
+{
+    if (s_loop_notify < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_NOTIFY");
+        s_loop_notify = !(e && *e && !strcmp(e, "0"));
+    }
+    return s_loop_notify != 0;
+}
+
 /* ============================================================
  * Voice list register table
  * ============================================================ */
@@ -2645,6 +2665,16 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         } else {
             if (loop) {
                 cbo = lbo;
+                if (apu_loop_notify()) {
+                    static uint32_t s_loop_notify_fired;
+                    set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
+                                      NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                    if (++s_loop_notify_fired <= 40)
+                        fprintf(stderr,
+                                "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%u "
+                                "(notifier+IRQ fired)\n",
+                                v, ebo, s_loop_notify_fired);
+                }
             } else {
                 cbo = ebo;
                 voice_off(d, (uint16_t)v);
