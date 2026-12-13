@@ -97,6 +97,31 @@ static bool apu_loop_notify(void)
     return s_loop_notify != 0;
 }
 
+/* Lote G: the Lote F test log could not tell whether the loop notifier
+ * ever fired -- its [APU-LOOP-NOTIFY] line went to stderr, which the
+ * Android log ZIP does not capture, and the menu stayed black with
+ * pad_reads=0. Count every fire in a global the heartbeat prints
+ * (au_loop_notify=) and mirror the first few into the runtime log.
+ * Also fire the VOICE_OFF notifier slot (3) on the wrap, behind
+ * RECOMP_APU_LOOP_VOICE_OFF (default 1; =0 restores SSLA only): the
+ * guest teardown may be listening on that slot for the completion
+ * flag, not on SSLA_DONE. */
+volatile long g_apu_loop_notify_fired;
+static int s_loop_voice_off = -1;
+
+static bool apu_loop_voice_off(void)
+{
+    if (s_loop_voice_off < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_VOICE_OFF");
+        s_loop_voice_off = !(e && *e && !strcmp(e, "0"));
+    }
+    return s_loop_voice_off != 0;
+}
+
+#ifdef __ANDROID__
+extern void moh_android_log(const char *message);
+#endif
+
 /* ============================================================
  * Voice list register table
  * ============================================================ */
@@ -2666,14 +2691,27 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
             if (loop) {
                 cbo = lbo;
                 if (apu_loop_notify()) {
-                    static uint32_t s_loop_notify_fired;
                     set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
                                       NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
-                    if (++s_loop_notify_fired <= 40)
+                    if (apu_loop_voice_off())
+                        set_notify_status(d, v, MCPX_HW_NOTIFIER_VOICE_OFF,
+                                          NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                    long lap = InterlockedIncrement(&g_apu_loop_notify_fired);
+                    if (lap <= 40)
                         fprintf(stderr,
-                                "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%u "
+                                "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%ld "
                                 "(notifier+IRQ fired)\n",
-                                v, ebo, s_loop_notify_fired);
+                                v, ebo, lap);
+#ifdef __ANDROID__
+                    if (lap <= 8) {
+                        char line[128];
+                        snprintf(line, sizeof(line),
+                                 "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%ld "
+                                 "voice_off_slot=%d (notifier+IRQ fired)",
+                                 v, ebo, lap, (int)apu_loop_voice_off());
+                        moh_android_log(line);
+                    }
+#endif
                 }
             } else {
                 cbo = ebo;

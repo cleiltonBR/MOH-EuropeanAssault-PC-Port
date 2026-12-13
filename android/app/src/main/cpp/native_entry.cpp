@@ -103,6 +103,10 @@ extern "C" void xbox_FramebufferPresentStats(
 /* Lote F: AAudio underrun/queue stats for the crackling diagnosis. */
 extern "C" unsigned xa2_underruns(void);
 extern "C" int xa2_queued_samples(void);
+/* Lote G: loop-wrap notifier fire count (apu_vp.c). The Lote F log
+ * could not prove the notifier fired: its line went to stderr, which
+ * the log ZIP does not capture. */
+extern "C" volatile long g_apu_loop_notify_fired;
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3309,12 +3313,13 @@ void heartbeatThreadMain() {
                      " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
                      " px_nonzero=%u px_max=0x%06X"
                      " pad_reads=%llu pad_delivered=%llu"
-                     " au_underruns=%u au_queued=%d",
+                     " au_underruns=%u au_queued=%d au_loop_notify=%ld",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
                      pAge, pPxNz, pPxMax,
                      (unsigned long long)padReads,
                      (unsigned long long)padDelivered,
-                     xa2_underruns(), xa2_queued_samples());
+                     xa2_underruns(), xa2_queued_samples(),
+                     (long)g_apu_loop_notify_fired);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
@@ -7272,7 +7277,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
-    appendRuntimeLog("[LOTE-E] present cull fix + px stats + pad poll counters; ");
+    appendRuntimeLog("[LOTE-G] loop-wrap notifier counter in heartbeat (au_loop_notify) + VOICE_OFF slot on wrap; ");
     appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
 #else
     appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");
