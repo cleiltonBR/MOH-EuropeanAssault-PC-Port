@@ -1344,6 +1344,7 @@ volatile long g_apu_dbg_voice_on;
 extern void moh_android_log(const char *message);
 #endif
 int mcpx_apu_active_voices(MCPXAPUState *d);
+void mcpx_apu_loop_watch(MCPXAPUState *d);
 static void apu_watch_line(MCPXAPUState *d)
 {
     static int on = -1;
@@ -1375,6 +1376,7 @@ static void apu_watch_line(MCPXAPUState *d)
          * is raised/claimed by the guest ISR at all. */
         moh_android_log(line);
 #endif
+        mcpx_apu_loop_watch(d);
     }
     next = now + 5000;
 }

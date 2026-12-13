@@ -111,6 +111,17 @@ static bool apu_loop_notify(void)
  * (which kept presenting the black menu at ~55 fps). SSLA_DONE only,
  * as in Lote F, but now the counter proves whether it fires. */
 volatile long g_apu_loop_notify_fired;
+/* Lote J (diagnostic): per-slot notifier counters + per-voice loop-wrap
+ * record. Lote I proved the SSLA notifier fires coalesced (~70/s) and
+ * the guest ISR claims the IRQ, yet the guest never leaves the
+ * DirectSound wait (cs=0x002F48D8) and the state word GetStatus reads
+ * (MEM16(voice+0x12)) never leaves PLAYING. The slot is interpreted
+ * inside the per-buffer vtable+0x18 method (DPC sub_002EEEBE ->
+ * sub_002EE885), not in the ISR, so name what actually fires per slot
+ * and whether the guest consumes (clears) the valid byte per slot. */
+volatile long g_apu_notify_slot[4];
+volatile long g_apu_loop_wraps[256];
+volatile uint32_t g_apu_loop_ebo[256];
 static int s_loop_voice_off = -1;
 
 static bool apu_loop_voice_off(void)
@@ -200,6 +211,8 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
     stb_phys(address_space_memory, notify_offset, (uint8_t)status);
     stb_phys(address_space_memory, notify_offset - 1, 1);
     InterlockedIncrement(&g_apu_dbg_notify);
+    if (notifier >= 0 && notifier < 4)
+        InterlockedIncrement(&g_apu_notify_slot[notifier]);
 
     qatomic_or(&d->regs[NV_PAPU_ISTS],
                NV_PAPU_ISTS_FEVINTSTS | NV_PAPU_ISTS_FENINTSTS);
@@ -317,6 +330,44 @@ int mcpx_apu_active_voices(MCPXAPUState *d)
         if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
             n++;
     return n;
+}
+
+/* Lote J: one [LOOPWATCH] line per SNDWATCH tick: per-slot notifier
+ * totals and, for each voice seen wrapping in a loop, its wrap count,
+ * EBO and the valid/status bytes of all 4 notifier slots in guest
+ * memory. valid=1 stuck means the guest handler never consumed that
+ * slot; valid toggling 0 means it does. */
+void mcpx_apu_loop_watch(MCPXAPUState *d)
+{
+    char line[1024];
+    int n = snprintf(line, sizeof(line),
+                     "[LOOPWATCH] slot0=%ld slot1=%ld slot2=%ld slot3=%ld",
+                     g_apu_notify_slot[0], g_apu_notify_slot[1],
+                     g_apu_notify_slot[2], g_apu_notify_slot[3]);
+    int shown = 0;
+    for (uint32_t v = 0; v < 256 && shown < 12; v++) {
+        if (!g_apu_loop_wraps[v])
+            continue;
+        shown++;
+        n += snprintf(line + n, sizeof(line) - n,
+                      " v%u wraps=%ld ebo=%u nb=",
+                      v, g_apu_loop_wraps[v], g_apu_loop_ebo[v]);
+        for (int slot = 0; slot < 4; slot++) {
+            hwaddr off = d->regs[NV_PAPU_FENADDR] +
+                         16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                               v * MCPX_HW_NOTIFIER_COUNT + slot) + 14;
+            n += snprintf(line + n, sizeof(line) - n, "%02X/%02X%s",
+                          ldub_phys(address_space_memory, off),
+                          ldub_phys(address_space_memory, off + 1),
+                          slot < 3 ? "," : "");
+        }
+        if (n > (int)sizeof(line) - 96)
+            break;
+    }
+    fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+    moh_android_log(line);
+#endif
 }
 
 /* ============================================================
@@ -2741,6 +2792,10 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         } else {
             if (loop) {
                 cbo = lbo;
+                if (v < 256) {
+                    InterlockedIncrement(&g_apu_loop_wraps[v]);
+                    g_apu_loop_ebo[v] = ebo;
+                }
                 if (apu_loop_notify() && apu_loop_notify_due(d, v)) {
                     set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
                                       NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);

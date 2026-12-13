@@ -3297,7 +3297,7 @@ void heartbeatThreadMain() {
          * flips=guest FLIP_STALLs, presents=Present calls, shown=frames
          * that reached the screen, present_fail, last draws/fb/pitch and
          * age of the last shown frame. */
-        char presentInfo[384] = {0};
+        char presentInfo[640] = {0};
         {
             unsigned long long pFlips = 0, pPresents = 0, pShown = 0, pFail = 0;
             unsigned int pDraws = 0, pFb = 0, pPitch = 0;
@@ -3308,18 +3308,30 @@ void heartbeatThreadMain() {
                                          &pDraws, &pFb, &pPitch, &pAge,
                                          &pPxNz, &pPxMax);
             moh_android_pad_stats(&padReads, &padDelivered);
+            /* Lote J: sample the DirectSound teardown buffer chain
+             * obj=MEM32(0x5239B8), voice=MEM32(obj+0x20), state word
+             * MEM16(voice+0x12) -- the word GetStatus spins on
+             * (PLAYING while (state&3)==3). -1 when unreadable. */
+            uint32_t sndObj = 0, sndVoice = 0, sndDword = 0;
+            long sndState = -1;
+            if (heapMem32(0x5239B8u, &sndObj) && sndObj &&
+                heapMem32(sndObj + 0x20u, &sndVoice) && sndVoice &&
+                heapMem32(sndVoice + 0x10u, &sndDword))
+                sndState = (long)((sndDword >> 16) & 0xFFFFu);
             snprintf(presentInfo, sizeof(presentInfo),
                      " flips=%llu presents=%llu shown=%llu present_fail=%llu"
                      " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
                      " px_nonzero=%u px_max=0x%06X"
                      " pad_reads=%llu pad_delivered=%llu"
-                     " au_underruns=%u au_queued=%d au_loop_notify=%ld",
+                     " au_underruns=%u au_queued=%d au_loop_notify=%ld"
+                     " snd_obj=0x%08X snd_voice=0x%08X snd_state=0x%04lX",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
                      pAge, pPxNz, pPxMax,
                      (unsigned long long)padReads,
                      (unsigned long long)padDelivered,
                      xa2_underruns(), xa2_queued_samples(),
-                     (long)g_apu_loop_notify_fired);
+                     (long)g_apu_loop_notify_fired,
+                     sndObj, sndVoice, (unsigned long)sndState);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
@@ -7277,6 +7289,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
+    appendRuntimeLog("[LOTE-J] diagnostic: per-slot notifier counters + [LOOPWATCH] loop voices/notifier bytes + heartbeat snd_obj/snd_voice/snd_state (MEM16(voice+0x12)); Lote I proved SSLA claimed but guest never leaves the DirectSound wait");
     appendRuntimeLog("[LOTE-I] loop-wrap notifier coalesced (valid-byte edge + 100ms cap, RECOMP_APU_LOOP_COALESCE); Lote H storm was ~6000 fires/s, EA logo frozen; ");
     appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
 #else
