@@ -40,6 +40,10 @@ int moh_android_pad_present(void);
  * contributed, so a title watching for edges sees the press. */
 void moh_android_pad_merge(XBOX_INPUT_STATE *state);
 
+/* Lote E: reads = guest polls of port 0 reaching the merge (any state),
+ * delivered = polls that carried a button/analog/stick contribution. */
+void moh_android_pad_stats(uint64_t *reads, uint64_t *delivered);
+
 #ifdef __cplusplus
 }
 #endif

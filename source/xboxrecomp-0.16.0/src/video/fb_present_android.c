@@ -16,6 +16,19 @@
  * swap, so any guest thread can present and the render thread can take
  * the context back when entry() returns. Presents are serialized by a
  * mutex. RECOMP_ANDROID_PRESENT=0 restores the capture-only behaviour.
+ *
+ * Lote E (black screen with shown rising, present_fail=0): the hypothesis
+ * "d3d8_gl renders to an FBO and guest RAM stays black" is FALSE here --
+ * nv2a_gpu is D3D11/Windows-only (nv2a_gpu_enabled()==0 off Windows), no
+ * Nv2aBackend is registered on Android, and the CPU rasteriser draws into
+ * guest RAM, which is exactly what this adapter copies. The real bug was
+ * leaked GL state: the launcher render loop's d3d8 Clear ends in
+ * apply_render_states(), whose default D3DCULL_CCW leaves GL_CULL_FACE on
+ * with glFrontFace(GL_CW); the present quad is CCW, so it was culled as a
+ * back face and only the black clear reached the screen. The present now
+ * disables cull/stencil explicitly (like android_screenfx_draw does) and
+ * reports guest-pixel stats (px_nonzero/px_max) so a genuinely black
+ * guest frame is distinguishable from a broken present in one log.
  */
 #include "video_player.h"
 #include "platform/xbox_winnt.h"
@@ -39,6 +52,7 @@ extern ptrdiff_t xbox_GetMemoryOffset(void);
 volatile LONG g_fb_capture_request = 0;
 
 static uint32_t *s_pixels;
+static uint32_t s_px_nonzero, s_px_max; /* Lote E guest-pixel stats */
 static uint32_t s_fb_va;
 static uint32_t s_fb_pitch;
 static uint32_t s_aa_sy = 1;
@@ -126,6 +140,21 @@ static int capture_guest_surface(uint32_t fb_va, uint32_t pitch)
             }
         }
     }
+    /* Lote E: prove what the guest surface actually contains. RGB only;
+     * alpha is forced opaque above and would count every pixel. */
+    {
+        uint32_t nz = 0, mx = 0;
+        size_t i;
+        for (i = 0; i < count; i++) {
+            uint32_t rgb = s_pixels[i] & 0x00FFFFFFu;
+            if (rgb) {
+                nz++;
+                if (rgb > mx) mx = rgb;
+            }
+        }
+        __atomic_store_n(&s_px_nonzero, nz, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_px_max, mx, __ATOMIC_RELAXED);
+    }
     return 0;
 }
 
@@ -139,7 +168,7 @@ static EGLContext s_egl_context = EGL_NO_CONTEXT;
 static uint64_t s_presents, s_shown, s_present_fail;
 static uint32_t s_last_fb_va, s_last_pitch;
 static uint64_t s_last_shown_ms;
-static int s_present_logged, s_present_fail_logged;
+static int s_present_logged, s_present_fail_logged, s_px_logged;
 
 void xbox_FramebufferAndroidSetEgl(void *display, void *surface,
                                    void *context)
@@ -154,7 +183,8 @@ void xbox_FramebufferAndroidSetEgl(void *display, void *surface,
 void xbox_FramebufferPresentStats(uint64_t *flips, uint64_t *presents,
                                   uint64_t *shown, uint64_t *fail,
                                   uint32_t *draws, uint32_t *fb_va,
-                                  uint32_t *pitch, int64_t *age_ms)
+                                  uint32_t *pitch, int64_t *age_ms,
+                                  uint32_t *px_nonzero, uint32_t *px_max)
 {
     if (flips) *flips = __atomic_load_n(&s_flips, __ATOMIC_RELAXED);
     if (presents) *presents = __atomic_load_n(&s_presents, __ATOMIC_RELAXED);
@@ -167,6 +197,8 @@ void xbox_FramebufferPresentStats(uint64_t *flips, uint64_t *presents,
         uint64_t last = __atomic_load_n(&s_last_shown_ms, __ATOMIC_RELAXED);
         *age_ms = last ? (int64_t)(now_ms() - last) : -1;
     }
+    if (px_nonzero) *px_nonzero = __atomic_load_n(&s_px_nonzero, __ATOMIC_RELAXED);
+    if (px_max) *px_max = __atomic_load_n(&s_px_max, __ATOMIC_RELAXED);
 }
 
 static int present_enabled(void)
@@ -264,6 +296,11 @@ static int gl_present_locked(void)
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_BLEND);
             glDisable(GL_SCISSOR_TEST);
+            /* Lote E: d3d8_gl's Clear leaves GL_CULL_FACE on with
+             * glFrontFace(GL_CW) (default D3DCULL_CCW); this CCW quad was
+             * culled and only the black clear showed. Own the state. */
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_STENCIL_TEST);
             glColorMask(1, 1, 1, 1);
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -310,8 +347,21 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
             s_present_logged = 1;
             char line[160];
             snprintf(line, sizeof(line),
-                     "[PRESENT] first guest frame shown (Lote D): fb=0x%08X pitch=%u shown=%llu",
-                     fb_va, pitch, (unsigned long long)n);
+                     "[PRESENT] first guest frame shown (Lote E): fb=0x%08X pitch=%u shown=%llu px_nonzero=%u px_max=0x%06X",
+                     fb_va, pitch, (unsigned long long)n,
+                     __atomic_load_n(&s_px_nonzero, __ATOMIC_RELAXED),
+                     __atomic_load_n(&s_px_max, __ATOMIC_RELAXED));
+            moh_android_log(line);
+        }
+        if (!s_px_logged &&
+            __atomic_load_n(&s_px_nonzero, __ATOMIC_RELAXED) > 0) {
+            s_px_logged = 1;
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "[PRESENT] first non-black guest frame: shown=%llu px_nonzero=%u px_max=0x%06X (guest RAM has pixels; black screen after this = present/GL, not guest)",
+                     (unsigned long long)n,
+                     __atomic_load_n(&s_px_nonzero, __ATOMIC_RELAXED),
+                     __atomic_load_n(&s_px_max, __ATOMIC_RELAXED));
             moh_android_log(line);
         }
     } else {

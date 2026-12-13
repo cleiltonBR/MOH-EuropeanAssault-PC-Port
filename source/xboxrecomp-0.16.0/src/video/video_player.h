@@ -74,7 +74,8 @@ void xbox_FramebufferAndroidSetEgl(void *display, void *surface, void *context);
 void xbox_FramebufferPresentStats(uint64_t *flips, uint64_t *presents,
                                   uint64_t *shown, uint64_t *fail,
                                   uint32_t *draws, uint32_t *fb_va,
-                                  uint32_t *pitch, int64_t *age_ms);
+                                  uint32_t *pitch, int64_t *age_ms,
+                                  uint32_t *px_nonzero, uint32_t *px_max);
 #endif
 
 #if !defined(_WIN32)

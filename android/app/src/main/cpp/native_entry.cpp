@@ -99,7 +99,10 @@ extern "C" void xbox_FramebufferPresentStats(
     unsigned long long* flips, unsigned long long* presents,
     unsigned long long* shown, unsigned long long* fail,
     unsigned int* draws, unsigned int* fb_va, unsigned int* pitch,
-    long long* age_ms);
+    long long* age_ms, unsigned int* px_nonzero, unsigned int* px_max);
+/* Lote E: pad poll/delivery counters (moh_android_input.c). */
+extern "C" void moh_android_pad_stats(unsigned long long* reads,
+                                      unsigned long long* delivered);
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3290,18 +3293,24 @@ void heartbeatThreadMain() {
          * flips=guest FLIP_STALLs, presents=Present calls, shown=frames
          * that reached the screen, present_fail, last draws/fb/pitch and
          * age of the last shown frame. */
-        char presentInfo[256] = {0};
+        char presentInfo[384] = {0};
         {
             unsigned long long pFlips = 0, pPresents = 0, pShown = 0, pFail = 0;
             unsigned int pDraws = 0, pFb = 0, pPitch = 0;
+            unsigned int pPxNz = 0, pPxMax = 0;
             long long pAge = -1;
+            unsigned long long padReads = 0, padDelivered = 0;
             xbox_FramebufferPresentStats(&pFlips, &pPresents, &pShown, &pFail,
-                                         &pDraws, &pFb, &pPitch, &pAge);
+                                         &pDraws, &pFb, &pPitch, &pAge,
+                                         &pPxNz, &pPxMax);
+            moh_android_pad_stats(&padReads, &padDelivered);
             snprintf(presentInfo, sizeof(presentInfo),
                      " flips=%llu presents=%llu shown=%llu present_fail=%llu"
-                     " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld",
+                     " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
+                     " px_nonzero=%u px_max=0x%06X"
+                     " pad_reads=%llu pad_delivered=%llu",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
-                     pAge);
+                     pAge, pPxNz, pPxMax, padReads, padDelivered);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
@@ -7259,6 +7268,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
+    appendRuntimeLog("[LOTE-E] present cull fix + px stats + pad poll counters; ");
     appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
 #else
     appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");
@@ -7969,7 +7979,8 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStatus(JNIEnv* env, jo
     /* Lote D: shown= na linha de status da UI (frames guest na tela). */
     unsigned long long pShown = 0, pFlips = 0;
     xbox_FramebufferPresentStats(&pFlips, nullptr, &pShown, nullptr,
-                                 nullptr, nullptr, nullptr, nullptr);
+                                 nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr);
     const long long entryMs = g_entry_start_ms.load();
     if (g_entry_running.load() && entryMs >= 0) {
         const long long elapsed = bootElapsedMs() - entryMs;
