@@ -20,10 +20,12 @@
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#include <stdarg.h> /* round 46: moh_lj_logf varargs */
 #if !defined(_WIN32)
 #include <unistd.h>   /* _exit */
 #endif
@@ -688,8 +690,13 @@ static LONG CALLBACK ac97_write_veh(PEXCEPTION_POINTERS ep)
 #endif
 }
 
-#if !defined(_WIN32) && defined(__aarch64__)
+#if !defined(_WIN32) && (defined(__aarch64__) \
+        || (defined(__x86_64__) && defined(__linux__)))
+#if defined(__aarch64__)
 #include "../platform/mmio_decode_a64.h"
+#else
+#include "../platform/mmio_decode_x86_64.h"
+#endif
 #include <sys/mman.h>
 static size_t g_ac97_hsize;    /* host page: 16 KB on arm64 Darwin */
 
@@ -737,8 +744,15 @@ int xbox_Ac97PosixFault(void *ucv, uintptr_t fault)
         __atomic_store_n(&g_ac97_posix_lock, 0, __ATOMIC_RELEASE);
         return 0;
     }
-    ok = mmio_emulate_a64((ucontext_t *)ucv, (uint32_t)(fault - (uintptr_t)g_ac97_page),
+#if defined(__aarch64__)
+    ok = mmio_emulate_a64((ucontext_t *)ucv,
+                          (uint32_t)(fault - (uintptr_t)g_ac97_page),
                           g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+#else
+    ok = mmio_emulate_x86_64((ucontext_t *)ucv,
+                             (uint32_t)(fault - (uintptr_t)g_ac97_page),
+                             g_ac97_page, ac97_posix_rd, ac97_posix_wr);
+#endif
     if (ok)
         ac97_clear_reset_bits();
     mprotect(g_ac97_page, g_ac97_hsize, PROT_READ);
@@ -778,7 +792,8 @@ static void ac97_arm_write_trap(void)
 
     if (!g_mcpx_memory || g_ac97_page)
         return;
-#if !defined(_WIN32) && !defined(__aarch64__)
+#if !defined(_WIN32) && !defined(__aarch64__) \
+        && !(defined(__x86_64__) && defined(__linux__))
     /* No POSIX decoder for this host's stores: a trapped write would be a
      * fault nothing services. Leave the page writable. */
     (void)old;
@@ -903,19 +918,19 @@ int xbox_VehExtendedMemoryFault(void *exception_pointers)
     return mmio_fault_va(fault, &va) && guest_vmem_handle_fault(va);
 }
 #else
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
 extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
                                        uint32_t fault_xbox_va, int is_write);
 #endif
 
 /* POSIX: call from the title's SIGBUS/SIGSEGV handler (SA_SIGINFO) with its
  * ucontext_t * and si_addr; on 1, return from the handler and the thread
- * resumes after the emulated instruction. APU, then AC'97, then OHCI. Only
- * arm64 hosts have a decoder; elsewhere nothing is trapped and this returns
- * 0. */
+ * resumes after the emulated instruction. APU, then AC'97, then OHCI. Linux
+ * arm64 and Linux x86-64 have decoders; elsewhere nothing is trapped and this
+ * returns 0. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
     uint32_t va;
 
     if (!mmio_fault_va(fault, &va))
@@ -1453,6 +1468,10 @@ static void framebuffer_probe_tick(void)
 #define NV2A_ACK_PMC_INTR_PCRTC     (1u << 24)
 #define NV2A_ACK_PCRTC_INTR_0       0x600100u
 #define NV2A_ACK_PCRTC_INTR_VBLANK  (1u << 0)
+/* The software-method trap's bits (below), which its acknowledgement owns. */
+#define NV2A_ACK_PGRAPH_INTR        0x400100u
+#define NV2A_ACK_PMC_INTR_PGRAPH    (1u << 12)
+static volatile LONG g_pgraph_trap_on = -1;   /* -1 until the first raise */
 
 /* Clear the request bits "hardware" would clear on its own.
  *
@@ -1466,13 +1485,14 @@ static void framebuffer_probe_tick(void)
 static void nv2a_ack_busy_bits(int flip_held)
 {
     volatile uint32_t *regs = (volatile uint32_t *)g_nv2a_memory;
+    int held = -1;  /* xbox_VblankAckHeld(), asked for at most once */
 
     if (!regs)
         return;
     for (size_t i = 0; i < sizeof(NV2A_ACK) / sizeof(NV2A_ACK[0]); i++) {
         volatile uint32_t *r =
             (volatile uint32_t *)((char *)regs + NV2A_ACK[i].offset);
-        uint32_t mask = NV2A_ACK[i].busy_mask;
+        uint32_t mask = NV2A_ACK[i].busy_mask, vbl = 0, v;
         if (flip_held && NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH)
             continue;
         /* Once the vblank is delivered its two bits belong to the
@@ -1480,16 +1500,42 @@ static void nv2a_ack_busy_bits(int flip_held)
          * DPC's ack. Cleared here too, a pass that landed between the
          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
          * from the DPC: no ack, no count, and the title's present at
-         * vblank slipped a frame. */
-        if (xbox_VblankAckHeld()) {
+         * vblank slipped a frame.
+         *
+         * Asked only when a vblank bit is up, and once per call: this runs
+         * every 256 push-buffer words and on every kickoff, and the
+         * question reads the performance counter. Asked for each of the
+         * six registers on every call it was 11% of the executor thread
+         * in a JSRF level. */
+        if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+            vbl = NV2A_ACK_PMC_INTR_PCRTC;
+        else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+            vbl = NV2A_ACK_PCRTC_INTR_VBLANK;
+        v = *r;
+        if (!(v & mask))
+            continue;
+        /* A vblank bit not up when read is left alone: if it came up since,
+         * it is a new vblank, and the next call asks about it. */
+        if (!(v & vbl))
+            mask &= ~vbl;
+        else {
+            if (held < 0)
+                held = xbox_VblankAckHeld();
+            if (held)
+                mask &= ~vbl;
+        }
+        /* With software-method traps on, PGRAPH_INTR is write-1-to-clear
+         * and only a trap sets it: its bits are the title's to acknowledge.
+         * (A write here would fault on its read-only page, too.) */
+        if (g_pgraph_trap_on > 0) {
+            if (NV2A_ACK[i].offset == NV2A_ACK_PGRAPH_INTR)
+                continue;
             if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
-                mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
-                mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
+                mask &= ~NV2A_ACK_PMC_INTR_PGRAPH;
         }
         /* Interlocked: the vblank-ack thread and the guest change other
          * bits of the same word meanwhile. */
-        if (*r & mask)
+        if (v & mask)
             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
     }
 }
@@ -1666,6 +1712,249 @@ static DWORD WINAPI nv2a_flush_ack_thread(LPVOID param)
     return 0;
 }
 
+/* Software-method traps (RECOMP_PGRAPH_TRAP=1).
+ *
+ * D3D marks some pushbuffer points with a NO_OPERATION carrying a value. The
+ * GPU stops there, latches the method and value into PGRAPH_TRAPPED_ADDR and
+ * TRAPPED_DATA_LOW, and raises the graphics interrupt; D3D's handler reads
+ * them back and acknowledges by writing PGRAPH_INTR's bits back, which clears
+ * them. XDK 3925 flips this way: the handler queues the flip and the vblank
+ * DPC shows it and counts it, and Present waits on that count.
+ *
+ * PGRAPH_INTR is write-1-to-clear, and the aperture is plain memory, where
+ * the handler's write-back leaves the bits set: its DPC re-reads them and runs
+ * the same trap again. So with traps on, the PGRAPH page is read-only and a
+ * write to it single-steps, like the AC'97 page; a write to PGRAPH_INTR clears
+ * the bits it wrote. When none are left, PMC_INTR_0's PGRAPH bit drops and
+ * the waiting GPU thread goes on. Reads run at full speed. */
+#define PGRAPH_PAGE            0x400000u
+#define PGRAPH_INTR_OFF        0x100u
+#define PGRAPH_NSOURCE_OFF     0x108u
+#define PGRAPH_INTR_EN_OFF     0x140u
+#define PGRAPH_FIFO_OFF        0x720u
+#define PGRAPH_TRAPPED_ADDR    0x704u
+#define PGRAPH_TRAPPED_DATA    0x708u
+#define PGRAPH_INTR_NOTIFY     (1u << 0)
+#define PGRAPH_INTR_ERROR      (1u << 20)
+#define PGRAPH_NSOURCE_NOTIFY  (1u << 0)
+#define PMC_INTR_PGRAPH        (1u << 12)
+
+#if defined(_WIN32)
+static char *g_pgraph_page;
+static CRITICAL_SECTION g_pgraph_cs;          /* the page's open window */
+static HANDLE g_pgraph_acked;
+static RECOMP_TLS int s_pg_stepping;
+static RECOMP_TLS uint32_t s_pg_intr_before;
+static RECOMP_TLS int s_pg_intr_write;
+static volatile LONG g_pgraph_fifo_gate;      /* the FIFO was open at the raise */
+
+#define PG_REG(off) (*(volatile uint32_t *)(g_pgraph_page + (off)))
+
+/* The trap is over once PGRAPH_INTR is empty and the title has let the FIFO
+ * into PGRAPH again. Its handler closes NV_PGRAPH_FIFO for the whole
+ * service and reads what the pushbuffer left in the registers after the
+ * acknowledgement: a walker resumed at the acknowledgement overwrites them
+ * with the next frame's. Read under the page's lock: while a write steps,
+ * PGRAPH_INTR holds the value written, not what it leaves. */
+static int pgraph_trap_over(void)
+{
+    int over;
+
+    EnterCriticalSection(&g_pgraph_cs);
+    over = !PG_REG(PGRAPH_INTR_OFF)
+           && (!g_pgraph_fifo_gate || (PG_REG(PGRAPH_FIFO_OFF) & 1));
+    LeaveCriticalSection(&g_pgraph_cs);
+    return over;
+}
+
+/* PGRAPH_INTR has just changed to v: PMC_INTR_0 follows. */
+static void pgraph_intr_settled(uint32_t v)
+{
+    volatile LONG *pmc = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0);
+
+    if (!v)
+        InterlockedAnd(pmc, (LONG)~PMC_INTR_PGRAPH);
+}
+
+static LONG CALLBACK pgraph_write_veh(PEXCEPTION_POINTERS ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    DWORD old;
+
+    if (code == EXCEPTION_SINGLE_STEP && s_pg_stepping) {
+        s_pg_stepping = 0;
+        if (s_pg_intr_write) {
+            /* What the write left is what it wrote: those bits clear. */
+            uint32_t v = s_pg_intr_before & ~PG_REG(PGRAPH_INTR_OFF);
+            PG_REG(PGRAPH_INTR_OFF) = v;
+            pgraph_intr_settled(v);
+        }
+        if (pgraph_trap_over())
+            SetEvent(g_pgraph_acked);
+        VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+        LeaveCriticalSection(&g_pgraph_cs);
+        ep->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION
+            && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
+        uintptr_t fault = ep->ExceptionRecord->ExceptionInformation[1];
+        uintptr_t base = (uintptr_t)g_pgraph_page;
+
+        if (fault < base || fault >= base + 0x1000)
+            return EXCEPTION_CONTINUE_SEARCH;
+        /* Held until the step: one write at a time, and none beside the
+         * GPU thread's raise. */
+        EnterCriticalSection(&g_pgraph_cs);
+        if (!VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old)) {
+            LeaveCriticalSection(&g_pgraph_cs);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        s_pg_intr_write = fault + 4 > base + PGRAPH_INTR_OFF
+                          && fault < base + PGRAPH_INTR_OFF + 4;
+        s_pg_intr_before = PG_REG(PGRAPH_INTR_OFF);
+        s_pg_stepping = 1;
+        ep->ContextRecord->EFlags |= 0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void pgraph_trap_init(void)
+{
+    const char *e = getenv("RECOMP_PGRAPH_TRAP");
+    DWORD old;
+    LONG on = 0;
+
+    if (e && *e == '1' && g_nv2a_memory) {
+        g_pgraph_page = (char *)g_nv2a_memory + PGRAPH_PAGE;
+        InitializeCriticalSection(&g_pgraph_cs);
+        g_pgraph_acked = CreateEventW(NULL, FALSE, FALSE, NULL);
+        /* First, before the title's crash reporter, as for AC'97. */
+        if (g_pgraph_acked && AddVectoredExceptionHandler(1, pgraph_write_veh)
+                && VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old))
+            on = 1;
+        fprintf(stderr, "  [GPU] software-method traps %s\n",
+                on ? "on (PGRAPH_INTR write-1-to-clear)" : "could not be armed");
+        fflush(stderr);
+    }
+    InterlockedExchange(&g_pgraph_trap_on, on);
+}
+
+int xbox_Nv2aPgraphTrapOn(void)
+{
+    if (g_pgraph_trap_on < 0)
+        pgraph_trap_init();
+    return g_pgraph_trap_on > 0;
+}
+
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    static int said;
+    uint32_t en, bit;
+    DWORD old;
+
+    if (!xbox_Nv2aPgraphTrapOn())
+        return 0;
+    en = PG_REG(PGRAPH_INTR_EN_OFF);
+    bit = (en & PGRAPH_INTR_NOTIFY) ? PGRAPH_INTR_NOTIFY
+        : (en & PGRAPH_INTR_ERROR) ? PGRAPH_INTR_ERROR : 0;
+    if (said < 3) {
+        said++;
+        fprintf(stderr, "  [GPU] trap %08X data %08X: PGRAPH_INTR_EN %08X%s\n",
+                trapped_addr, data, en, bit ? "" : ", not raised");
+        fflush(stderr);
+    }
+    if (!bit)
+        return 0;
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_TRAPPED_ADDR) = trapped_addr;
+    PG_REG(PGRAPH_TRAPPED_DATA) = data;
+    PG_REG(PGRAPH_NSOURCE_OFF) = PGRAPH_NSOURCE_NOTIFY;
+    InterlockedExchange(&g_pgraph_fifo_gate, PG_REG(PGRAPH_FIFO_OFF) & 1);
+    PG_REG(PGRAPH_INTR_OFF) |= bit;
+    ResetEvent(g_pgraph_acked);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    InterlockedOr((volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PMC_INTR_0),
+                  (LONG)PMC_INTR_PGRAPH);
+    return 1;
+}
+
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms)
+{
+    static volatile LONG giveups;
+    uint32_t waited;
+    DWORD old;
+    static int spin = -1;
+
+    if (spin < 0) {
+        const char *e = getenv("RECOMP_TRAP_SPIN");
+        spin = !(e && !strcmp(e, "0"));
+    }
+    /* The title's handler can KickOff before it acknowledges, spinning on
+     * the PFB flush that only this thread clears: answered once per 2 ms
+     * wait, every trap cost milliseconds. So poll, and answer the flush as
+     * it appears. RECOMP_TRAP_SPIN=0: the 2 ms waits. */
+    if (spin) {
+        volatile LONG *flush = (volatile LONG *)((char *)g_nv2a_memory + NV2A_ACK_PFB_FLUSH);
+        uint64_t start = xbox_HostNowNs(), raised = 0, now;
+
+        for (;;) {
+            if (pgraph_trap_over()
+                    || WaitForSingleObject(g_pgraph_acked, 0) == WAIT_OBJECT_0)
+                return 1;
+            if (*flush & (LONG)NV2A_ACK[0].busy_mask)
+                InterlockedAnd(flush, ~(LONG)NV2A_ACK[0].busy_mask);
+            now = xbox_HostNowNs();
+            if (now - start >= (uint64_t)timeout_ms * 1000000u)
+                break;
+            /* Asked again every 2 ms, as below. */
+            if (!raised || now - raised >= 2000000u) {
+                nv2a_ack_busy_bits(0);
+                xbox_Nv2aRaiseGpuIrq();
+                raised = now;
+            }
+            YieldProcessor();
+        }
+    }
+
+    /* Asked again every 2 ms: a raise that found the ISR masked stays
+     * latched for the DPC, which may have finished its pass just before. */
+    for (waited = spin ? timeout_ms : 0; waited < timeout_ms; waited += 2) {
+        if (pgraph_trap_over())
+            return 1;
+        /* This is the walker's thread, which answers D3D's kickoffs
+         * between commands; a title kicking off meanwhile waits on it. */
+        nv2a_ack_busy_bits(0);
+        xbox_Nv2aRaiseGpuIrq();
+        if (WaitForSingleObject(g_pgraph_acked, 2) == WAIT_OBJECT_0)
+            return 1;
+    }
+    EnterCriticalSection(&g_pgraph_cs);
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READWRITE, &old);
+    PG_REG(PGRAPH_INTR_OFF) = 0;
+    VirtualProtect(g_pgraph_page, 0x1000, PAGE_READONLY, &old);
+    LeaveCriticalSection(&g_pgraph_cs);
+    pgraph_intr_settled(0);
+    if (InterlockedIncrement(&giveups) <= 3) {
+        fprintf(stderr, "  [GPU] trap not serviced in %u ms; cleared\n",
+                timeout_ms);
+        fflush(stderr);
+    }
+    return 0;
+}
+#else
+int xbox_Nv2aPgraphTrapOn(void) { g_pgraph_trap_on = 0; return 0; }
+int xbox_Nv2aPgraphRaise(uint32_t trapped_addr, uint32_t data)
+{
+    (void)trapped_addr; (void)data;
+    return 0;
+}
+int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
+#endif
+
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
@@ -1758,7 +2047,7 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                     extern void nv2a_pb_resync(uint32_t);
                     extern int  nv2a_pb_dma_walk(void);
                     extern void nv2a_pb_scan_segment(uint32_t, uint32_t);
-                    extern void nv2a_pb_scan_wrap(uint32_t, uint32_t);
+                    extern int  nv2a_pb_scan_wrap(uint32_t, uint32_t);
 
                     if (nv2a_pb_dma_walk()) {
                         uint32_t get_now = *(volatile uint32_t *)
@@ -1777,19 +2066,22 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         /* The segment scan, the default: the bytes between
                          * the previous PUT and this one. The pushbuffer is a
                          * ring, so PUT coming back below where it was is a
-                         * wrap, not a rewind; the ring's bounds are learned
-                         * from the lowest and highest PUT seen. */
-                        static uint32_t put_lo, put_hi;
+                         * wrap, not a rewind: the scan follows the JUMP the
+                         * title left at the wrap. Without one, the ring is
+                         * taken to start at the lowest PUT seen. */
+                        static uint32_t put_lo;
+                        extern int nv2a_pb_scan_wrap(uint32_t, uint32_t);
                         if (!put_lo || put < put_lo) put_lo = put;
-                        if (put > put_hi) put_hi = put;
                         if (last_put && put > last_put) {
                             nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
                                                  XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
-                        } else if (last_put && put < last_put) {
-                            /* The wrap: on through the ring's JUMP. */
-                            nv2a_pb_scan_wrap(
-                                XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
+                        } else if (last_put && put < last_put
+                                   && !nv2a_pb_scan_wrap(
+                                          XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
+                                          XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu))
+                                   && put > put_lo) {
+                            nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
+                                                 XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
                         }
                     }
                     /* Periodic, because what the title submits at init is not
@@ -2033,27 +2325,884 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
  * Keyed by guest buffer address, per thread. Buffers nest, so jumping to an
  * outer one discards every inner entry -- those frames are gone.
  */
-#define RECOMP_JMPBUF_SLOTS 32
+/* Round 54: was 32. The 15:47 log (build 53) proves a live
+ * pcall's slot can be lost to the old overwrite-deepest
+ * overflow policy (see recomp_setjmp_slot); 256 distinct bufs
+ * is far above what a session arms, and the overflow path
+ * below now prefers to evict a provably-dead slot. Only the
+ * render thread arms guest setjmps, so the larger TLS array
+ * costs one copy per thread and nothing at runtime. */
+#define RECOMP_JMPBUF_SLOTS 256
 
 typedef struct {
     uint32_t buf_va;
     jmp_buf  native;
+    /* Round 44: clean copy of the callee-saved registers + esp as they
+     * were when this buffer was armed by setjmp. The guest CRT writes
+     * the same values into the buffer itself (buf+0x00 ebp, +0x04 ebx,
+     * +0x08 edi, +0x0C esi, +0x10 esp), so on an intact buffer the two
+     * copies agree; the slot copy lives in host TLS, where the game's
+     * heap corruption cannot reach it. See recomp_guest_longjmp. */
+    uint32_t ebx, edi, esi, ebp, esp;
+    /* Round 64: arming-time snapshot of the luaD_pcall frame cells
+     * its epilogue reads after a longjmp lands ([ebp-72] saved
+     * errorJmp, [ebp] saved caller ebp, [ebp+4] return address,
+     * [ebp+8] L, [ebp+0xC] func, [ebp+0x10] ud). The 17:19 log
+     * (build 63) proves those cells are corrupt by the time the
+     * round-58 sole-slot trust resumes the pcall: frame=
+     * [ebp-72]=0x00F94700 [ebp]=0x00F94700 [ebp+4]=0x00F94700
+     * [ebp+8]=0xFFFFD8EF -- L is garbage, so the epilogue's
+     * L->errorJmp restore writes to an unmapped address and is
+     * dropped, and POP ebp loads 0x00F94700. The game then
+     * formats one more error message (concat #4 ok) and dies in
+     * KeBugCheck(0) via sub_002BE46B -> sub_002BE3A7 (doexit)
+     * with no second [LONGJMP] line. Snapshot only when the buf
+     * is structurally a luaD_pcall buf (buf + 68 == g_ebp, the
+     * frame layout sub_0026A570 arms); the fallback take-over
+     * rewrites the cells from this host-TLS copy before jumping.
+     * frame_ok=0 for every other setjmp site. */
+    uint32_t f_m72, f_0, f_p4, f_p8, f_p12, f_p16;
+    int frame_ok;
 } recomp_jmp_slot;
+
+/* Round 64: capture the pcall frame cells (see the struct comment
+ * above). Called at arming time, when g_ebp is the arming frame's
+ * ebp and the cells still hold their prologue values. */
+static void recomp_jmp_snapshot_frame(recomp_jmp_slot *slot,
+                                      uint32_t buf_va)
+{
+    const uint8_t *mem = (const uint8_t *)g_memory_offset;
+    uint32_t ebp = g_ebp;
+    slot->frame_ok = 0;
+    if (buf_va + 68u != ebp)
+        return;
+    if (ebp < XBOX_STACK_BASE + 72u ||
+        ebp + 20u >= XBOX_STACK_BASE + XBOX_STACK_SIZE)
+        return;
+    slot->f_m72 = *(const uint32_t *)(mem + ebp - 72);
+    slot->f_0   = *(const uint32_t *)(mem + ebp);
+    slot->f_p4  = *(const uint32_t *)(mem + ebp + 4);
+    slot->f_p8  = *(const uint32_t *)(mem + ebp + 8);
+    slot->f_p12 = *(const uint32_t *)(mem + ebp + 12);
+    slot->f_p16 = *(const uint32_t *)(mem + ebp + 16);
+    slot->frame_ok = 1;
+}
 
 static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
 static RECOMP_TLS int             s_jmp_used;
+
+#ifdef __ANDROID__
+/* Round 65: the errorJmp a luaD_throw should have found. The
+ * 17:38 log (build 64) proves L->errorJmp is already NULL at
+ * the FIRST throw (call #1, L=0x00F94700, status=1) while the
+ * sole pcall slot (buf 0x00F7F3DC) is still armed -- so the
+ * throw takes the panic path into doexit, whose atexit chain
+ * throws again (call #2, garbage L), the round-58 trust
+ * longjmps out of the exit path back into the pcall, and the
+ * next throw (call #3, errorJmp still NULL) panics for real
+ * into KeBugCheck(0). The round-64 frame repair fired exactly
+ * as designed (6 cells, savedErrorJmp snapshot genuinely 0:
+ * no outer pcall), but it cannot help a throw that never
+ * reaches the pcall. Generated code (sub_0026A570) sets
+ * L->errorJmp = ebp-72 and arms buf = ebp-68, so the live
+ * errorJmp for a pcall slot is buf_va - 4; something in the
+ * protected execution zeroes L+0x50 before the throw. This
+ * helper returns that value for the newest slot that is
+ * structurally a luaD_pcall frame for this exact L
+ * (frame_ok, snapshot L matches) and still on the stack
+ * (cur_esp below the pcall ebp; after a normal pcall return
+ * the caller esp is above it, so a genuinely unprotected
+ * throw still panics). 0 = no live pcall for this L. */
+uint32_t recomp_longjmp_live_pcall_errorjmp(uint32_t lua_state,
+                                            uint32_t cur_esp)
+{
+    int j;
+    for (j = s_jmp_used - 1; j >= 0; j--) {
+        if (!s_jmp[j].frame_ok)
+            continue;
+        if (s_jmp[j].f_p8 != lua_state)
+            continue;
+        if (cur_esp >= s_jmp[j].ebp)
+            continue;
+        return s_jmp[j].buf_va - 4u;
+    }
+    return 0;
+}
+
+/* Round 68: the 22:30 log (build 67) proves the throw can
+ * also arrive with a garbage L itself. After the round-65
+ * repair resumed the pcall (throw #1, L=0x00F94700), the
+ * error path kept running on a corrupted frame: resize and
+ * concat guards fired with L=0x00F94820, then luaD_throw
+ * call #2 came with that same garbage L and errorJmp NULL,
+ * panicked into doexit, whose atexit chain threw call #3
+ * with L=0x0034B2A8 (a .data address), panicked again and
+ * parked in KeBugCheck(0). The exact-L helper above cannot
+ * match a garbage L. This variant returns the newest live
+ * pcall slot regardless of L (same liveness test: frame_ok
+ * and cur_esp below the pcall ebp), handing back both the
+ * slot's snapshot L and its errorJmp (buf_va - 4) so the
+ * throw hook can rewrite the L argument on the guest stack
+ * before the real luaD_throw runs. 0 = no live pcall. */
+uint32_t recomp_longjmp_any_live_pcall(uint32_t cur_esp,
+                                       uint32_t *out_lua_state)
+{
+    int j;
+    for (j = s_jmp_used - 1; j >= 0; j--) {
+        if (!s_jmp[j].frame_ok)
+            continue;
+        if (!s_jmp[j].f_p8)
+            continue;
+        if (cur_esp >= s_jmp[j].ebp)
+            continue;
+        if (out_lua_state)
+            *out_lua_state = s_jmp[j].f_p8;
+        return s_jmp[j].buf_va - 4u;
+    }
+    return 0;
+}
+#endif
+
+#ifdef __ANDROID__
+/* Round 54: forward declaration -- moh_lj_logf is defined just
+ * below (round 46); recomp_setjmp_slot logs slot-list
+ * overflows through it so the lines reach moh-runtime.log. */
+static void moh_lj_logf(const char *fmt, ...);
+#endif
 
 jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
 {
     int i;
 
     for (i = 0; i < s_jmp_used; i++)
-        if (s_jmp[i].buf_va == buf_va)
-            return &s_jmp[i].native;      /* the same buffer, re-armed */
-    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
-        s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+        if (s_jmp[i].buf_va == buf_va) {
+            /* The same buffer, re-armed: refresh the clean register
+             * copy -- the buffer is setjmp'd again at a new stack
+             * depth, and a later longjmp must restore THIS setjmp. */
+            s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
+            s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
+            s_jmp[i].esp = g_esp;
+            recomp_jmp_snapshot_frame(&s_jmp[i], buf_va);
+            return &s_jmp[i].native;
+        }
+    if (s_jmp_used >= RECOMP_JMPBUF_SLOTS) {
+        /* Round 54: the list used to overwrite its deepest entry
+         * when full ("keep the deepest") -- and that entry can be
+         * a STILL-LIVE pcall. The 15:47 log (build 53) proves the
+         * live pcall's buf is missing from the list: exactly one
+         * live candidate, the stale slot 0x00F7F464, and no trim
+         * happened (zero [LONGJMP] ok/corrupt/success lines, and
+         * those are mirrored to the runtime log since round 46).
+         * The only other removal path in this function is the
+         * s_jmp_used = i + 1 trim on a successful longjmp, which
+         * never ran -- so the live buf was overwritten here, at
+         * index 31, by a nested pcall that armed and returned
+         * normally. Once evicted, the live pcall's native jmp_buf
+         * is unrecoverable: resuming it needs the host resume
+         * point only the slot holds (an ebp-chain walk cannot
+         * help -- it would find a buf with no slot to longjmp
+         * to, and for a buf WITH a slot the round-53 scan already
+         * examines it). So when full, evict the OLDEST
+         * provably-dead slot instead: a buf inside the stack
+         * range at or below the current esp belongs to a frame
+         * that has returned (the fixed global bufs 0x531D64 /
+         * 0x531DCC are outside the stack range, so this test
+         * never evicts them). Shift the tail down so the new buf
+         * still lands at the top -- the fallback scans
+         * newest-to-oldest and the last entry must stay the most
+         * recently armed one. If no slot is provably dead, keep
+         * the old overwrite-deepest behavior. Both branches log
+         * (first 4) so the next log proves whether overflow
+         * happens at all. */
+        int evict = -1;
+        int k;
+        for (k = 0; k < s_jmp_used; k++) {
+            uint32_t c = s_jmp[k].buf_va;
+            if (c >= XBOX_STACK_BASE &&
+                c < XBOX_STACK_BASE + XBOX_STACK_SIZE &&
+                c <= g_esp) {
+                evict = k;
+                break;
+            }
+        }
+        if (evict >= 0) {
+            static volatile int s_lj_evict_logged;
+            if (s_lj_evict_logged < 4) {
+                s_lj_evict_logged++;
+                fprintf(stderr,
+                    "[LONGJMP] slot list full (%d slots): evicting dead slot buf 0x%08X for new buf 0x%08X\n",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[evict].buf_va, buf_va);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] slot list full (%d slots): evicting dead slot buf 0x%08X for new buf 0x%08X",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[evict].buf_va, buf_va);
+#endif
+            }
+            for (k = evict; k + 1 < s_jmp_used; k++)
+                s_jmp[k] = s_jmp[k + 1];
+            s_jmp_used--;
+        } else {
+            static volatile int s_lj_overwrite_logged;
+            if (s_lj_overwrite_logged < 4) {
+                s_lj_overwrite_logged++;
+                fprintf(stderr,
+                    "[LONGJMP] slot list full (%d slots): no dead slot, overwriting deepest buf 0x%08X for new buf 0x%08X\n",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[s_jmp_used - 1].buf_va, buf_va);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] slot list full (%d slots): no dead slot, overwriting deepest buf 0x%08X for new buf 0x%08X",
+                    RECOMP_JMPBUF_SLOTS, s_jmp[s_jmp_used - 1].buf_va, buf_va);
+#endif
+            }
+            s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+        }
+    }
     s_jmp[s_jmp_used].buf_va = buf_va;
+    s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
+    s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
+    s_jmp[s_jmp_used].esp = g_esp;
+    recomp_jmp_snapshot_frame(&s_jmp[s_jmp_used], buf_va);
     return &s_jmp[s_jmp_used++].native;
+}
+
+#ifdef __ANDROID__
+/* Round 46: [LONGJMP] diagnostics must reach moh-runtime.log.
+ * The three log sites below used fprintf(stderr) only, and
+ * stderr/logcat is not in the ZIP Cleilton shares -- so the
+ * 22:30 and 05:30 logs showed zero [LONGJMP] lines whether or
+ * not the guard ran, and the round-44 "refutation" (zero lines
+ * => guard never fired) was unfounded. Mirror every [LONGJMP]
+ * line to the runtime log via moh_android_log (native_entry.cpp).
+ * Diagnostic only; no guest state is touched. */
+extern void moh_android_log(const char *message);
+static void moh_lj_logf(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    moh_android_log(buf);
+}
+#endif
+
+/* Round 56: is target_ebp the ebp of a live ancestor frame?
+ *
+ * Walks the saved-ebp chain in guest memory from g_ebp upward:
+ * every framed generated function pushes its caller's ebp at
+ * [ebp] (prologue: PUSH32(esp, ebp); ebp = esp), so MEM32(ebp)
+ * is the next ancestor's ebp, strictly increasing toward the
+ * stack top. Frameless functions do not push ebp, so they simply
+ * do not appear in the chain -- the walk still reaches the
+ * framed ancestors above them.
+ *
+ * Bounded (64 steps) and fail-safe: any out-of-range,
+ * non-increasing or cyclic link returns 0 (frame not proven
+ * live). A corrupt chain can only make the fallback decline,
+ * exactly as before -- it can never cause a bad jump. Reads
+ * only guest stack addresses, which are mapped.
+ *
+ * Round 57: the walk failed on its first exercise (16:13 log,
+ * build 56: trust skip structural=1 chain=0). The walk reads
+ * the saved-ebp links between the throwing frame and the pcall
+ * frame, which sit in the same stack region the corruption
+ * already overwrote -- the buf itself now holds a slice of
+ * stack data (code addrs 0x00268F6B / 0x00269D80 and heap ptr
+ * 0x00F859A0, decoded from the deltas) -- so a broken link
+ * proves nothing about the slot, only that the chain is
+ * corrupt too. The walk is therefore kept as a diagnostic
+ * (its trace is logged on skip, below) and as one of two
+ * trust paths, not the only one. See the round-57 paragraph
+ * in the fallback header for the replacement proof. */
+static uint32_t s_lj_walk_trace[8];
+static int s_lj_walk_n;
+static int s_lj_walk_stop; /* 0=reached target, 1=target/start out of range, 2=link non-increasing, 3=link out of range, 4=step limit */
+static int recomp_lj_frame_live(const uint8_t *mem,
+                                uint32_t stack_lo, uint32_t stack_hi,
+                                uint32_t target_ebp)
+{
+    uint32_t ebp = g_ebp;
+    int n, k;
+    s_lj_walk_n = 0;
+    s_lj_walk_stop = 4;
+    for (k = 0; k < 8; k++)
+        s_lj_walk_trace[k] = 0;
+    if (target_ebp < stack_lo || target_ebp >= stack_hi) {
+        s_lj_walk_stop = 1;
+        return 0;
+    }
+    for (n = 0; n < 64; n++) {
+        if (s_lj_walk_n < 8)
+            s_lj_walk_trace[s_lj_walk_n++] = ebp;
+        if (ebp == target_ebp) {
+            s_lj_walk_stop = 0;
+            return 1;
+        }
+        if (ebp < stack_lo || ebp >= stack_hi) {
+            s_lj_walk_stop = 1;
+            return 0;
+        }
+        {
+            uint32_t next = *(const uint32_t *)(mem + ebp);
+            if (next <= ebp) {
+                s_lj_walk_stop = 2;
+                return 0;
+            }
+            if (next >= stack_hi) {
+                s_lj_walk_stop = 3;
+                return 0;
+            }
+            ebp = next;
+        }
+    }
+    return 0;
+}
+
+/* Round 57: is [ebp+4] a genuine luaD_pcall return site?
+ *
+ * A standard_frame prologue pushes the caller's ebp at [ebp]
+ * and leaves the return address the caller pushed at [ebp+4].
+ * luaD_pcall has exactly five direct call sites in the whole
+ * game (all RECOMP_ABI_CALL, no icall sites; enumerated from
+ * the generated code): 0x00268AD5 and 0x00268B46 (sub_00268B00's
+ * chunk loop) and 0x0026AFB2, 0x0026B096, 0x0026B121. If
+ * [slot.ebp+4] is one of them, the slot copy's frame is a
+ * genuine luaD_pcall frame whose return address is intact.
+ * That is the load-bearing check for the take-over: once
+ * longjmp lands, the setjmp-return path pops ebp and rets to
+ * [ebp+4]; the other frame cells ([ebp+8] L, [ebp-72] saved
+ * errorJmp, [ebp-4] status) can only misdirect the error
+ * handling, never wild-jump. Reads one cell, bounds-checked;
+ * returns the cell through *retaddr_out for the log. */
+static int recomp_lj_pcall_retaddr_ok(const uint8_t *mem,
+                                      uint32_t stack_lo, uint32_t stack_hi,
+                                      uint32_t ebp, uint32_t *retaddr_out)
+{
+    uint32_t ra;
+    *retaddr_out = 0;
+    if (ebp < stack_lo || ebp + 4u >= stack_hi)
+        return 0;
+    ra = *(const uint32_t *)(mem + ebp + 4);
+    *retaddr_out = ra;
+    return ra == 0x00268AD5u || ra == 0x00268B46u || ra == 0x0026AFB2u ||
+           ra == 0x0026B096u || ra == 0x0026B121u;
+}
+
+/* Round 50: fall back to the innermost live pcall slot when luaD_throw
+ * hands us a corrupt errorJmp.
+ *
+ * WHY (09:49 log, build 49, NO crash -- the round-49 halt works): the
+ * game halts at a Lua panic whose proximate cause is now proven from
+ * generated code + log. The game was building Lua's runtime error
+ * "attempt to %s a %s value" (format string at guest 0x0034B5B0,
+ * referenced from 0x00270911 inside sub_002708D0 = luaG_typeerror,
+ * which calls sub_002706B0 = luaO_pushfstring): the fragments
+ * "attempt to ", "concatenate", " a " were interned in that order
+ * (one per ~7.5 s repair beat), and the fourth fragment -- the type
+ * name, edi = MEM32(tag * 4 + 0x34B1A0) = luaT_typenames[tag] -- was
+ * unreadable ("lookup str unreadable (len 0)"). The typename table
+ * lives in the title image, so the table cannot be corrupt; the
+ * TAG of the value being concatenated is out of range. luaD_throw
+ * (sub_0026A530) then read L->errorJmp = 0x206E6920 -- the same
+ * deterministic garbage value as the 07:58 and 09:21 logs -- and
+ * the round-48 refusal sent it down the panic path to KeBugCheck,
+ * where the round-49 halt parked it. The halt is the right outcome
+ * for an uncaught panic, but on a real Xbox this error WOULD be
+ * caught: chunk loading/execution runs inside luaD_pcall
+ * (sub_0026A570), which arms a host setjmp slot for its lj buffer
+ * -- and that slot is still live, because the throw happens inside
+ * the pcall's protected call. Only L->errorJmp (a heap field) is
+ * corrupt; the pcall frame and its slot are intact.
+ *
+ * THE FIX: when the buf has no slot AND fails the round-48 garbage
+ * check, jump to the most recent live setjmp slot instead of
+ * refusing. That delivers the error to the pcall that should have
+ * caught it, exactly like a real Xbox. The slot's lj.status is
+ * written first: luaD_throw already wrote the error code to the
+ * CORRUPT errorJmp+0x44 (unmapped, dropped), so the real slot
+ * still holds the status luaD_pcall initialised (0 = success) --
+ * returning 0 would misreport the error as success. The code is
+ * recovered from g_edx, which luaD_throw's codegen holds
+ * untouched between the status write and this call (verified in
+ * recomp_0016.c:22946); out-of-range values default to LUA_ERRRUN
+ * (2). The guest regs are restored from the slot's setjmp-time
+ * copy (host TLS, corruption-proof), never from the guest buf.
+ *
+ * SAFETY: the fallback only runs for a garbage buf with no slot
+ * (the round-48 refusal case). It scans the slots newest-to-
+ * oldest (round 53) and takes the first one that is a live
+ * ancestor frame and agrees with its setjmp-time copy; it
+ * declines -- returning to the refusal/panic path, exactly as
+ * round 49 -- when: the buf is one of the game's own fixed
+ * global jmp_bufs (0x531D64 / 0x531DCC, the only other
+ * recomp_guest_longjmp call sites, recomp_0015.c), which must
+ * never be redirected into a Lua pcall; no slot is live; or no
+ * live slot's guest buf agrees with its setjmp-time copy
+ * (round-44 validation, 0x100 tolerance), meaning every frame
+ * was overwritten. Gated on the same RECOMP_LONGJMP_GUARD switch
+ * (default 1); =0 restores the round-48 behavior exactly.
+ *
+ * Round 53 (15:01 log, build 52, NO crash): the throw reached
+ * the fallback, but the most recent slot (buf 0x00F7F464)
+ * disagreed with its setjmp-time copy, so the fallback declined
+ * and the game fell to refusal + KeBugCheck halt. The decline
+ * line named only the bufs, not the deltas, so that log cannot
+ * prove whether the frame was really overwritten or the slot is
+ * stale -- but the list itself can hold stale entries: it is
+ * never pruned when a pcall returns normally, and re-arming an
+ * existing buf refreshes its copy in place without reordering,
+ * so the last list entry is the last DISTINCT buf armed, not
+ * necessarily the innermost live pcall. Trying only that one
+ * entry throws away every older live slot. The scan costs
+ * nothing in safety: each candidate must pass the same two
+ * gates the single-candidate code used. Each skipped candidate
+ * now logs its five deltas, so the next log discriminates a
+ * really overwritten frame (garbage deltas) from a stale slot
+ * (small/structured deltas).
+ *
+ * Round 56 (14:09 log, build 55, NO crash): the game passed the
+ * rehash (repairs only, zero [NEG1] lines -- round 55 untested,
+ * not refuted), reached luaD_throw at icall ~15091, and the
+ * fallback declined again -- same slot buf 0x00F7F464, same
+ * deltas (d_esp=-13719244 d_ebp=-13722941 d_ebx=+16275872
+ * d_edi=-3 d_esi=+0), (slots=1 live=1) -- then refusal +
+ * KeBugCheck halt. That one line REFUTES round 54's premise:
+ * with 256 slots the list holds exactly ONE entry, so no
+ * overflow ever evicted the live pcall's slot. The slot in the
+ * list IS the live pcall's slot, proven by elimination:
+ * (a) the throw is inside a luaD_pcall (chunk execution under
+ * sub_00268B00's loop pcall); (b) the setjmp site
+ * (recomp_0016.c:23017) unconditionally arms a slot on every
+ * luaD_pcall entry; (c) no removal path ran -- zero [LONGJMP]
+ * ok/corrupt lines means no successful longjmp ever trimmed
+ * the list, and slots=1 < 256 means no overflow; (d) so the
+ * live pcall's buf is in the list, and the list has one entry.
+ * The slot copy (host TLS, corruption-proof) is therefore the
+ * live pcall's setjmp-time state, and the GUEST BUFFER was
+ * overwritten after arming -- the same corruption that made
+ * L->errorJmp garbage. The other branch is refuted by
+ * arithmetic: in luaD_pcall esp = ebp-0x54 at arming and
+ * buf = ebp-68, so a valid buffer would force the slot copy to
+ * esp ~0x01C94B24 / ebp ~0x01C959E5 (gap 0xEC1, not 0x54, and
+ * outside every guest stack); instead the buffer now holds
+ * other stack data (code addrs 0x00269DA4/0x00268F6B, heap ptr
+ * 0x00F859A0). The agreement gate is therefore a false
+ * negative here: it demands a corruptible guest buffer agree
+ * with a corruption-proof copy, while the round-44 match path
+ * already treats disagreement as "buffer corrupt, use slot
+ * copy". THE FIX (pass 2, only when pass 1 declines): take a
+ * disagreeing live-ancestor slot when it is provably the live
+ * pcall's slot -- (i) cand == slot.ebp - 68, the luaD_pcall
+ * frame layout (recomp_0016.c:23017: buf = ebp-68), which
+ * proves the copy is a real pcall arming, and (ii) the
+ * ebp-chain walk from g_ebp reaches slot.ebp, which proves
+ * the pcall frame is a live ancestor. The take-over itself is
+ * unchanged (regs from the slot copy, never from the buffer).
+ * Gated on RECOMP_LONGJMP_TRUST_SLOT (default 1); =0 restores
+ * round-53 behavior exactly.
+ *
+ * Round 57 (16:13 log, build 56, NO crash): pass 2 was exercised
+ * and rejected on its first try -- trust skip structural=1
+ * chain=0, same slot buf 0x00F7F464, same deltas, (slots=1
+ * live=1), then refusal + KeBugCheck halt at icall 15093. The
+ * chain walk failed, but the chain is not independent evidence
+ * here: it reads the saved-ebp links between the throwing frame
+ * and the pcall frame, which sit in the same stack region the
+ * corruption already overwrote. Decoded from the deltas, the buf
+ * now holds a slice of stack data (code addrs 0x00268F6B /
+ * 0x00269D80, heap ptr 0x00F859A0) -- a stack slice was copied
+ * over the jmp_buf, and the same copy plausibly broke a chain
+ * link. A broken chain therefore cannot overturn the round-56
+ * elimination proof (slots=1: the slot IS the live pcall's).
+ * THE FIX: pass 2 now trusts on structural AND (chain OR
+ * frame-return-address). The return-address proof reads a
+ * single cell, [slot.ebp+4], and checks it against the five
+ * known luaD_pcall return sites (0x00268AD5, 0x00268B46,
+ * 0x0026AFB2, 0x0026B096, 0x0026B121 -- every direct call site
+ * in the game, no icalls); it is the load-bearing check for the
+ * take-over, because once longjmp lands the setjmp-return path
+ * rets to [ebp+4], while the other frame cells ([ebp+8] L,
+ * [ebp-72] saved errorJmp, [ebp-4] status) can only misdirect
+ * the error handling. The walk is kept as a logged diagnostic
+ * (its trace rides on the trust-skip line) so the next log
+ * still shows exactly where the chain breaks. Same switch,
+ * RECOMP_LONGJMP_TRUST_SLOT (default 1).
+ *
+ * Round 58 (22:12 log, build 57, NO crash): pass 2 rejected
+ * again -- trust skip structural=1 chain=0 retok=0
+ * retaddr=0x00F859A0 walk_n=1 walk_stop=2, same slot buf
+ * 0x00F7F464, same deltas, (slots=1 live=1), then refusal +
+ * KeBugCheck halt; the game thread froze at icall 15148 and
+ * only other threads advanced icall after the halt. Both
+ * round-56/57 proofs read guest stack cells (the saved-ebp
+ * chain, [ebp+4]) in the very region the corruption
+ * overwrote: [ebp+4] now holds the same heap pointer
+ * 0x00F859A0 decoded from the buf deltas, and the walk's
+ * first link is already non-increasing. No guest-memory
+ * check can prove this frame live -- that is what the
+ * corruption took. What remains is the round-56 elimination
+ * proof itself, which needs no guest memory: the throw is
+ * inside a luaD_pcall, the setjmp site arms a slot
+ * unconditionally on every luaD_pcall entry, no removal path
+ * ran, and the list holds exactly ONE entry -- so that entry
+ * IS the live pcall's slot. THE FIX: pass 2 also trusts on
+ * structural AND sole-slot (s_jmp_used == 1); with more than
+ * one slot the chain/retaddr proofs are still required, so a
+ * stale entry among many is never trusted on elimination
+ * alone. Correction to round 57's reasoning: [ebp+4] is NOT
+ * load-bearing in the recompiled code -- sub_0026A570's
+ * generated epilogue is "esp = ebp; POP32(esp, ebp);
+ * esp += 4; return", a native C return to the real caller;
+ * [ebp+4] is never read as a code address. The frame cells
+ * the epilogue DOES read are [ebp+8] (L), [ebp-72] (saved
+ * errorJmp), [ebp-4] (status -- written by the take-over),
+ * the esi pop cell and [ebp] (saved caller ebp); the
+ * trusting line now logs them all so the next log shows
+ * exactly what the epilogue consumed. Two take-over repairs
+ * ride along: g_esp is restored to the slot's setjmp-time
+ * esp (not esp-4 -- the generated setjmp site captures the
+ * slot BEFORE pushing the return address, so esp-4 left the
+ * epilogue's "esp += 8; POP32(esp, esi)" reading the pushed
+ * 0 argument instead of the saved esi), and the esi pop cell
+ * [ebp-0x4C] is rewritten from the slot copy before the
+ * longjmp. Same switch, RECOMP_LONGJMP_TRUST_SLOT
+ * (default 1); =0 restores round-53 behavior exactly.
+ *
+ * Takes the fallback (longjmps, never returns) or declines
+ * (returns normally). */
+static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
+                                                 uint32_t value)
+{
+    const uint8_t *mem = (const uint8_t *)g_memory_offset;
+    uint8_t *wmem = (uint8_t *)g_memory_offset;
+    const uint32_t stack_lo = XBOX_STACK_BASE;
+    const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
+    int i;
+    /* Round 54: how many slots the list held and how many
+     * candidates passed the live gate -- so the next log proves
+     * whether the list is full and whether the live pcall's
+     * slot is even present. */
+    int live_examined = 0;
+    uint32_t slot_buf, status;
+    uint32_t b_ebp, b_ebx, b_edi, b_esi, b_esp;
+    /* Round 56: pass 2 takes a disagreeing live slot whose frame
+     * is proven live (see below). trust_slot marks that the
+     * take-over restores from the slot copy despite the buffer
+     * disagreeing; t_* carry the deltas for its log line. */
+    int trust_slot = 0;
+    int t_chain = 0, t_retok = 0, t_sole = 0;
+    uint32_t t_f_m72 = 0, t_f_0 = 0, t_f_p4 = 0, t_f_p8 = 0;
+    int32_t t_esp = 0, t_ebp = 0, t_ebx = 0, t_edi = 0, t_esi = 0;
+
+    /* The game's own fixed global jmp_bufs (recomp_0015.c: sub_0023F580
+     * buf 0x531D64, sub_00245B40 / sub_00246480 buf 0x531DCC) are never
+     * Lua errorJmps; a missing slot there means "never armed", and the
+     * refusal/panic path is the correct old behavior. */
+    if (bad_buf == 0x531D64u || bad_buf == 0x531DCCu)
+        return;
+    if (s_jmp_used <= 0)
+        return;
+    /* Round 53: scan newest-to-oldest for the first slot that is a
+     * live ancestor frame AND agrees with its setjmp-time copy
+     * (see the header comment above). Trying only the last list
+     * entry throws away every older live slot when that entry is
+     * stale or its frame was overwritten. */
+    i = -1;
+    slot_buf = 0;
+    {
+        int j;
+        static volatile int s_lj_fb_skip_logged;
+        for (j = s_jmp_used - 1; j >= 0; j--) {
+            uint32_t cand = s_jmp[j].buf_va;
+            int32_t d_esp, d_ebp, d_ebx, d_edi, d_esi;
+            /* Live ancestor frame only; the two fixed global bufs
+             * (0x531D64/0x531DCC) and dead frames fail here,
+             * silently -- they are never Lua pcall slots. */
+            if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
+                continue;
+            live_examined++;
+            b_ebp = *(const uint32_t *)(mem + cand + 0x00);
+            b_ebx = *(const uint32_t *)(mem + cand + 0x04);
+            b_edi = *(const uint32_t *)(mem + cand + 0x08);
+            b_esi = *(const uint32_t *)(mem + cand + 0x0C);
+            b_esp = *(const uint32_t *)(mem + cand + 0x10) + 4;
+            d_esp = (int32_t)(b_esp - (s_jmp[j].esp - 4));
+            d_ebp = (int32_t)(b_ebp - s_jmp[j].ebp);
+            d_ebx = (int32_t)(b_ebx - s_jmp[j].ebx);
+            d_edi = (int32_t)(b_edi - s_jmp[j].edi);
+            d_esi = (int32_t)(b_esi - s_jmp[j].esi);
+            if (d_esp < -0x100 || d_esp > 0x100 ||
+                d_ebp < -0x100 || d_ebp > 0x100 ||
+                d_ebx < -0x100 || d_ebx > 0x100 ||
+                d_edi < -0x100 || d_edi > 0x100 ||
+                d_esi < -0x100 || d_esi > 0x100) {
+                /* Log the deltas: the round-52 decline line named
+                 * only the bufs, which cannot discriminate a really
+                 * overwritten frame from a stale slot. */
+                if (s_lj_fb_skip_logged < 5) {
+                    s_lj_fb_skip_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] fallback skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                        "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) (bad buf 0x%08X)\n",
+                        cand, d_esp, d_ebp, d_ebx, d_edi, d_esi, bad_buf);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    moh_lj_logf(
+                        "[LONGJMP] fallback skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                        "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) (bad buf 0x%08X)",
+                        cand, d_esp, d_ebp, d_ebx, d_edi, d_esi, bad_buf);
+#endif
+                }
+                continue;
+            }
+            i = j;
+            slot_buf = cand;
+            break;
+        }
+    }
+    /* Round 56, pass 2: pass 1 found no agreeing slot. Trust the
+     * slot copy for a disagreeing live-ancestor slot that is
+     * provably the live pcall's slot (see the header comment):
+     * the buf must be the luaD_pcall frame's buf (cand ==
+     * slot.ebp - 68) and the pcall frame must be a live ancestor
+     * (its ebp reachable on the saved-ebp chain from g_ebp).
+     * The buffer is corruptible guest memory; the copy is in
+     * host TLS. Gated on RECOMP_LONGJMP_TRUST_SLOT (default 1);
+     * =0 restores round-53 behavior exactly. Pass 1 is unchanged
+     * and still wins whenever any slot agrees. */
+    if (i < 0) {
+        const char *trust = getenv("RECOMP_LONGJMP_TRUST_SLOT");
+        if (!trust || atoi(trust) != 0) {
+            int j;
+            static volatile int s_lj_fb_trust_skip_logged;
+            for (j = s_jmp_used - 1; j >= 0; j--) {
+                uint32_t cand = s_jmp[j].buf_va;
+                int32_t d_esp, d_ebp, d_ebx, d_edi, d_esi;
+                int structural, chain, retok, sole;
+                uint32_t retaddr = 0;
+                if (cand < stack_lo || cand >= stack_hi || cand <= g_esp)
+                    continue;
+                b_ebp = *(const uint32_t *)(mem + cand + 0x00);
+                b_ebx = *(const uint32_t *)(mem + cand + 0x04);
+                b_edi = *(const uint32_t *)(mem + cand + 0x08);
+                b_esi = *(const uint32_t *)(mem + cand + 0x0C);
+                b_esp = *(const uint32_t *)(mem + cand + 0x10) + 4;
+                d_esp = (int32_t)(b_esp - (s_jmp[j].esp - 4));
+                d_ebp = (int32_t)(b_ebp - s_jmp[j].ebp);
+                d_ebx = (int32_t)(b_ebx - s_jmp[j].ebx);
+                d_edi = (int32_t)(b_edi - s_jmp[j].edi);
+                d_esi = (int32_t)(b_esi - s_jmp[j].esi);
+                if (d_esp >= -0x100 && d_esp <= 0x100 &&
+                    d_ebp >= -0x100 && d_ebp <= 0x100 &&
+                    d_ebx >= -0x100 && d_ebx <= 0x100 &&
+                    d_edi >= -0x100 && d_edi <= 0x100 &&
+                    d_esi >= -0x100 && d_esi <= 0x100)
+                    continue;   /* agreed: pass 1 would have taken it */
+                /* luaD_pcall frame layout: buf = ebp - 68. */
+                structural = (cand + 68u == s_jmp[j].ebp);
+                chain = structural &&
+                    recomp_lj_frame_live(mem, stack_lo, stack_hi,
+                                         s_jmp[j].ebp);
+                /* Round 57: the chain walk failed on its first
+                 * exercise (structural=1 chain=0) because it walks
+                 * the corrupt stack region. Trust also when the
+                 * frame's return address is a genuine luaD_pcall
+                 * return site (single cell, see
+                 * recomp_lj_pcall_retaddr_ok) -- either proof
+                 * suffices, and both are logged. */
+                retok = structural &&
+                    recomp_lj_pcall_retaddr_ok(mem, stack_lo, stack_hi,
+                                               s_jmp[j].ebp, &retaddr);
+                /* Round 58: both proofs above read guest stack
+                 * cells in the region the corruption overwrote
+                 * (build 57: retaddr=0x00F859A0, walk broken at
+                 * step 1), so neither can ever pass here. When
+                 * the list holds exactly one slot, the round-56
+                 * elimination proof identifies it as the live
+                 * pcall's slot without reading guest memory at
+                 * all. With more than one slot, chain/retaddr
+                 * are still required. */
+                sole = structural && s_jmp_used == 1;
+                if (!chain && !retok && !sole) {
+                    if (s_lj_fb_trust_skip_logged < 5) {
+                        s_lj_fb_trust_skip_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                            "(structural=%d chain=%d retok=%d sole=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)\n",
+                            cand, structural, chain, retok, sole, retaddr, s_lj_walk_n, s_lj_walk_stop,
+                            s_lj_walk_trace[0], s_lj_walk_trace[1], s_lj_walk_trace[2], s_lj_walk_trace[3], bad_buf);
+                        fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] trust skip: slot buf 0x%08X disagrees with setjmp-time copy "
+                            "(structural=%d chain=%d retok=%d sole=%d retaddr=0x%08X walk_n=%d walk_stop=%d walk=0x%08X,0x%08X,0x%08X,0x%08X) (bad buf 0x%08X)",
+                            cand, structural, chain, retok, sole, retaddr, s_lj_walk_n, s_lj_walk_stop,
+                            s_lj_walk_trace[0], s_lj_walk_trace[1], s_lj_walk_trace[2], s_lj_walk_trace[3], bad_buf);
+#endif
+                    }
+                    continue;
+                }
+                i = j;
+                slot_buf = cand;
+                trust_slot = 1;
+                t_esp = d_esp; t_ebp = d_ebp; t_ebx = d_ebx;
+                t_edi = d_edi; t_esi = d_esi;
+                t_chain = chain; t_retok = retok; t_sole = sole;
+                break;
+            }
+        }
+    }
+    if (i < 0) {
+        static volatile int s_lj_fb_none_logged;
+        if (s_lj_fb_none_logged < 5) {
+            s_lj_fb_none_logged++;
+            fprintf(stderr,
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X) (slots=%d live=%d)\n",
+                bad_buf, s_jmp_used, live_examined);
+            fflush(stderr);
+#ifdef __ANDROID__
+            moh_lj_logf(
+                "[LONGJMP] fallback declined: no live slot agreed with setjmp-time copy (bad buf 0x%08X) (slots=%d live=%d)",
+                bad_buf, s_jmp_used, live_examined);
+#endif
+        }
+        return;
+    }
+
+    /* luaD_throw's status write went to the corrupt errorJmp+0x44 and
+     * was dropped; the real slot still holds the status luaD_pcall
+     * initialised (0). Write the error code the throw was carrying
+     * (g_edx at the longjmp call; Lua 5.0 codes 2..5, default
+     * LUA_ERRRUN) into the slot's lj.status (lj+0x44 = buf+0x40), so
+     * luaD_pcall returns the error instead of misreporting success. */
+    status = g_edx;
+    if (status < 2 || status > 5)
+        status = 2;
+    /* Round 58: snapshot the frame cells sub_0026A570's
+     * generated epilogue will read ([ebp-72] saved errorJmp,
+     * [ebp] saved caller ebp, [ebp+4] return address -- never
+     * read as code by the recompiled epilogue, [ebp+8] L) so
+     * the trusting line shows exactly what it consumed.
+     * Bounds-checked; 0 when out of the stack range. */
+    {
+        uint32_t f_ebp = s_jmp[i].ebp;
+        if (f_ebp >= stack_lo + 72u && f_ebp + 12u < stack_hi) {
+            t_f_m72 = *(const uint32_t *)(mem + f_ebp - 72);
+            t_f_0   = *(const uint32_t *)(mem + f_ebp);
+            t_f_p4  = *(const uint32_t *)(mem + f_ebp + 4);
+            t_f_p8  = *(const uint32_t *)(mem + f_ebp + 8);
+        }
+        /* Round 58: rewrite the esi pop cell [ebp-0x4C] from
+         * the slot copy. The epilogue's POP32(esp, esi) reads
+         * it after "esp += 8" from the restored esp; the cell
+         * sits in the corrupt stack region, the copy does not. */
+        if (trust_slot && f_ebp >= stack_lo + 0x4Cu && f_ebp < stack_hi)
+            *(uint32_t *)(wmem + f_ebp - 0x4C) = s_jmp[i].esi;
+        /* Round 64: rewrite the pcall frame cells from the
+         * arming-time snapshot (see recomp_jmp_snapshot_frame).
+         * Build 63 resumed the pcall with [ebp+8] (L) =
+         * 0xFFFFD8EF and [ebp] = [ebp+4] = [ebp-72] =
+         * 0x00F94700, so the epilogue dropped the L->errorJmp
+         * restore and popped a garbage ebp; the game then died
+         * in KeBugCheck(0) one error-message later. Only cells
+         * that differ are written, and the repair is logged with
+         * the before/after L and saved errorJmp so the next log
+         * proves what the epilogue consumed. Gated on
+         * RECOMP_LONGJMP_FRAME_REPAIR (default 1); =0 restores
+         * round-63 behavior exactly. */
+        {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
+            if ((!repair || atoi(repair) != 0) && s_jmp[i].frame_ok &&
+                f_ebp >= stack_lo + 72u && f_ebp + 20u < stack_hi) {
+                uint32_t *cells[6];
+                uint32_t snap[6];
+                int k, fixed = 0;
+                cells[0] = (uint32_t *)(wmem + f_ebp - 72);
+                cells[1] = (uint32_t *)(wmem + f_ebp);
+                cells[2] = (uint32_t *)(wmem + f_ebp + 4);
+                cells[3] = (uint32_t *)(wmem + f_ebp + 8);
+                cells[4] = (uint32_t *)(wmem + f_ebp + 12);
+                cells[5] = (uint32_t *)(wmem + f_ebp + 16);
+                snap[0] = s_jmp[i].f_m72; snap[1] = s_jmp[i].f_0;
+                snap[2] = s_jmp[i].f_p4;  snap[3] = s_jmp[i].f_p8;
+                snap[4] = s_jmp[i].f_p12; snap[5] = s_jmp[i].f_p16;
+                for (k = 0; k < 6; k++)
+                    if (*cells[k] != snap[k]) {
+                        *cells[k] = snap[k];
+                        fixed++;
+                    }
+                if (fixed) {
+                    static volatile int s_lj_frame_repair_logged;
+                    if (s_lj_frame_repair_logged < 5) {
+                        s_lj_frame_repair_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] frame repair: %d pcall frame cell(s) restored from arming snapshot "
+                            "(L 0x%08X->0x%08X savedErrorJmp 0x%08X->0x%08X ret 0x%08X->0x%08X)\\n",
+                            fixed, t_f_p8, snap[3], t_f_m72, snap[0],
+                            t_f_p4, snap[2]);
+                        fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] frame repair: %d pcall frame cell(s) restored from arming snapshot "
+                            "(L 0x%08X->0x%08X savedErrorJmp 0x%08X->0x%08X ret 0x%08X->0x%08X)",
+                            fixed, t_f_p8, snap[3], t_f_m72, snap[0],
+                            t_f_p4, snap[2]);
+#endif
+                    }
+                }
+            }
+        }
+    }
+    *(uint32_t *)(wmem + slot_buf + 0x40) = status;
+
+    /* Restore the setjmp-time registers from the slot copy.
+     * Round 58: g_esp is the slot's setjmp-time esp itself,
+     * not esp-4. The generated setjmp site captures the slot
+     * BEFORE pushing the return address (esp = ebp-0x54, args
+     * already pushed), and the epilogue cleans up with
+     * "esp += 8; POP32(esp, esi)"; esp-4 would land the pop
+     * on the pushed 0 argument instead of the saved esi. */
+    g_ebx = s_jmp[i].ebx;
+    g_edi = s_jmp[i].edi;
+    g_esi = s_jmp[i].esi;
+    g_esp = s_jmp[i].esp;
+    g_seh_ebp = s_jmp[i].ebp;
+    g_ebp     = g_seh_ebp;
+
+    {
+        static volatile int s_lj_fb_logged;
+        if (s_lj_fb_logged < 5) {
+            s_lj_fb_logged++;
+            if (trust_slot) {
+                fprintf(stderr,
+                    "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d sole=%d frame=[ebp-72]=0x%08X [ebp]=0x%08X [ebp+4]=0x%08X [ebp+8]=0x%08X)\n",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok, t_sole, t_f_m72, t_f_0, t_f_p4, t_f_p8);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] garbage buf 0x%08X -- live pcall slot buf 0x%08X buffer disagrees "
+                    "(d_esp=%+d d_ebp=%+d d_ebx=%+d d_edi=%+d d_esi=%+d) -- trusting slot copy (status=%u chain=%d retok=%d sole=%d frame=[ebp-72]=0x%08X [ebp]=0x%08X [ebp+4]=0x%08X [ebp+8]=0x%08X)",
+                    bad_buf, slot_buf, t_esp, t_ebp, t_ebx, t_edi, t_esi, status, t_chain, t_retok, t_sole, t_f_m72, t_f_0, t_f_p4, t_f_p8);
+#endif
+            } else {
+                fprintf(stderr,
+                    "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)\n",
+                    bad_buf, slot_buf, status);
+                fflush(stderr);
+#ifdef __ANDROID__
+                moh_lj_logf(
+                    "[LONGJMP] garbage buf 0x%08X -- falling back to live pcall slot buf 0x%08X (status=%u)",
+                    bad_buf, slot_buf, status);
+#endif
+            }
+        }
+    }
+
+    s_jmp_used = i + 1;   /* the inner buffers died with their frames */
+    longjmp(s_jmp[i].native, value ? (int)value : 1);
 }
 
 int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
@@ -2068,19 +3217,311 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         /* The callee-saved registers and the stack, exactly as the CRT's
          * longjmp restores them: esp is the setjmp-time esp plus the return
          * address that setjmp's own ret would have popped. */
-        g_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
-        g_edi = *(const uint32_t *)(mem + buf_va + 0x08);
-        g_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
-        g_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
+        uint32_t b_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
+        uint32_t b_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
+        uint32_t b_edi = *(const uint32_t *)(mem + buf_va + 0x08);
+        uint32_t b_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
+        uint32_t b_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
 
-        /* ebp is a C local in every translated function, and a local modified
-         * after setjmp is indeterminate once longjmp lands. Hand the resumed
-         * frame its saved value back through the globals it already reads. */
-        g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
-        g_ebp     = g_seh_ebp;
+        /* Round 44: validate the buffer against the setjmp-time slot
+         * copy and repair a corrupt one.
+         *
+         * WHY (21:45 log, build 43, NO crash): the render thread's
+         * guest esp JUMPED 0x00F7F34C -> 0x6E6173F9 between t=+263 s
+         * and t=+265 s -- a discontinuity, not a descent -- exactly
+         * when the game left free() (1B9FC5 cut) and entered the Lua
+         * chunk loader. It then descended ~0x90 per 26E380 repair
+         * firing (one loader-recursion level each) to 0x6E6150B9 at
+         * the depth-64 guard trips (t=+770 s), and later to
+         * 0x6D203DB1 in the post-trip icall spin. The recursion
+         * guard (round 43) tripped correctly and prevented the
+         * round-42 SIGSEGV, but the game never recovered: after
+         * the trips it fell into RtlUnwind (ord 312, caller
+         * 0x002C0184) and then a ~800k/s spin of REJECTED icalls
+         * to 0x00F80090 / 0x00000000, game_frames=3 to the end
+         * (t=+2056 s). A corrupt esp makes every return/unwind
+         * land in garbage, so capping the depth could not help.
+         *
+         * The ONLY runtime path that loads esp from guest memory
+         * is this function (buf+0x10); every other g_esp writer
+         * sets a stack top or adjusts by bytes. And the loader is
+         * exactly where Lua throws: sub_0026A530 is luaD_throw
+         * (reads L->errorJmp at L+0x50, longjmps to errorJmp+4)
+         * and sub_0026A570 is luaD_pcall (installs the error jmp
+         * at ebp-72, setjmps a buffer at ebp-68, then indirect-
+         * calls the protected function through [ebp+0xC]). The
+         * jmp_buf lives in guest memory (on the stack / in the
+         * lua_State), so the same heap corruption that re-forms
+         * the 0x00F8007E string-table cycle can overwrite its
+         * saved esp -- and a longjmp then resumes the game on a
+         * garbage stack. The buf's saved esp in this log would
+         * have been 0x6E6173F5 (restored esp 0x6E6173F9).
+         *
+         * THE CHECK: the buffer's esp must equal the slot's
+         * setjmp-time esp minus 4 (the two pushes between arming
+         * and the CRT setjmp writing the buffer); the other regs
+         * must be identical (PUSH/CALL touch none of them).
+         * Tolerance 0x100 covers any off-by-a-push in that
+         * arithmetic; the observed corruption differs by
+         * ~0x6E69xxxx. On mismatch, restore ALL FIVE regs from
+         * the slot (the true setjmp-time state) and log it.
+         * On an intact buffer this is byte-identical to the old
+         * code. Gated on RECOMP_LONGJMP_GUARD (default 1); =0
+         * restores the old behavior exactly. */
+        int use_slot = 0;
+        {
+            const char *guard = getenv("RECOMP_LONGJMP_GUARD");
+            if (!guard || atoi(guard) != 0) {
+                int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
+                int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
+                int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
+                int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
+                int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
+                static volatile int s_lj_logged;
+                static volatile int s_lj_bad_logged;
+                if ((d_esp < -0x100 || d_esp > 0x100 ||
+                     d_ebp < -0x100 || d_ebp > 0x100 ||
+                     d_ebx < -0x100 || d_ebx > 0x100 ||
+                     d_edi < -0x100 || d_edi > 0x100 ||
+                     d_esi < -0x100 || d_esi > 0x100)) {
+                    use_slot = 1;
+                    if (s_lj_bad_logged < 40) {
+                        s_lj_bad_logged++;
+                        fprintf(stderr,
+                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
+                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs\n",
+                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
+                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
+                            s_jmp[i].edi, s_jmp[i].esi);
+                        fflush(stderr);
+#ifdef __ANDROID__
+                        moh_lj_logf(
+                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
+                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs",
+                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
+                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
+                            s_jmp[i].edi, s_jmp[i].esi);
+#endif
+                    }
+                } else if (s_lj_logged < 5) {
+                    s_lj_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
+                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    moh_lj_logf(
+                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X",
+                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
+#endif
+                }
+            }
+        }
+        /* Round 69: the direct slot path needs the same pcall
+         * frame repair the round-64 fallback does. The 22:54 log
+         * (build 68) proves the round-68 L+errorJmp repair worked
+         * (throw #2 repaired, no panic, no KeBugCheck) but the
+         * longjmp then matched the slot directly, so neither the
+         * frame-cell repair nor the esi pop-cell rewrite ran, and
+         * use_slot restored g_esp = slot.esp - 4. Generated code
+         * proves that is 4 too low: the setjmp site captures the
+         * slot with the args pushed (slot.esp = ebp-0x54), the
+         * guest setjmp (sub_002C1510) stores buf+0x10 = esp after
+         * the pushed return address (slot.esp - 4), and the intact
+         * path above resumes at buf+0x10 + 4 = slot.esp -- exactly
+         * what the round-58 fallback restores. At slot.esp - 4 the
+         * pcall epilogue's "esp += 8; POP esi" reads [ebp-0x50]
+         * instead of the saved-esi cell [ebp-0x4C]: build 68
+         * popped esi = 0x00F94820 (the garbage L of throw #2 --
+         * this same off-by-4 after throw #1 is what handed the
+         * caller that garbage), then POP ebp consumed the corrupt
+         * [ebp] cell and the caller wild-jumped (host PC/LR =
+         * 0xF7FF4000000000, guest esp = ebp+8). Fix: restore
+         * g_esp = slot.esp, rewrite the esi pop cell and the six
+         * frame cells from the arming snapshot, mirroring the
+         * fallback. Gated on RECOMP_LONGJMP_FRAME_REPAIR
+         * (default 1); =0 restores round-68 behavior exactly,
+         * including the esp - 4. */
+        {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
+            if ((!repair || atoi(repair) != 0) && s_jmp[i].frame_ok) {
+                uint8_t *wmem = (uint8_t *)g_memory_offset;
+                uint32_t f_ebp = s_jmp[i].ebp;
+                if (f_ebp >= XBOX_STACK_BASE + 72u &&
+                    f_ebp + 20u < XBOX_STACK_BASE + XBOX_STACK_SIZE) {
+                    uint32_t *cells[6];
+                    uint32_t snap[6];
+                    int k, fixed = 0;
+                    cells[0] = (uint32_t *)(wmem + f_ebp - 72);
+                    cells[1] = (uint32_t *)(wmem + f_ebp);
+                    cells[2] = (uint32_t *)(wmem + f_ebp + 4);
+                    cells[3] = (uint32_t *)(wmem + f_ebp + 8);
+                    cells[4] = (uint32_t *)(wmem + f_ebp + 12);
+                    cells[5] = (uint32_t *)(wmem + f_ebp + 16);
+                    snap[0] = s_jmp[i].f_m72; snap[1] = s_jmp[i].f_0;
+                    snap[2] = s_jmp[i].f_p4;  snap[3] = s_jmp[i].f_p8;
+                    snap[4] = s_jmp[i].f_p12; snap[5] = s_jmp[i].f_p16;
+                    for (k = 0; k < 6; k++)
+                        if (*cells[k] != snap[k]) {
+                            *cells[k] = snap[k];
+                            fixed++;
+                        }
+                    if (*(uint32_t *)(wmem + f_ebp - 0x4C) !=
+                        s_jmp[i].esi) {
+                        *(uint32_t *)(wmem + f_ebp - 0x4C) =
+                            s_jmp[i].esi;
+                        fixed++;
+                    }
+                    if (fixed) {
+                        static volatile int s_lj_direct_repair_logged;
+                        if (s_lj_direct_repair_logged < 5) {
+                            s_lj_direct_repair_logged++;
+                            fprintf(stderr,
+                                "[LONGJMP] direct frame repair: %d pcall frame cell(s) restored from arming snapshot (buf 0x%08X L=0x%08X esi=0x%08X)\n",
+                                fixed, buf_va, snap[3], s_jmp[i].esi);
+                            fflush(stderr);
+#ifdef __ANDROID__
+                            moh_lj_logf(
+                                "[LONGJMP] direct frame repair: %d pcall frame cell(s) restored from arming snapshot (buf 0x%08X L=0x%08X esi=0x%08X)",
+                                fixed, buf_va, snap[3], s_jmp[i].esi);
+#endif
+                        }
+                    }
+                }
+            }
+        }
+        if (use_slot) {
+            const char *repair = getenv("RECOMP_LONGJMP_FRAME_REPAIR");
+            g_ebx = s_jmp[i].ebx;
+            g_edi = s_jmp[i].edi;
+            g_esi = s_jmp[i].esi;
+            g_esp = (!repair || atoi(repair) != 0)
+                        ? s_jmp[i].esp
+                        : s_jmp[i].esp - 4;
+            g_seh_ebp = s_jmp[i].ebp;
+            g_ebp     = g_seh_ebp;
+        } else {
+            g_ebx = b_ebx;
+            g_edi = b_edi;
+            g_esi = b_esi;
+            g_esp = b_esp;
+
+            /* ebp is a C local in every translated function, and a local modified
+             * after setjmp is indeterminate once longjmp lands. Hand the resumed
+             * frame its saved value back through the globals it already reads. */
+            g_seh_ebp = b_ebp;
+            g_ebp     = g_seh_ebp;
+        }
 
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
         longjmp(s_jmp[i].native, value ? (int)value : 1);
+    }
+    /* Round 48: validate the no-slot fallback before handing the buf
+     * to the game's own longjmp. Returning 0 below makes the generated
+     * code call sub_002C1494, which restores esp/ebp/ebx/esi/edi from
+     * the buf and jumps to its saved return address -- with NO check
+     * that the buf is real.
+     *
+     * WHY (07:58 log, build 47, SIGSEGV): the last line before FATAL
+     * is "[LONGJMP] no slot for buf 0x00006004 value=1". The game had
+     * just called KeBugCheck(0) from luaD_throw's panic path (errorJmp
+     * == NULL, sub_002BE3A7 finalizers -> KeBugCheck, esi=0) with the
+     * heap fully corrupt (all 128 CRT bins) and guest esp collapsed to
+     * 0x28; the bridge returns 0, so the game thrashed on. A second
+     * unvalidated longjmp (buf 0x00006004 -- a garbage pointer, and an
+     * earlier one at buf 0x206E6924, ASCII "$in ") handed the game's
+     * longjmp a buf whose saved esp/eip are garbage; sub_002C1494 then
+     * reads the SEH record at buf+0x18, calls RtlUnwind, checks the
+     * "VC20" magic at buf+0x20 and indirect-calls through
+     * MEM32(buf+0x24) -- wild execution that ended ~2000 icalls later
+     * in a host stack overflow (SIGSEGV, SEGV_ACCERR, fault on the
+     * render thread's stack guard page, sp ~1 MB below its normal top;
+     * crash stack shows an icall to a non-code target).
+     *
+     * THE CHECK (same switch as round 44, RECOMP_LONGJMP_GUARD,
+     * default 1; =0 restores the old behavior exactly): a legitimate
+     * buf for these call sites is a luaD_pcall error-jmp buffer, which
+     * lives on the guest stack -- so buf_va itself must be inside the
+     * main guest stack [XBOX_STACK_BASE, XBOX_STACK_BASE +
+     * XBOX_STACK_SIZE). Only then is the buf read at all (a buf
+     * outside mapped memory must never be dereferenced here). The
+     * buf's saved esp (buf+0x10) must be in the same stack range and
+     * its saved return address (buf+0x14) inside the title image
+     * [g_xbox_image_lo, g_xbox_image_hi). On failure the longjmp is
+     * REFUSED: return 1 ("handled") so the generated code skips
+     * sub_002C1494 and luaD_throw falls through to its panic path --
+     * the game's own "no handler" route, which ends in KeBugCheck
+     * instead of a wild jump. On success the old fallback runs, now
+     * with a validated buf. A legitimate buf armed on a worker thread
+     * would be refused and logged; Lua runs on the main thread, and
+     * the refusal line names the buf so the next log discriminates. */
+    {
+        const char *guard = getenv("RECOMP_LONGJMP_GUARD");
+        if (!guard || atoi(guard) != 0) {
+            const uint32_t stack_lo = XBOX_STACK_BASE;
+            const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
+            uint32_t b_esp = 0, b_eip = 0;
+            int readable = (buf_va >= stack_lo && buf_va < stack_hi);
+            int ok = 0;
+            if (readable) {
+                b_esp = *(const uint32_t *)(mem + buf_va + 0x10);
+                b_eip = *(const uint32_t *)(mem + buf_va + 0x14);
+                ok = (b_esp >= stack_lo && b_esp < stack_hi &&
+                      (g_xbox_image_hi == 0 ||
+                       (b_eip >= g_xbox_image_lo && b_eip < g_xbox_image_hi)));
+            }
+            if (!ok) {
+                /* Round 50: before refusing, try the innermost live
+                 * pcall slot -- the error this throw carries should
+                 * have been caught there (see
+                 * recomp_longjmp_fallback_to_live_slot). It longjmps
+                 * on success and never returns; on decline we fall
+                 * through to the round-48 refusal below. */
+                recomp_longjmp_fallback_to_live_slot(buf_va, value);
+                static volatile int s_lj_refuse_logged;
+                if (s_lj_refuse_logged < 5) {
+                    s_lj_refuse_logged++;
+                    fprintf(stderr,
+                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp\n",
+                        buf_va, value, readable, b_esp, b_eip);
+                    fflush(stderr);
+#ifdef __ANDROID__
+                    moh_lj_logf(
+                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp",
+                        buf_va, value, readable, b_esp, b_eip);
+#endif
+                }
+                return 1;
+            }
+        }
+    }
+    /* Round 45: the silent bypass. The generated code calls the
+     * game's own longjmp (sub_002C1494) when this function
+     * returns 0, and that path restores esp from buf+0x10 with
+     * NO validation and NO log line -- which is exactly what
+     * the 22:30 log shows: zero [LONGJMP] lines, yet the thread
+     * ends stuck in RtlUnwind via sub_002C1494 -> sub_002C016C.
+     * Log the fallback (capped) so the next log proves whether
+     * the longjmp that corrupts esp arrives with an unarmed
+     * buf. Round 48 validates the buf above (stack range + saved
+     * esp/eip) before reaching this fallback, so the guest longjmp
+     * below only runs on a validated buf while RECOMP_LONGJMP_GUARD
+     * is on; with the guard off (=0) the old unvalidated behavior
+     * returns exactly. */
+    {
+        static volatile int s_lj_noslot_logged;
+        if (s_lj_noslot_logged < 5) {
+            s_lj_noslot_logged++;
+            fprintf(stderr,
+                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
+                buf_va, value);
+            fflush(stderr);
+#ifdef __ANDROID__
+            moh_lj_logf(
+                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)",
+                buf_va, value);
+#endif
+        }
     }
     return 0;
 }
@@ -3165,6 +4606,10 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
         memcpy(XBOX_VA(XBOX_BASE_ADDRESS), xbe, header_size);
         fprintf(stderr, "  XBE header: %u bytes at %p (Xbox VA 0x%08X)\n",
                 header_size, XBOX_VA(XBOX_BASE_ADDRESS), XBOX_BASE_ADDRESS);
+        /* The utility drive's cluster size lives in the init flags; the
+         * file layer reports it for the cache partitions. */
+        if (xbe_size >= 0x128)
+            xbox_file_set_init_flags(*(const DWORD *)(xbe + 0x0124));
     }
 
     /*
@@ -4196,7 +5641,9 @@ static int g_heap_alloc_count = 0;
  * in bump order, so index order is address order and coalescing is a
  * neighbour check. */
 #define XBOX_HEAP_MAX_BLOCKS 65536
-static struct { uint32_t addr; uint32_t size; uint8_t free; }
+/* `named`: MmGetPhysicalAddress was given an address inside this live block
+ * (xbox_PhysNoteRamName); cleared whenever the block is handed out or freed. */
+static struct { uint32_t addr; uint32_t size; uint8_t free; uint8_t named; }
     g_heap_blocks[XBOX_HEAP_MAX_BLOCKS];
 static int g_heap_block_count = 0;
 
@@ -4233,37 +5680,54 @@ static int heap_insert_free(int at, uint32_t addr, uint32_t size)
     }
     g_heap_blocks[at].addr = addr;
     g_heap_blocks[at].size = size;
-    g_heap_blocks[at].free = 1;
+    g_heap_blocks[at].free = 1; g_heap_blocks[at].named = 0;
+    /* The empty slots after a reused one kept addresses from inside the block
+     * that was carved, which can be below `addr` now. Left there they break
+     * the address order heap_block_at searches by: DOAX's replayed movie ring
+     * sat at the front of such a block, lookups in its second half found the
+     * free remainder (not named), and the APU read those pages from the
+     * window instead of the RAM the title wrote. */
+    for (int j = at + 1; j < g_heap_block_count && g_heap_blocks[j].size == 0 &&
+                         g_heap_blocks[j].addr < addr; j++)
+        g_heap_blocks[j].addr = addr;
     return 1;
 }
 
-/* Take exactly `size` bytes, aligned, out of the first free block that has room
- * for them; what is left in front of and behind the piece stays free. Returns 0
- * when no free block fits. Caller holds g_heap_lock. */
+/* Take exactly `size` bytes, aligned, out of free block `i`; what is left in
+ * front of and behind the piece stays free. Returns 0 when the block has no
+ * room for them. Caller holds g_heap_lock. */
+static uint32_t heap_carve_block(int i, uint32_t size, uint32_t alignment)
+{
+    uint32_t a, start, end, front, back;
+    if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
+        return 0;
+    a = g_heap_blocks[i].addr;
+    start = (a + alignment - 1) & ~(alignment - 1);
+    end = a + g_heap_blocks[i].size;
+    if (start + size > end || start + size < start)
+        return 0;   /* not enough room once aligned */
+    front = start - a;
+    back = end - (start + size);
+    if (front && !heap_insert_free(i, a, front))
+        return 0;   /* table full: leave this block alone */
+    if (front)
+        i++;        /* the taken piece moved up one slot */
+    g_heap_blocks[i].addr = start;
+    g_heap_blocks[i].size = size;
+    g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
+    if (back && !heap_insert_free(i + 1, start + size, back))
+        g_heap_blocks[i].size += back;   /* table full: keep it attached */
+    memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
+    return start;
+}
+
+/* The same, out of the first free block that has room. */
 static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 {
     for (int i = 0; i < g_heap_block_count; i++) {
-        uint32_t a, start, end, front, back;
-        if (!g_heap_blocks[i].free || g_heap_blocks[i].size < size)
-            continue;
-        a = g_heap_blocks[i].addr;
-        start = (a + alignment - 1) & ~(alignment - 1);
-        end = a + g_heap_blocks[i].size;
-        if (start + size > end || start + size < start)
-            continue;   /* not enough room once aligned */
-        front = start - a;
-        back = end - (start + size);
-        if (front && !heap_insert_free(i, a, front))
-            continue;   /* table full: leave this block alone */
-        if (front)
-            i++;        /* the taken piece moved up one slot */
-        g_heap_blocks[i].addr = start;
-        g_heap_blocks[i].size = size;
-        g_heap_blocks[i].free = 0;
-        if (back && !heap_insert_free(i + 1, start + size, back))
-            g_heap_blocks[i].size += back;   /* table full: keep it attached */
-        memset((void *)((uintptr_t)start + g_memory_offset), 0, size);
-        return start;
+        uint32_t r = heap_carve_block(i, size, alignment);
+        if (r)
+            return r;
     }
     return 0;
 }
@@ -4279,9 +5743,19 @@ static uint32_t heap_carve_free(uint32_t size, uint32_t alignment)
 uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
 
 #define XBOX_THREAD_STACK_SIZE  (512 * 1024)
-#define XBOX_MAX_THREAD_STACKS  8
+/* Live workers at once. The console has no such limit, only memory; this one
+ * catches runaway thread creation, and a title past it stops with a message
+ * (kernel_bridge.c). Eight was too few for an engine with a pool of I/O and
+ * streaming workers (ten alive at boot). */
+#define XBOX_MAX_THREAD_STACKS  32
 
 static int g_thread_stacks_used = 0;
+
+void xbox_ThreadStackCounts(int *live, int *cap)
+{
+    *live = g_thread_stacks_used;
+    *cap = XBOX_MAX_THREAD_STACKS;
+}
 
 /* A TIB and TLS block for a newly spawned guest thread.
  *
@@ -4318,7 +5792,7 @@ uint32_t xbox_AllocThreadTib(void)
     thread_data = block + total;
 
     /* The TIB itself, copied so stack bounds and the fields the title filled
-     * in are inherited, then the two that must not be. */
+     * in are inherited, then the three that must not be. */
     memcpy(TIB_VA(tib), TIB_VA(XBOX_TIB_MAIN), tib_size);
     memcpy(TIB_VA(block), TIB_VA(g_tls_template_va), total);
     memset(TIB_VA(thread_data), 0, g_tls_thread_size);
@@ -4326,6 +5800,10 @@ uint32_t xbox_AllocThreadTib(void)
     *(uint32_t *)TIB_VA(tib + 0x00) = 0xFFFFFFFFu;   /* own SEH chain    */
     *(uint32_t *)TIB_VA(block)      = thread_data;   /* slot 0           */
     *(uint32_t *)TIB_VA(tib + 0x04) = block + total; /* fs:[4], see above*/
+    /* KPCR.Irql is this thread's level, not the main thread's at the copy:
+     * it is only rewritten when the level changes, so a thread that never
+     * raises kept a raised level and CRT checks at fs:[0x24] bug-checked. */
+    *(uint8_t  *)TIB_VA(tib + 0x24) = (uint8_t)xbox_IrqlCurrent();
 
     return tib;
     #undef TIB_VA
@@ -4609,9 +6087,15 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
     }
     contig_unlock();
 
-    if (result)
+    /* Freed pages keep any protection the title gave them (MmSetAddressProtect):
+     * make them writable before zeroing. Callers then apply what they asked for. */
+    if (result) {
+        DWORD old;
+        VirtualProtect((void *)((uintptr_t)result + g_memory_offset),
+                       (size_t)n * CONTIG_PAGE, PAGE_READWRITE, &old);
         memset((void *)((uintptr_t)result + g_memory_offset), 0,
                (size_t)n * CONTIG_PAGE);
+    }
     return result;
 }
 
@@ -4765,12 +6249,47 @@ uint32_t xbox_ContiguousInUseBytes(void)
  * most one pass of one voice. */
 static volatile uint8_t g_phys_ram_named[CONTIG_PAGES];
 
+/* The heap block holding `va`, live or free, or -1 when none does. Index
+ * order is address order (empty slots keep the address they had), so the
+ * search finds the last slot starting at or below `va` and steps back over
+ * empty ones. Caller holds g_heap_lock (shared is enough). */
+static int heap_block_at(uint32_t va)
+{
+    int lo = 0, hi = g_heap_block_count - 1, at = -1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (g_heap_blocks[mid].addr <= va) {
+            at = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for (; at >= 0; at--) {
+        if (!g_heap_blocks[at].size)
+            continue;
+        return (uint64_t)va < (uint64_t)g_heap_blocks[at].addr + g_heap_blocks[at].size ? at : -1;
+    }
+    return -1;
+}
+
 void xbox_PhysNoteRamName(uint32_t va)
 {
     extern uint32_t g_xbox_image_lo, g_xbox_image_hi;
 
-    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE)
+    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        int i;
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
+        /* The block too: a page can hold the end of a window buffer and the
+         * start of a heap block the title named, and only the block says
+         * which bytes the name covers (xbox_PhysRamNamedAt). A byte store
+         * under the shared lock: nothing moves the table meanwhile. */
+        AcquireSRWLockShared(&g_heap_lock);
+        i = heap_block_at(va);
+        if (i >= 0 && !g_heap_blocks[i].free)
+            g_heap_blocks[i].named = 1;
+        ReleaseSRWLockShared(&g_heap_lock);
+    }
     /* The image too, when the title names a page of it: MoH: European
      * Assault streams its music through a static buffer in .data
      * (0x004082FC), whose physical number falls inside D3D's third
@@ -4781,6 +6300,81 @@ void xbox_PhysNoteRamName(uint32_t va)
      * also names that image page. Never cleared: the image is never freed. */
     else if (va >= g_xbox_image_lo && va < g_xbox_image_hi && va < XBOX_CONTIG_SIZE)
         g_phys_ram_named[va / CONTIG_PAGE] = 1;
+}
+
+/* Whether physical byte `pa` is RAM the title named, at byte precision.
+ *
+ * The page map says a heap page was named; a page is 4 KB and is shared.
+ * Def Jam: Fight for NY's six-channel mix buffer is a window allocation
+ * whose last 344 bytes share their physical page with a heap block that
+ * starts after them and that the title named (MmGetPhysicalAddress), so the
+ * page map sent those bytes to RAM: the last 28 frames of every lap of the
+ * buffer played whatever RAM held there, a click 20 times a second in the
+ * opening scene. Here a named page only counts for the bytes inside a live
+ * block that was named. Bytes the heap table does not place in a block keep
+ * the page's answer, as before. */
+int xbox_PhysRamNamedAt(uint32_t pa)
+{
+    int i, named;
+    if (pa >= XBOX_CONTIG_SIZE || !g_phys_ram_named[pa / CONTIG_PAGE])
+        return 0;
+    AcquireSRWLockShared(&g_heap_lock);
+    i = heap_block_at(pa);
+    named = i < 0 || (!g_heap_blocks[i].free && g_heap_blocks[i].named);
+    ReleaseSRWLockShared(&g_heap_lock);
+    return named;
+}
+
+/* A heap page's physical number in the first RAM mirror.
+ *
+ * The record above cannot settle one case: a live heap block the title named
+ * and a live window buffer on the same physical numbers. Whichever copy the
+ * APU picks, one of the two plays the other's bytes. In Def Jam: Fight for NY
+ * the music stream is a window buffer; a string table 21 KB larger (a
+ * translation) moved a named heap page over its numbers, and the stream read
+ * RAM for those pages: about 1,300 one-slice gaps a minute in the opening
+ * scene, heard as crackling.
+ *
+ * So the heap is not given those numbers at all. A heap page below 64 MB is
+ * named va + the RAM size, which is where the first mirror shows the same
+ * bytes; the console's memory controller wraps such an address back onto the
+ * page too. The window keeps every number below 64 MB to itself, and each
+ * device reads the right copy without a guess: the APU and the OHCI wrap the
+ * alias (mcpx_apu_phys, bus_resolve), and the NV2A executor, finding it above
+ * the window's high-water mark, reads it as a guest address in the mirror. The
+ * OHCI cannot read it there: its bounds check admits RAM only below the mapped
+ * size, so without the wrap XAPI's pad report buffer (a heap block) got no
+ * reports and Splinter Cell's pad was dead from the first menu. With no
+ * first mirror (a map too large for one) or RECOMP_PHYS_RAM_ALIAS=0 the name
+ * is the identity and the record above decides, as before. */
+uint32_t xbox_PhysRamAlias(void)
+{
+    static int alias = -1;
+    if (alias < 0) {
+        const char *e = getenv("RECOMP_PHYS_RAM_ALIAS");
+        alias = (e && e[0] == '0' && !e[1]) ? 0 : 1;
+        if (alias)
+            fprintf(stderr, "  Physical names: heap pages below 64 MB alias"
+                            " into the first RAM mirror\n");
+    }
+    return alias && g_mirror_views[0] && g_memory_size >= XBOX_CONTIG_SIZE &&
+           g_memory_size <= 2u * XBOX_CONTIG_SIZE ? (uint32_t)g_memory_size : 0;
+}
+
+uint32_t xbox_PhysRamName(uint32_t va)
+{
+    if (va >= XBOX_HEAP_BASE && va < XBOX_HEAP_TOP && va < XBOX_CONTIG_SIZE) {
+        uint32_t alias = xbox_PhysRamAlias();
+        if (alias)
+            return va + alias;
+        xbox_PhysNoteRamName(va);
+    } else {
+        /* Not heap: still note it, so a named image page (the MoH
+         * .data music buffer above) is marked RAM for the APU. The
+         * note itself only marks heap and image pages. */
+        xbox_PhysNoteRamName(va);
+    }
+    return va;
 }
 
 /* Heap block m is free (and merged with any free neighbours): its pages name
@@ -4875,7 +6469,25 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
             if (g_heap_blocks[i].addr & (alignment - 1)) {
                 continue;   /* wrong alignment for this request */
             }
-            g_heap_blocks[i].free = 0;
+            /* A freed block far bigger than the request is split, not handed
+             * out whole. Kung Fu Chaos frees a level's 6.8 MB buffers when it
+             * leaves a match load with B; the next small requests each took one
+             * of them whole (15 MB of slack in reused blocks), and reloading
+             * the menu then found no room for its own 6.8 MB buffer: malloc
+             * returned 0, the asset stayed empty and the game crashed. Small
+             * slack keeps the old behaviour, so most reuse is unchanged.
+             * RECOMP_HEAP_SPLIT=0 hands blocks out whole again. */
+            static int split = -1;
+            if (split < 0) {
+                const char *e = getenv("RECOMP_HEAP_SPLIT");
+                split = !(e && e[0] == '0');
+            }
+            if (split && g_heap_blocks[i].size - size >= 0x10000u) {
+                result = heap_carve_block(i, (size + 15) & ~15u, alignment);
+                if (result)
+                    return result;
+            }
+            g_heap_blocks[i].free = 0; g_heap_blocks[i].named = 0;
             result = g_heap_blocks[i].addr;
             memset((void *)((uintptr_t)result + g_memory_offset), 0, size);
             return result;
@@ -4929,7 +6541,7 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
     if (g_heap_block_count < XBOX_HEAP_MAX_BLOCKS) {
         g_heap_blocks[g_heap_block_count].addr = result;
         g_heap_blocks[g_heap_block_count].size = size;
-        g_heap_blocks[g_heap_block_count].free = 0;
+        g_heap_blocks[g_heap_block_count].free = 0; g_heap_blocks[g_heap_block_count].named = 0;
         g_heap_block_count++;
     }
 
@@ -4999,7 +6611,7 @@ void xbox_HeapFree(uint32_t xbox_va)
         if (g_heap_blocks[i].addr != xbox_va || g_heap_blocks[i].free) {
             continue;
         }
-        g_heap_blocks[i].free = 1;
+        g_heap_blocks[i].free = 1; g_heap_blocks[i].named = 0;
         if (++matched % 512 == 0) {
             fprintf(stderr, "  [HEAP] frees=%d matched=%d blocks=%d\n",
                     frees, matched, g_heap_block_count);
@@ -5011,7 +6623,10 @@ void xbox_HeapFree(uint32_t xbox_va)
          * test. Keeps large contiguous requests satisfiable after a lot of
          * small churn. Under RECOMP_HEAP_RECLAIM the neighbour search steps
          * over the empty slots (size 0) earlier merges leave behind; without
-         * that, one merge stops every later one dead. */
+         * that, one merge stops every later one dead.
+         *
+         * An emptied slot keeps its address: heap_block_at binary-searches
+         * the table by address. */
         {
             int n = i + 1, p = i - 1, m = i;
             if (xbox_HeapReclaimEnabled()) {
@@ -5022,13 +6637,11 @@ void xbox_HeapFree(uint32_t xbox_va)
                 g_heap_blocks[i].addr + g_heap_blocks[i].size == g_heap_blocks[n].addr) {
                 g_heap_blocks[i].size += g_heap_blocks[n].size;
                 g_heap_blocks[n].size = 0;
-                g_heap_blocks[n].addr = 0;
             }
             if (p >= 0 && g_heap_blocks[p].free &&
                 g_heap_blocks[p].addr + g_heap_blocks[p].size == g_heap_blocks[i].addr) {
                 g_heap_blocks[p].size += g_heap_blocks[i].size;
                 g_heap_blocks[i].size = 0;
-                g_heap_blocks[i].addr = 0;
                 m = p;
             }
             /* After the merge, so a page this block shared with a neighbour

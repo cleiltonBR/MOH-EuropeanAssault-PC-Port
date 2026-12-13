@@ -24,6 +24,10 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* The two MCPX host controllers, as the XDK addresses them. */
 #define XBOX_OHCI0_BASE   0xFED00000u
 #define XBOX_OHCI1_BASE   0xFED08000u
@@ -51,5 +55,9 @@ int  xbox_OhciHandleMmio(void *ctx, uint32_t xbox_va);
 
 /* Report counts at exit, so a run says whether the driver ever looked. */
 void xbox_OhciReport(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* XBOX_OHCI_H */

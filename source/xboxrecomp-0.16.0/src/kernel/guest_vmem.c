@@ -5,6 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>   /* GetSystemInfo: host page size */
+#else
+#include <unistd.h>   /* sysconf(_SC_PAGESIZE) */
+#endif
+
 #define VMEM_PAGE           4096u
 
 #define MEM_COMMIT_FLAG     0x1000u
@@ -147,12 +153,43 @@ void guest_vmem_shutdown(void)
 }
 
 /* Commits [start, end) of the host reservation. Zeroes the pages, as
- * VirtualAlloc does. */
+ * VirtualAlloc does.
+ *
+ * The guest commits in 4 KB pages, but the host need not: Android 15+ and
+ * macOS arm64 use 16 KB pages (Playbook cap. 4). A 4 KB commit is a host
+ * mprotect underneath (the POSIX VirtualAlloc shim), and mprotect on a
+ * 4 KB slice that is not host-page aligned fails with EINVAL -- so three
+ * of every four guest pages in this range could not commit at all on a
+ * 16 KB host. Widen the commit to the host pages the range touches, the
+ * "coarse host pages" fix: the tracker above still accounts in 4 KB
+ * pages, and the reservation itself is 64 KB aligned, so the widened
+ * range never leaves it. */
+static size_t host_page_size(void)
+{
+    static size_t page = 0;
+    if (!page) {
+#if defined(_WIN32)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        page = si.dwPageSize ? (size_t)si.dwPageSize : 4096;
+#else
+        long p = sysconf(_SC_PAGESIZE);
+        page = p > 0 ? (size_t)p : 4096;
+#endif
+    }
+    return page;
+}
+
 static int extvma_commit(uint32_t start, uint32_t end)
 {
     void *host = (void *)((uintptr_t)start + (uintptr_t)s_offset);
+    size_t hpage = host_page_size();
+    uintptr_t hstart = (uintptr_t)host & ~(hpage - 1);
+    uintptr_t hend = ((uintptr_t)host + (uintptr_t)(end - start)
+                      + hpage - 1) & ~(hpage - 1);
 
-    if (!VirtualAlloc(host, (SIZE_T)(end - start), MEM_COMMIT, PAGE_READWRITE)) {
+    if (!VirtualAlloc((void *)hstart, (SIZE_T)(hend - hstart), MEM_COMMIT,
+                      PAGE_READWRITE)) {
         fprintf(stderr, "guest_vmem: failed to commit %p (%u bytes, error %lu)\n",
                 host, end - start, GetLastError());
         return 0;
@@ -257,16 +294,109 @@ static int allocate_locked(uint32_t *base, uint32_t *size, uint32_t alloc_type,
     return 1;
 }
 
+/* Backport experiment: rePOP's "anywhere" first-fit (FulGerNet/rePOP,
+ * guest_vmem_allocate, 0.13.1). RECOMP_VMEM_ANYWHERE (default 0 since
+ * round 9; "1" enables the experiment): a base==0 pure MEM_RESERVE
+ * request — how the retail CRT reserves growing heap segments — is
+ * placed first-fit, 64 KiB aligned, in the extended-VMA range above
+ * the RAM mirrors ([s_lo, s_top), up to 0x7FFE0000) instead of falling
+ * through to the bump heap in low RAM, where the CRT heap currently
+ * lands at 0x00F81090 and freezes on a corrupted free-list (bin 26,
+ * flink 0x0003118D). The question this answers in one device test:
+ * is the corruption placement-dependent? If the freeze follows the
+ * heap above the mirrors, the writer is guest code and a runtime
+ * pivot would reproduce it; if the freeze disappears, placement was
+ * the cause and the backport stays. Round 9 gated it off by default:
+ * the 17:40 device test crashed on INICIAR JOGO with a build
+ * containing the backport, and the same test showed the game newly
+ * calling HalReturnToFirmware(2) instead of continuing to D3D init
+ * -- the backport is the only guest-visible change that could have
+ * flipped that early file-open outcome. The abort itself is a host
+ * thread in the HalReturnToFirmware exit path, not a VMEM failure,
+ * and the experiment is untouched: set RECOMP_VMEM_ANYWHERE=1 to
+ * run it once the crash is cleared. One deliberate deviation from
+ * rePOP: if no free range fits, this returns "not handled" so the
+ * caller falls back to the bump heap (today's behaviour) instead of
+ * failing the reservation with STATUS_NO_MEMORY — a hard fail at heap
+ * creation would kill boot before the experiment starts. The 16 KB
+ * host-page commit widening in extvma_commit() is untouched (rePOP
+ * 0.13.1 lacks it; losing it would regress 16 KB-page phones). */
+static int vmem_anywhere_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("RECOMP_VMEM_ANYWHERE");
+        /* Round 9: default OFF. The 17:40 device test crashed on
+         * INICIAR JOGO with a build containing the backport, and the
+         * game newly called HalReturnToFirmware(2) instead of
+         * continuing to D3D init -- the backport is the only
+         * guest-visible change that could have flipped that early
+         * file-open outcome. Off by default until the crash is
+         * cleared, so the next test isolates the variable; "=1"
+         * still runs the experiment. */
+        cached = (v && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
 int guest_vmem_allocate(uint32_t *base, uint32_t *size, uint32_t alloc_type,
                         uint32_t protect, uint32_t *status)
 {
     int handled;
 
-    /* base = 0 means "anywhere", and anything below the mirrors is the heap's. */
-    if (!s_pages || *base < s_mirror_lo)
+    /* base = 0 means "anywhere", and anything below the mirrors is the heap's.
+     * With RECOMP_VMEM_ANYWHERE, a base==0 pure MEM_RESERVE is the
+     * exception: it is placed above the mirrors (see vmem_anywhere_enabled). */
+    int anywhere = vmem_anywhere_enabled()
+        && *base == 0 && alloc_type == MEM_RESERVE_FLAG;
+    if (!s_pages || (!anywhere && *base < s_mirror_lo))
         return 0;
     AcquireSRWLockExclusive(&s_lock);
-    handled = allocate_locked(base, size, alloc_type, protect, status);
+    if (anywhere) {
+        uint64_t rounded = ((uint64_t)*size + VMEM_PAGE - 1)
+            & ~(uint64_t)(VMEM_PAGE - 1);
+        uint32_t candidate;
+        int placed = 0;
+        handled = 1;
+        *status = *size ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
+        if (rounded && rounded <= (uint64_t)(s_top - s_lo)) {
+            for (candidate = (s_lo + 0xFFFFu) & ~0xFFFFu;
+                 (uint64_t)candidate + rounded <= s_top;
+                 candidate += 0x10000u) {
+                if (range_is_free(candidate,
+                                  candidate + (uint32_t)rounded)) {
+                    uint32_t chosen = candidate, amount = *size;
+                    allocate_locked(&chosen, &amount, alloc_type, protect,
+                                    status);
+                    if (!*status) {
+                        *base = chosen;
+                        *size = amount;
+                        placed = 1;
+                        fprintf(stderr,
+                                "  [VMEM] anywhere-reserve: base=0x%08X "
+                                "size=0x%08X (RECOMP_VMEM_ANYWHERE)\n",
+                                *base, *size);
+                        fflush(stderr);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!placed) {
+            /* Deviation from rePOP (see above): no free range above the
+             * mirrors — fall back to the bump heap instead of failing the
+             * reservation. The missing [VMEM] line plus a heap at
+             * 0x00F81090 proves placement was impossible on this device. */
+            fprintf(stderr,
+                    "  [VMEM] anywhere-reserve: no free range for size=0x%08X "
+                    "above the mirrors; falling back to the bump heap\n",
+                    *size);
+            fflush(stderr);
+            handled = 0;
+        }
+    } else {
+        handled = allocate_locked(base, size, alloc_type, protect, status);
+    }
     ReleaseSRWLockExclusive(&s_lock);
     return handled;
 }

@@ -28,6 +28,10 @@
 #include "apu_wav.h"
 #include "fpconv.h"
 #include "../kernel/xbox_memory_layout.h"   /* XBOX_WORKER_STACK_TOP */
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 /* ============================================================
  * Globals
@@ -51,6 +55,12 @@ uint64_t g_dbg_muted_voices[4] = { 0 };
 
 /* Global audio mute — disables all AWD/mixer sound playback */
 volatile int g_audio_muted = 0;  /* 0 = audio enabled */
+static volatile int s_device_muted;  /* RECOMP_MUTE: silence at the device only */
+
+void mcpx_apu_set_device_muted(int on)
+{
+    s_device_muted = on != 0;
+}
 
 /* ============================================================
  * Debug frame markers (minimal stubs)
@@ -95,6 +105,13 @@ static inline uint32_t apu_mapped_ram(void)
 uint8_t *mcpx_apu_phys(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
+    uint32_t alias = xbox_PhysRamAlias();
+    /* A heap page's name: its alias in the first RAM mirror
+     * (xbox_PhysRamName), so it is RAM whatever the window holds at the same
+     * offset. Before the 64 MB case, which would read a 128 MB map's alias as
+     * plain RAM. */
+    if (alias && a >= alias && a - alias < (64u << 20))
+        return g_apu_ram_ptr + (a - alias);
     /* RAM above the window's 64 MB. On a 128 MB layout (a devkit) most of
      * the heap sits above 0x04000000, and so do the sound buffers a title
      * malloc()s and hands to DirectSound as plain pointers, which
@@ -116,7 +133,7 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
      * from the window, effects played whatever the window held there (white
      * noise) and the stream played zeros. Only heap pages are recorded, so
      * the voice-array case below still holds for the image. */
-    if (xbox_PhysRamNameMap()[a >> 12])
+    if (xbox_PhysRamNamedAt(a))
         return g_apu_ram_ptr + a;
     /* A page the contiguous allocator handed out is the window, even where
      * it overlaps the image's physical range: an image whose BSS runs past
@@ -136,7 +153,7 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
 
 /* Which of the cases above resolved an address, for the RECOMP_APU_TRACE
  * per-voice line and the doorbell line: "named" (a heap page
- * MmGetPhysicalAddress named), "win" (a page the contiguous allocator handed
+ * MmGetPhysicalAddress named: its mirror alias, or one the record holds), "win" (a page the contiguous allocator handed
  * out), "img" (inside the XBE image), "hiwin" (below the arena's high-water
  * mark but not a live page), "ram" (plain RAM: below 64 MB, or above it
  * where the host mapped RAM) or "wrap" (above the mapping, folded into the
@@ -145,9 +162,12 @@ uint8_t *mcpx_apu_phys(uint64_t addr)
 const char *mcpx_apu_phys_class(uint64_t addr)
 {
     uint32_t a = (uint32_t)addr & 0x0FFFFFFFu;
+    uint32_t alias = xbox_PhysRamAlias();
+    if (alias && a >= alias && a - alias < (64u << 20))
+        return "named";
     if (a >= (64u << 20))
         return a < apu_mapped_ram() ? "ram" : "wrap";
-    if (xbox_PhysRamNameMap()[a >> 12])
+    if (xbox_PhysRamNamedAt(a))
         return "named";
     if (xbox_ContiguousPageMap()[a >> 12])
         return "win";
@@ -460,6 +480,10 @@ void mcpx_apu_write(void *opaque, hwaddr addr, uint64_t val,
                                 " (SECTL=%08X FECTL=%08X)\n", sectl, fectl);
             }
         }
+        /* Methods the title sent while the front end was trapped run now
+         * (apu_vp.c mcpx_apu_vp_write). */
+        if (addr == NV_PAPU_FECTL)
+            mcpx_apu_fe_resumed(d);
         qemu_cond_broadcast(&d->cond);
         break;
     case NV_PAPU_FEMEMDATA:
@@ -928,6 +952,13 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     if (!(xa2_is_active() && d->pace_stalled))
         apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
 
+    /* RECOMP_MUTE=1: the device gets silence. Everything up to here runs
+     * as usual -- the mix, its pacing and the WAV tap above -- so a muted
+     * run (a scripted test on a machine someone is using) can still be
+     * checked for sound with RECOMP_AUDIO_WAV. */
+    if (s_device_muted)
+        memset(period, 0, sizeof(period));
+
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
             int q = hs_poll();
@@ -950,6 +981,87 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  * the default 512 samples) well inside this; the largest buffers the hosts
  * accept (4096 samples, 85 ms) still fit. */
 #define PACE_STALL_US 200000
+
+/* pace_stalled once the queue has sat at high for PACE_STALL_US (the host
+ * clock paces and periods are dropped), cleared when it falls again. */
+static void pace_watch_stall(MCPXAPUState *d, int q, int high, int64_t now_us)
+{
+    if (q < high || q < d->pace_q_seen || d->pace_drain_us == 0) {
+        d->pace_drain_us = now_us;
+        if (d->pace_stalled) {
+            d->pace_stalled = false;
+            fprintf(stderr, "[APU] audio device consuming again: the"
+                            " queue paces the APU\n");
+        }
+    }
+    d->pace_q_seen = q;
+    if (!d->pace_stalled && q >= high &&
+        now_us - d->pace_drain_us >= PACE_STALL_US) {
+        static int shown;
+        d->pace_stalled = true;
+        if (!shown++)
+            fprintf(stderr, "[APU] audio device stopped consuming (%d"
+                            " samples queued for %d ms): the host clock"
+                            " paces the APU and periods are dropped\n",
+                    q, PACE_STALL_US / 1000);
+    }
+}
+
+/* Pacing one frame at a time (pace_frames, RECOMP_APU_PACE_FRAMES, on by
+ * default). Paced a period at a time, the eight frames ran back to back and
+ * the thread slept out the rest, where the hardware runs one every 0.67 ms:
+ * a title that stops a voice and spins until the voice walk retires it
+ * (DirectSound's StopEx, then GetStatus) waited for the next bunch, up to
+ * 7 ms each (Burnout 3: 924 stops in 5 minutes). The idea is from
+ * DMFBMX2/xboxrecomp#21, which measured the same waits in another title.
+ *
+ * Each frame is due an eighth of a span after the one before it
+ * (mcpx_apu_pace_frame_rendered). The queue is read where a period starts
+ * and sets the span, so the level is held by small changes of rate instead
+ * of a render-ahead burst and the wait that pays it back:
+ *
+ *   q >= high          no frame; ask again in an eighth of a period
+ *   q <  low / 2       span 0, the period at once (start-up, after a stall)
+ *   q <= low           3/4 of a period, faster than the device takes it
+ *   above mid-band     9/8 of a period, slower
+ *   otherwise          one period
+ *
+ * The stall rule and the restart from now are as in pace_step. */
+static int64_t pace_frames(MCPXAPUState *d, int64_t now_us)
+{
+    if (d->ep_frame_div % 8 == 0) {
+        int span = EP_FRAME_US;
+        if (xa2_is_active()) {
+            int q    = xa2_queued_samples();
+            int low  = d->monitor.queued_bytes_low / SAMPLE_BYTES;
+            int high = d->monitor.queued_bytes_high / SAMPLE_BYTES;
+
+            pace_watch_stall(d, q, high, now_us);
+            if (!d->pace_stalled) {
+                if (q >= high) {
+                    d->pace_full_asks++;
+                    return EP_FRAME_US / 8;
+                }
+                if (q < low / 2)
+                    span = 0;
+                else if (q <= low)
+                    span = EP_FRAME_US * 3 / 4;
+                else if (q > (low + high) / 2)
+                    span = EP_FRAME_US * 9 / 8;
+            }
+        } else {
+            d->pace_stalled = false;
+        }
+        d->pace_span_us = span;
+    }
+
+    if (d->next_frame_time_us == 0 ||
+        now_us - d->next_frame_time_us > EP_FRAME_US)
+        d->next_frame_time_us = now_us;
+    if (d->next_frame_time_us > now_us)
+        return d->next_frame_time_us - now_us;
+    return 0;
+}
 
 /* One pacing decision, taken at an EP-period boundary. Returns 0 to render
  * the next period now, or how many microseconds to wait before asking again.
@@ -985,12 +1097,18 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
  * let a trap that began on a period boundary eat the queue's lead.
  *
  * A clock that has fallen more than a period behind (after a stall, or the
- * first call) restarts from now instead of rendering the backlog in a burst. */
+ * first call) restarts from now instead of rendering the backlog in a burst.
+ *
+ * With pace_frames, pace_frames() above paces instead. */
 int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
 {
     int64_t ahead_us = 0;
     int mid_band = 0;
 
+    if (d->pace_frames)
+        return pace_frames(d, now_us);
+    /* RECOMP_APU_PACE_FRAMES=0: the older period pacing below, with the
+     * frames of a period spread over it (group_spread). */
     /* The frames of a period, one every 32 samples' worth of time, as the
      * VP runs on hardware -- not the eight of them back to back. A voice
      * the title refills just ahead of its play cursor (MoH: European
@@ -1013,31 +1131,15 @@ int64_t mcpx_apu_pace_step(MCPXAPUState *d, int64_t now_us)
         int low  = d->monitor.queued_bytes_low / SAMPLE_BYTES;
         int high = d->monitor.queued_bytes_high / SAMPLE_BYTES;
 
-        if (q < high || q < d->pace_q_seen || d->pace_drain_us == 0) {
-            d->pace_drain_us = now_us;
-            if (d->pace_stalled) {
-                d->pace_stalled = false;
-                fprintf(stderr, "[APU] audio device consuming again: the"
-                                " queue paces the APU\n");
-            }
-        }
-        d->pace_q_seen = q;
-        if (!d->pace_stalled && q >= high &&
-            now_us - d->pace_drain_us >= PACE_STALL_US) {
-            static int shown;
-            d->pace_stalled = true;
-            if (!shown++)
-                fprintf(stderr, "[APU] audio device stopped consuming (%d"
-                                " samples queued for %d ms): the host clock"
-                                " paces the APU and periods are dropped\n",
-                        q, PACE_STALL_US / 1000);
-        }
+        pace_watch_stall(d, q, high, now_us);
 
         d->pace_ahead = !d->pace_stalled && q < high && q <= low;
         if (d->pace_stalled)
             ;                              /* host clock, as without a queue */
-        else if (q >= high)
+        else if (q >= high) {
+            d->pace_full_asks++;
             return EP_FRAME_US;
+        }
         else if (q <= low)
             ahead_us = (int64_t)high * EP_FRAME_US / MIXER_FRAME_SAMPLES;
         else
@@ -1095,6 +1197,15 @@ static void apu_short_sleep_us(int64_t us)
         while (qemu_clock_get_us(QEMU_CLOCK_REALTIME) < end)
             SwitchToThread();
     }
+}
+
+/* With pace_frames, frame (its ep_frame_div before rendering) has been
+ * rendered: an eighth of the span, eight of them exactly one span. */
+void mcpx_apu_pace_frame_rendered(MCPXAPUState *d, int frame)
+{
+    int k = frame % 8;
+    d->next_frame_time_us += (int64_t)(k + 1) * d->pace_span_us / 8
+                           - (int64_t)k * d->pace_span_us / 8;
 }
 
 static void throttle(MCPXAPUState *d)
@@ -1163,6 +1274,50 @@ static void se_frame(MCPXAPUState *d)
     d->ep_frame_div++;
 
     mcpx_debug_end_frame();
+}
+
+/* What the frame thread does with the next frame.
+ *
+ * DirectSound's sample-limit service routine (XDK 5849, each SSL, 2048
+ * samples) stops the sequencer and starts it again: SECTL 0x07, then 0x0F
+ * 150-400 us later, every 43 ms. Hardware loses no slice to that. This thread
+ * reads SECTL once per 32-sample frame, and a frame that read it inside the
+ * gap took the lightweight branch, which plays the slice as silence: about
+ * 1,300 holes of one slice of digital zero per 330 s in Def Jam: Fight for
+ * NY's opening scene. A sequencer that was rendering and reads off is now held
+ * like a trapped front end -- no frame, a wait for the title's next SECTL write
+ * -- for up to APU_SEQ_HOLD_US. One that stays off longer (the title stopped
+ * it) gets lightweight frames as before, so the software mixer and the test
+ * tone keep running, and is not held again until the VP has rendered. */
+#define APU_SEQ_HOLD_US 5000
+
+int mcpx_apu_frame_kind(MCPXAPUState *d, int64_t now_us)
+{
+    int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
+                            NV_PAPU_SECTL_XCNTMODE);
+    uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
+
+    if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF) {
+        if (!d->seq_ran || g_test_tone.active)
+            return APU_FRAME_LIGHT;
+        if (!d->seq_off) {
+            d->seq_off = true;
+            d->seq_off_us = now_us;
+        }
+        if (now_us - d->seq_off_us < APU_SEQ_HOLD_US)
+            return APU_FRAME_HELD;
+        d->seq_ran = false;
+        return APU_FRAME_LIGHT;
+    }
+    d->seq_off = false;
+    if (g_test_tone.active)
+        return APU_FRAME_LIGHT;
+    /* A bit test, so HALTED (0x80, a subset of TRAPPED's 0xE0) counts
+     * too: xemu's frame thread idles in both modes. */
+    if (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED)
+        return APU_FRAME_TRAPPED;
+    d->seq_ran = true;
+    return APU_FRAME_RENDER;
 }
 
 /* ============================================================
@@ -1247,9 +1402,14 @@ static void apu_irq_stats_line(MCPXAPUState *d)
  * lock held, and its interrupt routine waits on the same lock: the frame
  * thread blocked in the routine, nothing cleared the doorbell, and loading a
  * campaign level hung for good. The frame thread still polls too; clearing an
- * already clear slot is harmless. */
-#if defined(_WIN32)
-static unsigned __stdcall mcpx_apu_doorbell_thread(void *arg)
+ * already clear slot is harmless.
+ *
+ * This used to be a Windows-only thread (_beginthreadex). The frame thread
+ * runs the guest interrupt routine on POSIX too (apu_deliver_irq calls it
+ * inline when the dispatch gate allows), so the same hang is live on Android
+ * -- which is where MoH loads its campaign levels. It is created with the
+ * same qemu_thread_create the frame thread uses, and joined at shutdown. */
+static void *mcpx_apu_doorbell_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
 
@@ -1257,18 +1417,66 @@ static unsigned __stdcall mcpx_apu_doorbell_thread(void *arg)
         mcpx_apu_dsp_ack_poll(d);
         Sleep(1);
     }
-    return 0;
+    return NULL;
 }
-#endif
+
+/* A stretch without a frame (APU_GAP_WARN_US) is reported with what the
+ * thread was doing meanwhile. No frame means no idle-voice trap, so a title
+ * that stops a voice and waits for it to be retired (DirectSound's StopEx,
+ * then GetStatus) waits all of it: a 102 ms stop froze Burnout 3 once in
+ * ~5000. The time is the host's QueryPerformanceCounter in ms, as
+ * xbox_HostNowNs gives it, so it lines up with other host-timed logs. */
+#define APU_GAP_WARN_US 20000
+#define APU_GAP_WARN_MAX 50
+
+typedef struct {
+    int64_t from_us;            /* the last frame; 0 after an idle pause */
+    int64_t slept_us;           /* in throttle since */
+    unsigned trapped, held, full0, passes;
+} ApuFrameGap;
+
+static void apu_frame_gap_check(MCPXAPUState *d, ApuFrameGap *g, int64_t now_us)
+{
+    static int shown;
+
+    if (g->from_us && now_us - g->from_us > APU_GAP_WARN_US
+            && shown < APU_GAP_WARN_MAX) {
+        fprintf(stderr, "[APU] no frame for %.1f ms from %.3f ms: %u passes,"
+                        " front end trapped %u, sequencer held %u, queue full"
+                        " %u (%d queued now), throttle slept %.1f ms%s\n",
+                (now_us - g->from_us) / 1000.0, g->from_us / 1000.0,
+                g->passes, g->trapped, g->held, d->pace_full_asks - g->full0,
+                xa2_is_active() ? xa2_queued_samples() : -1,
+                g->slept_us / 1000.0,
+                ++shown == APU_GAP_WARN_MAX ? " (no more shown)" : "");
+    }
+    g->from_us = now_us;
+    g->slept_us = 0;
+    g->trapped = g->held = g->passes = 0;
+    g->full0 = d->pace_full_asks;
+}
 
 static void *mcpx_apu_frame_thread(void *arg)
 {
     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
     g_apu_dbg_regs = (uint32_t *)d->regs;
+#if defined(__APPLE__)
+    /* At the default QoS, XNU coalesces this thread's timed waits: a 5 ms
+     * pace wait came back after up to 73 ms while the game loaded its title
+     * movie, and the device queue (64 ms) ran dry. The vblank thread has a
+     * time-constraint policy and held 16.7 ms meanwhile. User-interactive
+     * gets the smallest timer leeway short of a real-time policy, which a
+     * thread running guest ISRs could overrun. */
+    if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) != 0)
+        fprintf(stderr, "[APU] frame thread: user-interactive QoS refused;"
+                        " pace waits may run late\n");
+#endif
+    ApuFrameGap gap = { 0 };
     qemu_mutex_lock(&d->lock);
 
     while (!qatomic_read(&d->exiting)) {
         if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
+            gap.from_us = 0;
             d->is_idle = true;
             if (xa2_is_active())
                 xa2_expect_drain();     /* a pause, not an underrun */
@@ -1282,7 +1490,11 @@ static void *mcpx_apu_frame_thread(void *arg)
         /* Always run the audio output loop — the software mixer and test tone
          * need continuous frame delivery regardless of APU register state.
          * The VP/DSP pipeline (se_frame) only runs when registers allow it. */
+        int64_t throttle_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
         throttle(d);
+        int64_t pass_us = qemu_clock_get_us(QEMU_CLOCK_REALTIME);
+        gap.slept_us += pass_us - throttle_us;
+        gap.passes++;
         int div0 = d->ep_frame_div;
 
         /* The doorbell ack stands in for the GP DSP, which on hardware runs
@@ -1292,22 +1504,15 @@ static void *mcpx_apu_frame_thread(void *arg)
          * sub_002F805E polling the same doorbell it was acked on at init. */
         mcpx_apu_dsp_ack_poll(d);
 
-        int xcntmode = GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
-                                NV_PAPU_SECTL_XCNTMODE);
-        uint32_t fectl = qatomic_read(&d->regs[NV_PAPU_FECTL]);
-        bool apu_active = (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF) &&
-                          !(fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) &&
-                          !(fectl & NV_PAPU_FECTL_FEMETHMODE_HALTED);
+        int kind = mcpx_apu_frame_kind(d, qemu_clock_get_us(QEMU_CLOCK_REALTIME));
+        bool fe_trapped = kind == APU_FRAME_TRAPPED;
+        bool seq_held = kind == APU_FRAME_HELD;
 
-        /* A bit test, so HALTED (0x80, a subset of TRAPPED's 0xE0) counts
-         * too: xemu's frame thread idles in both modes. */
-        bool fe_trapped = (xcntmode != NV_PAPU_SECTL_XCNTMODE_OFF) &&
-                          (fectl & NV_PAPU_FECTL_FEMETHMODE_TRAPPED) &&
-                          !g_test_tone.active;
+        hs_trap(fe_trapped || seq_held);
+        gap.trapped += fe_trapped;
+        gap.held += seq_held;
 
-        hs_trap(fe_trapped);
-
-        if (apu_active && !g_test_tone.active) {
+        if (kind == APU_FRAME_RENDER) {
             /* Full pipeline: VP voices → DSP → monitor → waveOut */
             se_frame(d);
         } else if (fe_trapped) {
@@ -1325,14 +1530,23 @@ static void *mcpx_apu_frame_thread(void *arg)
              * zero in streamed music every few seconds). The interrupt is
              * delivered below; the wait is after it. */
             apu_irq_stats.fe_trapped_frames++;
+        } else if (seq_held) {
+            /* The sequencer is stopped for the moment (DirectSound's SSL
+             * service routine; mcpx_apu_frame_kind): no frame, as for a
+             * trapped front end. The wait is below. */
         } else {
             /* Lightweight: just monitor frame (test tone + software mixer) */
             mcpx_apu_monitor_frame(d);
             d->ep_frame_div++;
         }
 
-        if (div0 % 8 == 0 && d->ep_frame_div != div0)
-            mcpx_apu_pace_rendered(d);
+        if (d->ep_frame_div != div0) {
+            apu_frame_gap_check(d, &gap, pass_us);
+            if (d->pace_frames)
+                mcpx_apu_pace_frame_rendered(d, div0);
+            else if (div0 % 8 == 0)
+                mcpx_apu_pace_rendered(d);
+        }
 
         /* The SSL tick: the sequencer's periodic sample-limit interrupt.
          *
@@ -1386,6 +1600,11 @@ static void *mcpx_apu_frame_thread(void *arg)
             /* Still trapped after the delivery (held off at raised IRQL, or
              * cleared from a DPC): give the title a millisecond with the lock
              * dropped rather than spinning on it. */
+            qemu_cond_timedwait(&d->cond, &d->lock, 1);
+        } else if (seq_held &&
+                   GET_MASK(qatomic_read(&d->regs[NV_PAPU_SECTL]),
+                            NV_PAPU_SECTL_XCNTMODE) == NV_PAPU_SECTL_XCNTMODE_OFF) {
+            /* The SECTL write that starts it again signals d->cond. */
             qemu_cond_timedwait(&d->cond, &d->lock, 1);
         }
     }
@@ -1502,19 +1721,26 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
         warn_reportf_err(local_err, "mcpx_apu_monitor_init failed: ");
     }
 
+    {
+        const char *m = getenv("RECOMP_MUTE");
+        mcpx_apu_set_device_muted(m && *m && *m != '0');
+        if (s_device_muted)
+            fprintf(stderr, "[APU] RECOMP_MUTE: the audio device gets silence\n");
+    }
+    {
+        const char *pf = getenv("RECOMP_APU_PACE_FRAMES");
+        d->pace_frames = !pf || !*pf || *pf != '0';
+    }
+
     /* Start background frame thread */
     qemu_thread_create(&d->apu_thread, "mcpx.apu_thread",
                        mcpx_apu_frame_thread, d, QEMU_THREAD_JOINABLE);
     mcpx_apu_wait_for_idle(d);
     qemu_mutex_unlock(&d->lock);
-#if defined(_WIN32)
-    {
-        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, mcpx_apu_doorbell_thread,
-                                          d, 0, NULL);
-        if (h)
-            CloseHandle(h);
-    }
-#endif
+    /* The doorbell thread stands in for the GP DSP (see above): it must run
+     * on every platform, not only Windows. */
+    qemu_thread_create(&d->apu_doorbell_thread, "mcpx.apu_doorbell",
+                       mcpx_apu_doorbell_thread, d, QEMU_THREAD_JOINABLE);
 
     fprintf(stderr, "[APU] MCPX APU initialized (standalone)\n");
     fprintf(stderr, "[APU]   RAM pointer: %p\n", (void *)ram_ptr);
@@ -1541,6 +1767,7 @@ void mcpx_apu_shutdown(MCPXAPUState *d)
      * after this point finds no instance; a play already in flight is not
      * serialised against shutdown. */
     qemu_thread_join(&d->apu_thread);
+    qemu_thread_join(&d->apu_doorbell_thread);
     g_state = NULL;
     mcpx_apu_vp_finalize(d);
     mcpx_apu_dsp_finalize(d);

@@ -107,6 +107,9 @@
 #define NV_PAPU_EPOFBASE0                                0x00004024
 #define NV_PAPU_EPOFEND0                                 0x00004028
 #define NV_PAPU_EPOFCUR0                                 0x0000402C
+#define NV_PAPU_EPOFBASE1                                0x00004034
+#define NV_PAPU_EPOFEND1                                 0x00004038
+#define NV_PAPU_EPOFCUR1                                 0x0000403C
 #define NV_PAPU_EPIFBASE0                                0x00004064
 #define NV_PAPU_EPIFEND0                                 0x00004068
 #define NV_PAPU_EPIFCUR0                                 0x0000406C

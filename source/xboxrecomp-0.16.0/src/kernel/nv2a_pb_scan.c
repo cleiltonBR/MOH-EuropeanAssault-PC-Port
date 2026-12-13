@@ -45,7 +45,20 @@ static uint32_t s_tot_calls;
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern uint32_t nv2a_pb_exec_bulk(uint32_t subch, uint32_t method, int noninc,
                                   const uint32_t *w, uint32_t count);
+extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t method, const uint32_t *p, uint32_t n);
 extern void nv2a_pb_exec_report(void);
+
+/* One word to the executor. SET_TRANSFORM_CONSTANT words, the bulk of a
+ * skinning title's stream, take the executor's short path (see
+ * nv2a_pb_exec_constant_word). */
+static void exec_word(uint32_t subch, uint32_t method, uint32_t param)
+{
+    if (subch == 0 && method >= 0x0B80u && method < 0x0C00u
+            && nv2a_pb_exec_constant_word(method, param))
+        return;
+    nv2a_pb_exec_method(subch, method, param);
+}
 static int s_exec_enabled = -1;
 static int s_scan_enabled = -1;
 
@@ -77,7 +90,7 @@ static int s_scan_inventory = -1;        /* RECOMP_PB_SCAN, read once */
  * JUMP that closes it and that JUMP's target. 0 until the first wrap. */
 volatile uint32_t g_pb_ring_start, g_pb_ring_end;
 
-static void note(uint32_t subch, uint32_t method)
+static void note(uint32_t subch, uint32_t method, uint32_t words)
 {
     /* Only RECOMP_PB_SCAN prints the inventory (nv2a_pb_scan_report); kept
      * for every method word otherwise, it was 3% of the executor. */
@@ -91,7 +104,7 @@ static void note(uint32_t subch, uint32_t method)
     slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
 
     if (*slot) {
-        s_seen[*slot - 1].count++;
+        s_seen[*slot - 1].count += words;
         return;
     }
     if (s_seen_count >= PB_MAX_METHODS) {
@@ -108,7 +121,7 @@ static void note(uint32_t subch, uint32_t method)
     if (s_seen_count < PB_MAX_METHODS) {
         s_seen[s_seen_count].method = method;
         s_seen[s_seen_count].subch  = subch;
-        s_seen[s_seen_count].count  = 1;
+        s_seen[s_seen_count].count  = words;
         s_seen_count++;
         *slot = (uint16_t)s_seen_count;
     }
@@ -290,20 +303,45 @@ void nv2a_pb_resync(uint32_t get_phys)
     s_pub = s_get;
 }
 
+/* How many of the `left` words at `p` the executor took at once, all for one
+ * method: no more than it does in a fraction of a microsecond. */
+#define PB_RUN_WORDS 128u
+static uint32_t exec_run(uint32_t subch, uint32_t method, int noninc, const uint32_t *p,
+                         uint32_t left)
+{
+    uint32_t n = left < PB_RUN_WORDS ? left : PB_RUN_WORDS;
+
+    if (!s_exec_enabled || !noninc || subch || n < 2 || !nv2a_pb_exec_run(method, p, n))
+        return 0;
+    note(subch, method, n);
+    return n;
+}
+
 /* Feed the parameters of the method in progress to the survey and the
  * executor, up to PUT. */
 static void pb_consume(const uint8_t *mem, uint32_t put, uint32_t *words)
 {
     while (s_pend_left && s_get < PB_RAM_BYTES && s_get != put) {
         uint32_t m = s_pend_noninc ? s_pend_method : s_pend_method + s_pend_i * 4;
-        uint32_t param = *(const uint32_t *)(mem + (0x80000000u | s_get));
+        const uint32_t *p = (const uint32_t *)(mem + (0x80000000u | s_get));
+        uint32_t param = *p, end = put > s_get && put < PB_RAM_BYTES ? put : PB_RAM_BYTES;
+        uint32_t room = (end - s_get) / 4;
+        uint32_t n = exec_run(s_pend_subch, m, s_pend_noninc, p,
+                              s_pend_left < room ? s_pend_left : room);
 
-        note(s_pend_subch, m);
+        if (n) {
+            s_get = (s_get + 4 * n) & PB_PHYS_MASK;
+            s_pend_i += n;
+            s_pend_left -= n;
+            *words += n;
+            continue;
+        }
+        note(s_pend_subch, m, 1);
         /* Same walk, two consumers: the survey counts, the executor
          * acts. Keeping them on one decode means they can never
          * disagree about what the stream said. */
         if (s_exec_enabled)
-            nv2a_pb_exec_method(s_pend_subch, m, param);
+            exec_word(s_pend_subch, m, param);
         s_get = (s_get + 4) & PB_PHYS_MASK;
         s_pend_i++;
         s_pend_left--;
@@ -498,6 +536,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
                                 uint32_t wrap_end)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint32_t window_end = 0x80000000u + PB_RAM_BYTES;
     uint32_t words = 0;
     /* DMA_GET follows the walk command by command, as the DMA walk's does
      * (s_pub above). XDK D3D's fence wait reads GET and patches its wake-up
@@ -517,6 +556,13 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
     while (va < end_va && words < 0x100000u && PB_IN_RAM(va)) {
         uint32_t w;
 
+        /* The 4 MB bounds are guesses: a pushbuffer near the top of the
+         * window ends where the window does, and a target past it (data
+         * read as a CALL or JUMP) is not followed. */
+        if (va >= window_end)
+            break;
+        if (end_va > window_end)
+            end_va = window_end;
         if (get_reg)                    /* before the read: see above */
             *get_reg = va & 0x0FFFFFFFu;
         w = *(const uint32_t *)(mem + va);
@@ -581,12 +627,18 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             }
             for (uint32_t i = 0; i < count && va < end_va && PB_IN_RAM(va); i++) {
                 uint32_t m = noninc ? method : method + i * 4;
-                note(subch, m);
-                if (s_exec_enabled)
-                    nv2a_pb_exec_method(subch, m,
-                                        *(const uint32_t *)(mem + va));
-                va += 4;
-                words++;
+                uint32_t room = (end_va - va) / 4;
+                uint32_t n = exec_run(subch, m, noninc, (const uint32_t *)(mem + va),
+                                      count - i < room ? count - i : room);
+                if (!n) {
+                    n = 1;
+                    note(subch, m, 1);
+                    if (s_exec_enabled)
+                        exec_word(subch, m, *(const uint32_t *)(mem + va));
+                }
+                va += 4 * n;
+                words += n;
+                i += n - 1;
             }
             continue;
         }
@@ -630,6 +682,30 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
     scan_segment(start_va, end_va, 0);
 }
 
+/* Where the first top-level JUMP from va points, and the address just past
+ * it, without running anything (0: none before end_va or the window's end). */
+static uint32_t pb_find_jump(uint32_t va, uint32_t end_va, uint32_t *after)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const uint32_t window_end = 0x80000000u + PB_RAM_BYTES;
+
+    if (end_va > window_end)
+        end_va = window_end;
+    while (va < end_va) {
+        uint32_t w = *(const uint32_t *)(mem + va);
+
+        va += 4;
+        if ((w & 3u) == 1u || (w & 0xE0000003u) == 0x20000000u) {
+            *after = va;
+            return 0x80000000u | (((w & 3u) == 1u ? w : w & 0x1FFFFFFFu)
+                                  & 0x0FFFFFFCu);
+        }
+        if ((w & 0x00030003u) == 0u)            /* skip the parameters */
+            va += ((w >> 18) & 0x7FFu) * 4u;
+    }
+    return 0;
+}
+
 /* PUT came back below where it was: the title reached the end of its ring,
  * wrote a JUMP to the start and carried on there. The walk follows that
  * JUMP, so it starts the second piece where the title did.
@@ -640,8 +716,23 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
  * happened to kick off, so the second piece could start inside a method's
  * data and parse it as commands -- and the commands below it were lost. With
  * the title running ahead (RECOMP_FAST_FLUSH_ACK) that decoded a data word as
- * a CALL into unmapped memory. */
-void nv2a_pb_scan_wrap(uint32_t start_va, uint32_t put_va)
+ * a CALL into unmapped memory.
+ *
+ * Returns 0, having run nothing, when no JUMP to at or below PUT turns up
+ * (a reset or a new device, not a wrap: the words past the last PUT are
+ * stale), and the caller falls back to the bounds it has learned. The
+ * lowest PUT ever seen is not the ring's start once a title has made a
+ * second device: it can point into the first device's freed pushbuffer.
+ * The check is a read-only pre-scan; the walk itself is the single
+ * wrap-following segment above, so DMA_GET, the ring bounds and the walk
+ * timing see one continuous pass, not two segments. */
+int nv2a_pb_scan_wrap(uint32_t start_va, uint32_t put_va)
 {
+    uint32_t after = 0;
+    uint32_t target = pb_find_jump(start_va, start_va + 0x400000u, &after);
+
+    if (!target || target > put_va)
+        return 0;
     scan_segment(start_va, start_va + 0x400000u, put_va);
+    return 1;
 }

@@ -1,0 +1,26 @@
+# MOH: European Assault — title -> START -> main menu (autopilot, first guess)
+# Format: start_s duration_s BUTTON[+BUTTON] [STICK ...]  (see AUTOPILOT.md)
+# Timing is seconds from script start. Holds are generous on purpose: on a
+# slow title a tap shorter than one guest frame is lost. Shorten only after
+# the first successful run, once the frame time is known.
+# WARNING: the menu layout below is a guess — MOH's actual title/menu flow
+# on Android is unvalidated. This script stops at the menu; do not extend it
+# into mission select until the menu screens have been seen on device.
+
+# 1. Let the title / attract sequence settle.
+2.0 0.5 START
+
+# 2. If a "PRESS START" screen is still up, a second START edge.
+4.0 0.5 START
+
+# 3. Confirm into the menu (A = confirm, first guess).
+6.0 0.3 A
+
+# 4. Nudge down once in case a profile/difficulty prompt is up, then confirm.
+8.0 0.3 DOWN
+9.0 0.3 A
+
+# End of script. Expected end state: main menu visible. If the game is still
+# on the title screen, the START edge was lost — lengthen the holds and
+# re-run; if it is in a submenu, note which one and write the next script
+# from there.

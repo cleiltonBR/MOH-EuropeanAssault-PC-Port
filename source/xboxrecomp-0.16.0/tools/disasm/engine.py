@@ -114,6 +114,11 @@ class DisasmEngine:
         self.image = image
         self._cs = Cs(CS_ARCH_X86, CS_MODE_32)
         self._cs.detail = True
+        # Mnemonic and operand text only, for block_tail_jump.
+        self._lite = Cs(CS_ARCH_X86, CS_MODE_32)
+        # block_tail_jump results: (addr, max_insns) -> target or None. The
+        # image's bytes never change, and the tail probes ask again each pass.
+        self._tail_jumps: Dict[tuple, Optional[int]] = {}
 
         # Instruction cache: address -> Instruction
         self.instructions: Dict[int, Instruction] = {}
@@ -340,6 +345,32 @@ class DisasmEngine:
                 if target is None or not (lo <= target < hi):
                     break
                 entries += 1
+            ARM_WINDOW = 0x400
+            # MSVC's memcpy/memmove dispatch their lead bytes through
+            # `jmp [eax*4 + LeadUpVec - 4]` with eax 1..3: slot 0 is whatever
+            # sits in front of the table (the tail of the previous jmp, a nop)
+            # and is never read. The lifter already looks one slot on
+            # (_analyze_switch_table); measure the table from there too, or the
+            # function ends at its own dispatch and every arm after the table
+            # becomes an indirect call nothing resolves (MechAssault's memmove
+            # at 0x001D0580 ended at 0x001D05E4).
+            if entries == 0:
+                first = self.image.read_u32_at_va(tbl + 4)
+                ahead = 0
+                while (first is not None and lo <= first < hi
+                       and ahead < max_entries):
+                    slot = tbl + 4 + ahead * 4
+                    if slot in self.byte_tables:
+                        break
+                    target = self.image.read_u32_at_va(slot)
+                    if (target is None or not (lo <= target < hi)
+                            or abs(target - first) > ARM_WINDOW):
+                        break
+                    ahead += 1
+                if ahead >= min_entries:
+                    self._jt_base[tbl] = tbl + 4
+                    tbl += 4
+                    entries = ahead
             # The displacement need not be the first slot. MSVC's memmove
             # dispatches its backward tail through `jmp [ecx*4 + LAST]`, the
             # table's last entry, with the index counting down from there --
@@ -359,10 +390,11 @@ class DisasmEngine:
             # the one entry known to be real. Not of the whole forward run:
             # that can over-read into a following byte-index table, whose
             # `00 01 02 00` is itself an in-section address, and a window that
-            # wide let HL2's `leave; ret 4` in as a slot.
-            ARM_WINDOW = 0x400
+            # wide let HL2's `leave; ret 4` in as a slot. A table measured one
+            # slot on has nothing below it: slot 0 is not a pointer.
             sites = self._jt_sites.get(tbl, ())
-            anchor = self.image.read_u32_at_va(tbl) if entries else None
+            anchor = (self.image.read_u32_at_va(tbl)
+                      if entries and tbl not in self._jt_base.values() else None)
             back = 0
             while anchor is not None and entries + back < max_entries:
                 slot = tbl - (back + 1) * 4
@@ -539,6 +571,12 @@ class DisasmEngine:
         Returns the jump target, or None if the block rets, runs long, or ends
         in something that is not a direct jmp.
         """
+        key = (addr, max_insns)
+        if key not in self._tail_jumps:
+            self._tail_jumps[key] = self._block_tail_jump(addr, max_insns)
+        return self._tail_jumps[key]
+
+    def _block_tail_jump(self, addr, max_insns):
         section = self.image.get_section_at_va(addr)
         if section is None or not section.executable:
             return None
@@ -550,21 +588,20 @@ class DisasmEngine:
             return None
 
         count = 0
-        for decoded in self._cs.disasm(data, addr):
+        for _, _, mnemonic, op_str in self._lite.disasm_lite(data, addr):
             count += 1
             if count > max_insns:
                 return None
-            mnemonic = decoded.mnemonic.lower()
+            mnemonic = mnemonic.lower()
             if mnemonic in config.RET_MNEMONICS:
                 return None                 # a ret block: not this shape
             if mnemonic in config.JMP_MNEMONICS:
+                # A direct jmp prints its target as a bare number; an
+                # indirect one names a register or memory: nothing to name.
                 try:
-                    ops = decoded.operands
-                except Exception:
+                    return int(op_str, 0) & 0xFFFFFFFF
+                except ValueError:
                     return None
-                if not ops or ops[0].type != CS_OP_IMM:
-                    return None             # indirect: nothing to name
-                return ops[0].imm & 0xFFFFFFFF
         return None
 
     def probes_as_returning_body(self, addr: int,
@@ -723,7 +760,12 @@ class DisasmEngine:
                         for kind in ("MODIFY", "SET", "RESET", "UNDEFINED"))}
                 if not pending or insn.mnemonic in ("call", "jmp", "ret", "retn"):
                     break
-        decoder = Disassembler()
+        # One decoder for every probe: the sweep probes tens of thousands of
+        # gaps, often the same bytes again, and each probe re-decodes its gap
+        # whenever a switch adds arms. The probe only reads the instructions.
+        decoder = self.__dict__.get("_probe_decoder")
+        if decoder is None:
+            decoder = self._probe_decoder = Disassembler(cache_cfg_decodes=True)
         entries = {addr}
         tables = {}
         indirect_tails = set()
