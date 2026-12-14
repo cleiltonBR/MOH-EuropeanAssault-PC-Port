@@ -113,6 +113,10 @@ extern "C" void mcpx_apu_idx3_heartbeat(long*, long*, long*, long*, long*, long*
  * detector de spin (kernel_bridge.c) e contador de spins barrados. */
 extern "C" volatile unsigned long g_moh_game_frames = 0;
 extern "C" volatile long g_moh_idx3_gate_blocked;
+/* Lote M: contadores do detector de spin (kernel_bridge.c). */
+extern "C" volatile long g_moh_idx3_spin_enters;
+extern "C" volatile long g_moh_idx3_hot_windows;
+extern "C" volatile long g_moh_idx3_accum;
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3336,7 +3340,9 @@ void heartbeatThreadMain() {
                      " au_underruns=%u au_queued=%d au_loop_notify=%ld"
                      " snd_obj=0x%08X snd_voice=0x%08X snd_state=0x%04lX"
                      " idx3_armed=%ld idx3_arms=%ld idx3_posts=%ld"
-                     " list_posts=%ld retire=%ld/%ld idx3_gate_blocked=%ld",
+                     " list_posts=%ld retire=%ld/%ld idx3_gate_blocked=%ld"
+                     " idx3_spin_enters=%ld idx3_hot_windows=%ld"
+                     " idx3_accum=%ld",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
                      pAge, pPxNz, pPxMax,
                      (unsigned long long)padReads,
@@ -3345,7 +3351,10 @@ void heartbeatThreadMain() {
                      (long)g_apu_loop_notify_fired,
                      sndObj, sndVoice, (unsigned long)sndState,
                      idx3Armed, idx3Arms, idx3Posts, listPosts,
-                     retirePres, retireClr, (long)g_moh_idx3_gate_blocked);
+                     retirePres, retireClr, (long)g_moh_idx3_gate_blocked,
+                     (long)g_moh_idx3_spin_enters,
+                     (long)g_moh_idx3_hot_windows,
+                     (long)g_moh_idx3_accum);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
@@ -7303,7 +7312,8 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
-    appendRuntimeLog("[LOTE-L] gatilho IDX3 corrigido (Lote K armou no logo EA e congelou): so arma com spin sustentado >=4000 ms de janelas >1000 enters/s (RECOMP_APU_IDX3_SUSTAIN_MS) E game_frames>=200 (RECOMP_APU_IDX3_MIN_FRAMES); rajada do logo barrada com log [IDX3-GATE] + heartbeat idx3_gate_blocked; ambos =0 reproduz Lote K; mecanismo IDX3/LIST_POST/IDLE_RETIRE intocado");
+    appendRuntimeLog("[LOTE-M] gatilho IDX3 por acumulo (Lote L barrou o logo mas nunca armou no Start: spin intermitente, janela fria zerava o episodio): mantem game_frames>=200 (RECOMP_APU_IDX3_MIN_FRAMES) e arma com >=2000 enters especificos em janela deslizante de 10 s cobrindo span >=3000 ms (RECOMP_APU_IDX3_ACCUM_ENTERS/WINDOW_MS/SPAN_MS); ACCUM_ENTERS=0 e MIN_FRAMES=0 reproduz Lote K; heartbeat idx3_spin_enters/idx3_hot_windows/idx3_accum; mecanismo IDX3/LIST_POST/IDLE_RETIRE intocado");
+    appendRuntimeLog("[LOTE-L] gatilho IDX3 corrigido (Lote K armou no logo EA e congelou): so arma com spin sustentado >=4000 ms de janelas >1000 enters/s E game_frames>=200; rajada do logo barrada com log [IDX3-GATE] + heartbeat idx3_gate_blocked; mecanismo intocado");
     appendRuntimeLog("[LOTE-K] IDX3 sob demanda + LIST_POST + IDLE_RETIRE (mecanismo XRecomp v11-v14, MIT): slot indice 3 so ao detectar spin teardown cs=0x002F48D8 caller=0x002EBF98, slot3 nos membros das listas DSOUND, trap FEV idle limpa 0x8000; switches RECOMP_APU_IDX3_ONDEMAND/RECOMP_APU_IDX3_LIST_POST/RECOMP_APU_IDLE_RETIRE =0 restaura Lote J");
     appendRuntimeLog("[LOTE-J] diagnostic: per-slot notifier counters + [LOOPWATCH] loop voices/notifier bytes + heartbeat snd_obj/snd_voice/snd_state (MEM16(voice+0x12)); Lote I proved SSLA claimed but guest never leaves the DirectSound wait");
     appendRuntimeLog("[LOTE-I] loop-wrap notifier coalesced (valid-byte edge + 100ms cap, RECOMP_APU_LOOP_COALESCE); Lote H storm was ~6000 fires/s, EA logo frozen; ");
