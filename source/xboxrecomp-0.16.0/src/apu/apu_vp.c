@@ -370,6 +370,330 @@ void mcpx_apu_loop_watch(MCPXAPUState *d)
 #endif
 }
 
+
+/* ============================================================
+ * Lote K: mecanismo provado no fork XRecomp v11-v14 (MIT,
+ * cleiltonBR/Xrecomp logs-compartilhar 639c5808/c7f9f67/
+ * db0c1c0/57eba48) para destravar a espera DirectSound que
+ * mantem o Start preto neste port (mesmo spin cs=0x002F48D8
+ * caller=0x002EBF98 dos Lotes F-J):
+ *  - v11: o metodo done guest (vtable+0x18) le o slot notifier
+ *    indice 3; este runtime postava o indice 0 (SSLA_DONE).
+ *    Postar idx3 desde o boot encerra vozes cedo (logo EA
+ *    congela, igual VOICE_OFF Lote G): nunca no boot/menu.
+ *  - v12: armar idx3 sob demanda ao detectar o spin do
+ *    teardown (detector em kernel_bridge.c, limiar calibrado
+ *    p/ a taxa deste port ~6,7k enters/s no Lote I).
+ *  - v13: LIST_POST escreve slot3=1 direto nos membros das
+ *    listas DSOUND (ctx+0x488/490/498 no voice+0x4C,
+ *    ctx+0x4A0 no voice+0x54) enquanto armado -- o buffer do
+ *    teardown (HW paradas, sem wrap) nunca recebia pelo wrap.
+ *    Consumo provado: word 0x030B->0x8101, mas 0x8000 mantem
+ *    PLAYING.
+ *  - v14: IDLE_RETIRE apresenta o trap FEV idle
+ *    (SE2FE_IDLE_VOICE) do ultimo HW ao membro preso
+ *    ((word&0x8001)==0x8001, cls<3, nhw>0) apos o arme; so o
+ *    retire guest limpa 0x8000. No fork destravou a missao.
+ * Switches (default on, =0 restaura Lote J):
+ * RECOMP_APU_IDX3_ONDEMAND, RECOMP_APU_IDX3_LIST_POST,
+ * RECOMP_APU_IDLE_RETIRE. Dosagem: janela 5 s, teto 64 posts
+ * de wrap, LIST_POST/RETIRE 1 ciclo/500 ms, 1 trap/ciclo.
+ * ctx DSOUND capturado no executor de DPC (kernel_bridge.c)
+ * e validado pelas 4 cabecas de lista (layout generico da
+ * lib DSOUND, sem enderecos do titulo no mecanismo).
+ * ============================================================ */
+static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument);
+
+#define IDX3_OD_WINDOW_MS 5000u
+#define IDX3_OD_MAX_POSTS 64
+static int s_idx3_ondemand = -1, s_list_post_sw = -1, s_idle_retire_sw = -1;
+static volatile int s_idx3_armed;
+static volatile uint32_t s_idx3_deadline_ms, s_idx3_last_arm_ms;
+static volatile long s_idx3_arms, s_idx3_od_posts, s_idx3_od_window;
+static volatile long s_list_posts, s_list_post_calls;
+static volatile long s_retire_presented, s_retire_cleared;
+static volatile long s_retire_still, s_retire_blocked;
+static volatile uint32_t s_ds_ctx;
+static MCPXAPUState *s_idx3_d;
+static uint32_t s_list_post_last_ms, s_retire_last_ms;
+static uint32_t s_retire_pending_voice;
+static int s_retire_pending_word, s_retire_pending_hw;
+static int s_retire_log_left = 16;
+
+static int lotek_switch(int *slot, const char *name)
+{
+    if (*slot < 0) {
+        const char *e = getenv(name);
+        *slot = !(e && *e && !strcmp(e, "0"));
+    }
+    return *slot;
+}
+
+static void lotek_log(const char *line)
+{
+    fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+    moh_android_log(line);
+#endif
+}
+
+static int snd_ptr_sane(uint32_t p)
+{
+    return (p >= 0x10000 && p < 0x04000000) ||
+           (p >= 0x80000000u && p < 0x84000000u);
+}
+
+static const struct { uint32_t head, node; } s_ds_lists[4] = {
+    { 0x488, 0x4C }, { 0x490, 0x4C }, { 0x498, 0x4C }, { 0x4A0, 0x54 },
+};
+
+static int ds_ctx_valid(uint32_t ctx)
+{
+    if (!g_apu_ram_ptr || !snd_ptr_sane(ctx))
+        return 0;
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int li = 0; li < 4; li++) {
+        uint32_t head = ctx + s_ds_lists[li].head;
+        uint32_t flink = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head);
+        uint32_t blink = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head + 4);
+        int fl_ok = flink == head || (flink ^ 0x80000000u) == head ||
+                    snd_ptr_sane(flink);
+        int bl_ok = blink == head || (blink ^ 0x80000000u) == head ||
+                    snd_ptr_sane(blink);
+        if (!fl_ok || !bl_ok)
+            return 0;
+    }
+    return 1;
+}
+
+struct ds_member { uint32_t voice, slots; int cls, nhw, word, s3_lo, s3_win; };
+
+static int ds_snapshot(uint32_t ctx, struct ds_member *m, int max)
+{
+    int n = 0;
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int li = 0; li < 4; li++) {
+        uint32_t head = ctx + s_ds_lists[li].head;
+        uint32_t node = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head);
+        int count = 0;
+        while (node != head && count < 64) {
+            if ((node ^ 0x80000000u) == head)
+                break; /* alias end */
+            if (!snd_ptr_sane(node) || node < s_ds_lists[li].node)
+                break; /* BAD node: para esta lista */
+            uint32_t objv = node - s_ds_lists[li].node;
+            uint32_t oa = objv & 0x03FFFFFFu;
+            if (n < max) {
+                struct ds_member *e = &m[n++];
+                e->voice = objv;
+                e->cls = g_apu_ram_ptr[oa + 0x65];
+                e->nhw = g_apu_ram_ptr[oa + 0x64];
+                e->word = *(uint16_t *)(g_apu_ram_ptr + oa + 0x12);
+                e->slots = *(uint32_t *)(g_apu_ram_ptr + oa + 0x68);
+                e->s3_lo = e->s3_win = -1;
+                if (snd_ptr_sane(e->slots)) {
+                    uint32_t sa = e->slots & 0x03FFFFFFu;
+                    e->s3_lo = g_apu_ram_ptr[sa + 0x3F];
+                    e->s3_win = g_apu_ram_ptr[0x80000000u + sa + 0x3F];
+                }
+            }
+            node = *(uint32_t *)(g_apu_ram_ptr + (node & 0x03FFFFFFu));
+            count++;
+        }
+    }
+    return n;
+}
+
+static void idle_retire_maybe(const char *why)
+{
+    if (!lotek_switch(&s_idle_retire_sw, "RECOMP_APU_IDLE_RETIRE"))
+        return;
+    MCPXAPUState *d = s_idx3_d;
+    if (!d || !g_apu_ram_ptr)
+        return;
+    if (!s_idx3_armed && s_idx3_arms == 0)
+        return; /* boot/menu intocados ate o primeiro spin */
+    uint32_t ctx = s_ds_ctx;
+    if (!ds_ctx_valid(ctx))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_retire_last_ms < 500)
+        return;
+    s_retire_last_ms = now;
+    char line[256];
+    if (s_retire_pending_voice) {
+        uint32_t va = s_retire_pending_voice & 0x03FFFFFFu;
+        int w = *(uint16_t *)(g_apu_ram_ptr + va + 0x12);
+        int cls = g_apu_ram_ptr[va + 0x65];
+        if (w & 0x8000) s_retire_still++; else s_retire_cleared++;
+        if (s_retire_log_left > 0) {
+            s_retire_log_left--;
+            snprintf(line, sizeof(line),
+                     "[RETIRE] result voice=0x%08X hw=%d word %04X->%04X "
+                     "cls=%d %s presented=%ld cleared=%ld still=%ld blocked=%ld",
+                     s_retire_pending_voice, s_retire_pending_hw,
+                     s_retire_pending_word, w, cls,
+                     (w & 0x8000) ? "STILL-8000" : "CLEARED",
+                     s_retire_presented, s_retire_cleared,
+                     s_retire_still, s_retire_blocked);
+            lotek_log(line);
+        }
+        s_retire_pending_voice = 0;
+    }
+    struct ds_member m[64];
+    int n = ds_snapshot(ctx, m, 64);
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int i = 0; i < n; i++) {
+        if ((m[i].word & 0x8001) != 0x8001 || m[i].nhw <= 0 || m[i].cls >= 3)
+            continue;
+        uint32_t va = m[i].voice & 0x03FFFFFFu;
+        int last_hw = *(uint16_t *)(g_apu_ram_ptr + va + m[i].nhw * 2 + 0xA);
+        uint32_t ctx84 = *(uint32_t *)(g_apu_ram_ptr + ca + 0x84);
+        uint32_t map = last_hw < 0x100 ?
+            *(uint32_t *)(g_apu_ram_ptr + ca + 0x88 + last_hw * 4) : 0;
+        uint32_t flink = *(uint32_t *)(g_apu_ram_ptr + va + 0x4C);
+        int linked = flink != m[i].voice + 0x4C;
+        int gate = !!(d->regs[NV_PAPU_FETFORCE1] &
+                      NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE);
+        int trapped = (d->regs[NV_PAPU_FECTL] &
+                       NV_PAPU_FECTL_FEMETHMODE) ==
+                      NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+        if (last_hw >= MCPX_HW_MAX_VOICES || trapped || !gate) {
+            s_retire_blocked++;
+            if (s_retire_log_left > 0) {
+                s_retire_log_left--;
+                snprintf(line, sizeof(line),
+                         "[RETIRE] blocked why=%s voice=0x%08X cls=%d word=%04X "
+                         "nhw=%d last_hw=%d ctx84=%u map_ok=%d linked=%d "
+                         "gate=%d trapped=%d blocked=%ld",
+                         why, m[i].voice, m[i].cls, m[i].word, m[i].nhw,
+                         last_hw, ctx84, map == m[i].voice, linked, gate,
+                         trapped, s_retire_blocked);
+                lotek_log(line);
+            }
+            return;
+        }
+        fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)last_hw);
+        s_retire_presented++;
+        s_retire_pending_voice = m[i].voice;
+        s_retire_pending_word = m[i].word;
+        s_retire_pending_hw = last_hw;
+        if (s_retire_log_left > 0) {
+            s_retire_log_left--;
+            snprintf(line, sizeof(line),
+                     "[RETIRE] present why=%s voice=0x%08X cls=%d word=%04X "
+                     "nhw=%d last_hw=%d ctx84=%u map_ok=%d linked=%d gate=%d "
+                     "presented=%ld",
+                     why, m[i].voice, m[i].cls, m[i].word, m[i].nhw,
+                     last_hw, ctx84, map == m[i].voice, linked, gate,
+                     s_retire_presented);
+            lotek_log(line);
+        }
+        return; /* um trap por ciclo */
+    }
+}
+
+static void idx3_list_post_maybe(const char *why)
+{
+    if (!lotek_switch(&s_list_post_sw, "RECOMP_APU_IDX3_LIST_POST"))
+        return;
+    if (!s_idx3_armed || !g_apu_ram_ptr)
+        return;
+    uint32_t ctx = s_ds_ctx;
+    if (!ds_ctx_valid(ctx))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_list_post_last_ms < 500)
+        return;
+    s_list_post_last_ms = now;
+    struct ds_member m[64];
+    int n = ds_snapshot(ctx, m, 64);
+    int posted = 0;
+    for (int i = 0; i < n; i++) {
+        if (!snd_ptr_sane(m[i].slots))
+            continue;
+        if (m[i].s3_lo == 1 && m[i].s3_win == 1)
+            continue;
+        uint32_t sa = m[i].slots & 0x03FFFFFFu;
+        g_apu_ram_ptr[sa + 0x3E] = 1;
+        g_apu_ram_ptr[sa + 0x3F] = 1;
+        g_apu_ram_ptr[0x80000000u + sa + 0x3E] = 1;
+        g_apu_ram_ptr[0x80000000u + sa + 0x3F] = 1;
+        posted++;
+    }
+    idle_retire_maybe(why);
+    s_list_posts += posted;
+    s_list_post_calls++;
+    if (s_list_post_calls <= 8 || posted > 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[IDX3] list-post why=%s ctx=0x%08X members=%d posted=%d "
+                 "total_posts=%ld arms=%ld",
+                 why, ctx, n, posted, s_list_posts, s_idx3_arms);
+        lotek_log(line);
+    }
+}
+
+/* Chamado do detector de spin (kernel_bridge.c, thread guest). */
+void mcpx_apu_idx3_arm_ondemand(uint32_t cs, uint32_t caller)
+{
+    if (!lotek_switch(&s_idx3_ondemand, "RECOMP_APU_IDX3_ONDEMAND"))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (s_idx3_armed && now - s_idx3_last_arm_ms < IDX3_OD_WINDOW_MS)
+        return; /* janela vigente; spin persistente rearma apos 5 s */
+    s_idx3_last_arm_ms = now;
+    s_idx3_deadline_ms = now + IDX3_OD_WINDOW_MS;
+    s_idx3_od_window = 0;
+    s_idx3_arms++;
+    s_idx3_armed = 1;
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[IDX3] ARMED arm=%ld cs=0x%08X caller=0x%08X window_ms=%u "
+             "max_posts=%d od_posts=%ld list_posts=%ld",
+             s_idx3_arms, cs, caller, IDX3_OD_WINDOW_MS,
+             IDX3_OD_MAX_POSTS, s_idx3_od_posts, s_list_posts);
+    lotek_log(line);
+    idx3_list_post_maybe("arm");
+}
+
+/* Executor de DPC (kernel_bridge.c): captura o ctx DSOUND. */
+void mcpx_apu_dpc_ctx_note(uint32_t context)
+{
+    if (context && ds_ctx_valid(context))
+        s_ds_ctx = context;
+    if (s_idx3_armed)
+        idx3_list_post_maybe("dpc");
+}
+
+/* Heartbeat (native_entry.cpp): contadores + ciclo dosado. */
+void mcpx_apu_idx3_heartbeat(long *armed, long *arms, long *od_posts,
+                             long *list_posts, long *retire_presented,
+                             long *retire_cleared)
+{
+    if (s_idx3_armed &&
+        (uint32_t)GetTickCount() > s_idx3_deadline_ms) {
+        s_idx3_armed = 0;
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "[IDX3] DISARMED timeout arms=%ld od_posts=%ld "
+                 "list_posts=%ld retire=%ld/%ld",
+                 s_idx3_arms, s_idx3_od_posts, s_list_posts,
+                 s_retire_presented, s_retire_cleared);
+        lotek_log(line);
+    }
+    if (s_idx3_armed)
+        idx3_list_post_maybe("heartbeat");
+    else
+        idle_retire_maybe("heartbeat");
+    *armed = s_idx3_armed;
+    *arms = s_idx3_arms;
+    *od_posts = s_idx3_od_posts;
+    *list_posts = s_list_posts;
+    *retire_presented = s_retire_presented;
+    *retire_cleared = s_retire_cleared;
+}
+
 /* ============================================================
  * Voice off / lock
  * ============================================================ */
@@ -2796,9 +3120,31 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
                     InterlockedIncrement(&g_apu_loop_wraps[v]);
                     g_apu_loop_ebo[v] = ebo;
                 }
+                s_idx3_d = d;
+                if (s_idx3_armed)
+                    idx3_list_post_maybe("wrap");
                 if (apu_loop_notify() && apu_loop_notify_due(d, v)) {
                     set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
                                       NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                    if (s_idx3_armed && s_idx3_od_window < IDX3_OD_MAX_POSTS) {
+                        /* Lote K v11/v12: slot indice 3, so armado. */
+                        set_notify_status(d, v, 3,
+                                          NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                        if (g_apu_ram_ptr) {
+                            uint32_t a3 = (d->regs[NV_PAPU_FENADDR] +
+                                16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                                      v * MCPX_HW_NOTIFIER_COUNT + 3))
+                                & 0x03FFFFFFu;
+                            g_apu_ram_ptr[a3 + 14] = 1;
+                            g_apu_ram_ptr[a3 + 15] =
+                                NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS;
+                            g_apu_ram_ptr[0x80000000u + a3 + 14] = 1;
+                            g_apu_ram_ptr[0x80000000u + a3 + 15] =
+                                NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS;
+                        }
+                        s_idx3_od_posts++;
+                        s_idx3_od_window++;
+                    }
                     if (apu_loop_voice_off())
                         set_notify_status(d, v, MCPX_HW_NOTIFIER_VOICE_OFF,
                                           NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);

@@ -2348,6 +2348,27 @@ static void bridge_RtlEnterCriticalSection(void)
      * still blocked on a different CS. */
     g_moh_blocked_cs_va = cs_va;
     moh_thread_call_note(g_xbox_kernel_caller, 277, 1, cs_va);
+    {   /* Lote K: detector do spin de teardown DirectSound
+         * (cs/caller do GetStatus, Lotes F-J). Limiar calibrado
+         * p/ este port: Lote I mediu ~6,7k enters/s no spin
+         * (fork XRecomp: 1,4M/s, limiar 50k). 1000 enters do
+         * mesmo cs+caller em 1 s nao ocorre em uso normal. */
+        static volatile uint32_t s_spin_win_ms;
+        static volatile long s_spin_count;
+        if (cs_va == 0x002F48D8u && g_xbox_kernel_caller == 0x002EBF98u) {
+            uint32_t now = (uint32_t)GetTickCount();
+            if (now - s_spin_win_ms >= 1000) {
+                s_spin_win_ms = now;
+                s_spin_count = 0;
+            }
+            if (++s_spin_count >= 1000) {
+                extern void mcpx_apu_idx3_arm_ondemand(uint32_t, uint32_t);
+                mcpx_apu_idx3_arm_ondemand(cs_va, g_xbox_kernel_caller);
+                s_spin_count = 0;
+                s_spin_win_ms = now;
+            }
+        }
+    }
     xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs_va));
     g_eax = 0;
 }
@@ -3139,6 +3160,10 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     context = BRIDGE_MEM32(dpc_va + 16);
     if (!routine)
         return 0;
+    {   /* Lote K: captura ctx DSOUND p/ LIST_POST/IDLE_RETIRE. */
+        extern void mcpx_apu_dpc_ctx_note(uint32_t);
+        mcpx_apu_dpc_ctx_note(context);
+    }
 
     fn = recomp_lookup(routine);
     if (!fn) fn = recomp_lookup_manual(routine);

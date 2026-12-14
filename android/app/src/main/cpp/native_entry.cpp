@@ -107,6 +107,8 @@ extern "C" int xa2_queued_samples(void);
  * could not prove the notifier fired: its line went to stderr, which
  * the log ZIP does not capture. */
 extern "C" volatile long g_apu_loop_notify_fired;
+/* Lote K: IDX3 on-demand + LIST_POST + IDLE_RETIRE (apu_vp.c). */
+extern "C" void mcpx_apu_idx3_heartbeat(long*, long*, long*, long*, long*, long*);
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -3315,23 +3317,31 @@ void heartbeatThreadMain() {
             uint32_t sndObj = 0, sndVoice = 0, sndDword = 0;
             long sndState = -1;
             if (heapMem32(0x5239B8u, &sndObj) && sndObj &&
-                heapMem32(sndObj + 0x20u, &sndVoice) && sndVoice &&
+                heapMem32(sndObj + 0x04u, &sndVoice) && sndVoice &&
                 heapMem32(sndVoice + 0x10u, &sndDword))
                 sndState = (long)((sndDword >> 16) & 0xFFFFu);
+            long idx3Armed=0, idx3Arms=0, idx3Posts=0, listPosts=0,
+                 retirePres=0, retireClr=0;
+            mcpx_apu_idx3_heartbeat(&idx3Armed, &idx3Arms, &idx3Posts,
+                                    &listPosts, &retirePres, &retireClr);
             snprintf(presentInfo, sizeof(presentInfo),
                      " flips=%llu presents=%llu shown=%llu present_fail=%llu"
                      " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
                      " px_nonzero=%u px_max=0x%06X"
                      " pad_reads=%llu pad_delivered=%llu"
                      " au_underruns=%u au_queued=%d au_loop_notify=%ld"
-                     " snd_obj=0x%08X snd_voice=0x%08X snd_state=0x%04lX",
+                     " snd_obj=0x%08X snd_voice=0x%08X snd_state=0x%04lX"
+                     " idx3_armed=%ld idx3_arms=%ld idx3_posts=%ld"
+                     " list_posts=%ld retire=%ld/%ld",
                      pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
                      pAge, pPxNz, pPxMax,
                      (unsigned long long)padReads,
                      (unsigned long long)padDelivered,
                      xa2_underruns(), xa2_queued_samples(),
                      (long)g_apu_loop_notify_fired,
-                     sndObj, sndVoice, (unsigned long)sndState);
+                     sndObj, sndVoice, (unsigned long)sndState,
+                     idx3Armed, idx3Arms, idx3Posts, listPosts,
+                     retirePres, retireClr);
         }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
@@ -7289,6 +7299,7 @@ void initializeXboxRuntimeLocked() {
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
 #if defined(MOH_LOTE_A_XRECOMP_GEN)
+    appendRuntimeLog("[LOTE-K] IDX3 sob demanda + LIST_POST + IDLE_RETIRE (mecanismo XRecomp v11-v14, MIT): slot indice 3 so ao detectar spin teardown cs=0x002F48D8 caller=0x002EBF98, slot3 nos membros das listas DSOUND, trap FEV idle limpa 0x8000; switches RECOMP_APU_IDX3_ONDEMAND/RECOMP_APU_IDX3_LIST_POST/RECOMP_APU_IDLE_RETIRE =0 restaura Lote J");
     appendRuntimeLog("[LOTE-J] diagnostic: per-slot notifier counters + [LOOPWATCH] loop voices/notifier bytes + heartbeat snd_obj/snd_voice/snd_state (MEM16(voice+0x12)); Lote I proved SSLA claimed but guest never leaves the DirectSound wait");
     appendRuntimeLog("[LOTE-I] loop-wrap notifier coalesced (valid-byte edge + 100ms cap, RECOMP_APU_LOOP_COALESCE); Lote H storm was ~6000 fires/s, EA logo frozen; ");
     appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
