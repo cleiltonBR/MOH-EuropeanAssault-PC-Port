@@ -602,6 +602,10 @@ static void moh_bridge_logf(const char *fmt, ...)
 }
 #endif
 
+/* Lote L: episodios de spin barrados pelo gate do detector IDX3
+ * (rajada do logo ou frames insuficientes); heartbeat le daqui. */
+volatile long g_moh_idx3_gate_blocked;
+
 /* Round 5: per-thread held-lock set. Called from xbox_cs_note_owner (take)
  * and xbox_cs_clear_owner (release at depth 0) in kernel_rtl.c. The slot
  * owner alone cannot name the heap-lock holder -- the 15:07 log read
@@ -2348,24 +2352,130 @@ static void bridge_RtlEnterCriticalSection(void)
      * still blocked on a different CS. */
     g_moh_blocked_cs_va = cs_va;
     moh_thread_call_note(g_xbox_kernel_caller, 277, 1, cs_va);
-    {   /* Lote K: detector do spin de teardown DirectSound
+    {   /* Lote K/L: detector do spin de teardown DirectSound
          * (cs/caller do GetStatus, Lotes F-J). Limiar calibrado
          * p/ este port: Lote I mediu ~6,7k enters/s no spin
-         * (fork XRecomp: 1,4M/s, limiar 50k). 1000 enters do
-         * mesmo cs+caller em 1 s nao ocorre em uso normal. */
+         * (fork XRecomp: 1,4M/s, limiar 50k).
+         * Lote L: o Lote K armou ja no logo EA (congelou igual
+         * v11/Lote G, 7 vozes encerradas) porque no logo ha uma
+         * rajada de ~4,9k enters/s por ~2 s e depois cai p/
+         * ~700/s enquanto os logos passam; no Start preto o
+         * spin e sustentado ~6,7k/s por dezenas de segundos.
+         * So arma com spin SUSTENTADO: janelas de 1 s acima de
+         * 1000 enters consecutivas cobrindo >= sustain_ms
+         * (default 4000); janela fria ou lacuna zera o episodio.
+         * E gate de progresso: so arma com game_frames >=
+         * min_frames (default 200, logos ficam em dezenas).
+         * RECOMP_APU_IDX3_SUSTAIN_MS=0 e
+         * RECOMP_APU_IDX3_MIN_FRAMES=0 reproduzem o Lote K.
+         * Mecanismo IDX3/LIST_POST/IDLE_RETIRE intocado. */
         static volatile uint32_t s_spin_win_ms;
         static volatile long s_spin_count;
+        static volatile uint32_t s_episode_ms;
+        static volatile long s_hot_windows;
+        static volatile uint32_t s_gate_log_ms;
+        static long s_sustain_ms = -1, s_min_frames = -1;
         if (cs_va == 0x002F48D8u && g_xbox_kernel_caller == 0x002EBF98u) {
+            extern void mcpx_apu_idx3_arm_ondemand(uint32_t, uint32_t);
+#ifdef __ANDROID__
+            extern volatile unsigned long g_moh_game_frames;
+            unsigned long frames = g_moh_game_frames;
+#else
+            unsigned long frames = ~0ul;
+#endif
             uint32_t now = (uint32_t)GetTickCount();
-            if (now - s_spin_win_ms >= 1000) {
-                s_spin_win_ms = now;
-                s_spin_count = 0;
+            if (s_sustain_ms < 0) {
+                const char *e = getenv("RECOMP_APU_IDX3_SUSTAIN_MS");
+                s_sustain_ms = e ? atol(e) : 4000;
+                if (s_sustain_ms < 0) s_sustain_ms = 0;
+                e = getenv("RECOMP_APU_IDX3_MIN_FRAMES");
+                s_min_frames = e ? atol(e) : 200;
+                if (s_min_frames < 0) s_min_frames = 0;
             }
-            if (++s_spin_count >= 1000) {
-                extern void mcpx_apu_idx3_arm_ondemand(uint32_t, uint32_t);
-                mcpx_apu_idx3_arm_ondemand(cs_va, g_xbox_kernel_caller);
-                s_spin_count = 0;
-                s_spin_win_ms = now;
+            if (s_sustain_ms == 0 && s_min_frames == 0) {
+                /* Lote K exato: 1000 enters em 1 s arma. */
+                if (now - s_spin_win_ms >= 1000) {
+                    s_spin_win_ms = now;
+                    s_spin_count = 0;
+                }
+                if (++s_spin_count >= 1000) {
+                    mcpx_apu_idx3_arm_ondemand(cs_va,
+                                               g_xbox_kernel_caller);
+                    s_spin_count = 0;
+                    s_spin_win_ms = now;
+                }
+            } else {
+                if (!s_spin_win_ms) {
+                    s_spin_win_ms = now;
+                    s_spin_count = 0;
+                }
+                uint32_t elapsed = now - s_spin_win_ms;
+                if (elapsed >= 1000) {
+                    uint32_t windows = elapsed / 1000;
+                    if (windows == 1 && s_spin_count >= 1000) {
+                        if (!s_episode_ms)
+                            s_episode_ms = s_spin_win_ms;
+                        s_hot_windows++;
+                    } else {
+                        if (s_episode_ms) {
+                            /* Rajada barrada (logo): prova no log. */
+                            g_moh_idx3_gate_blocked++;
+                            if (now - s_gate_log_ms >= 5000) {
+                                s_gate_log_ms = now;
+#ifdef __ANDROID__
+                                moh_bridge_logf(
+                                    "[IDX3-GATE] rajada barrada: "
+                                    "hot_windows=%ld sustain_ms=%ld "
+                                    "frames=%lu gate_blocked=%ld",
+                                    s_hot_windows, s_sustain_ms, frames,
+                                    g_moh_idx3_gate_blocked);
+#else
+                                fprintf(stderr,
+                                    "[IDX3-GATE] rajada barrada: "
+                                    "hot_windows=%ld sustain_ms=%ld "
+                                    "frames=%lu gate_blocked=%ld\n",
+                                    s_hot_windows, s_sustain_ms, frames,
+                                    g_moh_idx3_gate_blocked);
+#endif
+                            }
+                        }
+                        s_episode_ms = 0;
+                        s_hot_windows = 0;
+                    }
+                    s_spin_win_ms = windows == 1
+                        ? s_spin_win_ms + 1000 : now;
+                    s_spin_count = 0;
+                }
+                s_spin_count++;
+                if (s_episode_ms &&
+                    now - s_episode_ms >= (uint32_t)s_sustain_ms) {
+                    if (frames >= (unsigned long)s_min_frames) {
+                        mcpx_apu_idx3_arm_ondemand(
+                            cs_va, g_xbox_kernel_caller);
+                        /* Rearma em ~1 s se o spin persistir
+                         * (apu_vp ignora dentro da janela de 5 s). */
+                        s_episode_ms = s_sustain_ms > 1000
+                            ? now - (uint32_t)s_sustain_ms + 1000 : now;
+                    } else if (now - s_gate_log_ms >= 5000) {
+                        s_gate_log_ms = now;
+                        g_moh_idx3_gate_blocked++;
+#ifdef __ANDROID__
+                        moh_bridge_logf(
+                            "[IDX3-GATE] spin sustentado barrado: "
+                            "frames=%lu min_frames=%ld sustain_ms=%ld "
+                            "gate_blocked=%ld",
+                            frames, s_min_frames, s_sustain_ms,
+                            g_moh_idx3_gate_blocked);
+#else
+                        fprintf(stderr,
+                            "[IDX3-GATE] spin sustentado barrado: "
+                            "frames=%lu min_frames=%ld sustain_ms=%ld "
+                            "gate_blocked=%ld\n",
+                            frames, s_min_frames, s_sustain_ms,
+                            g_moh_idx3_gate_blocked);
+#endif
+                    }
+                }
             }
         }
     }
