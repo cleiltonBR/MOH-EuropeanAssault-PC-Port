@@ -50,15 +50,8 @@ extern "C" int recomp_dispatch_init(void);
 extern "C" MCPXAPUState* g_apu_state;
 /* The recompiler models x86 registers as thread-local state. MemoryLayoutInit
  * initializes ESP to XBOX_STACK_TOP on this render/guest thread. */
-#if defined(__GNUC__) || defined(__clang__)
-extern __thread uint32_t g_esp, g_eax, g_ecx, g_edx;
-extern __thread uint32_t g_ebx, g_esi, g_edi;
-extern __thread uint32_t g_ebp;
-#else
-extern uint32_t g_esp, g_eax, g_ecx, g_edx;
-extern uint32_t g_ebx, g_esi, g_edi;
-extern uint32_t g_ebp;
-#endif
+/* Lote A: registers are g_cpu fields via kernel/xbox_memory_layout.h
+ * (included above); the old per-register TLS globals are gone. */
 #if defined(MOH_GENERATED_RECOMP_LINKED)
 extern volatile uint32_t g_icall_trace[16];
 extern volatile uint32_t g_icall_trace_idx;
@@ -90,11 +83,40 @@ extern "C" void xbox_cs_blocked_holder(uint32_t cs_va, uint32_t* tid,
 extern "C" int xbox_GuestCpuOn(void);
 extern "C" unsigned long xbox_GuestCpuOwner(void);
 extern "C" int xbox_GuestCpuWaiting(void);
+/* Lote B: back-edge hand-off (kernel_guest_cpu.c) and its request flag,
+ * for the sub_00149400 yield wrapper below. */
+extern "C" void xbox_GuestCpuPreempt(uint32_t va);
+extern "C" int32_t g_xbox_guest_cpu_preempt;
 #endif
 extern "C" int moh_android_is_foreground(void);
 
 extern "C" void d3d8_android_set_egl_surface(
     EGLDisplay display, EGLSurface surface, int width, int height);
+/* Lote D: guest-frame presentation (fb_present_android.c). */
+extern "C" void xbox_FramebufferAndroidSetEgl(void* display, void* surface,
+                                              void* context);
+extern "C" void xbox_FramebufferPresentStats(
+    unsigned long long* flips, unsigned long long* presents,
+    unsigned long long* shown, unsigned long long* fail,
+    unsigned int* draws, unsigned int* fb_va, unsigned int* pitch,
+    long long* age_ms, unsigned int* px_nonzero, unsigned int* px_max);
+/* Lote F: AAudio underrun/queue stats for the crackling diagnosis. */
+extern "C" unsigned xa2_underruns(void);
+extern "C" int xa2_queued_samples(void);
+/* Lote G: loop-wrap notifier fire count (apu_vp.c). The Lote F log
+ * could not prove the notifier fired: its line went to stderr, which
+ * the log ZIP does not capture. */
+extern "C" volatile long g_apu_loop_notify_fired;
+/* Lote K: IDX3 on-demand + LIST_POST + IDLE_RETIRE (apu_vp.c). */
+extern "C" void mcpx_apu_idx3_heartbeat(long*, long*, long*, long*, long*, long*);
+/* Lote L: espelho C de g_game_frames p/ o gate de progresso do
+ * detector de spin (kernel_bridge.c) e contador de spins barrados. */
+extern "C" volatile unsigned long g_moh_game_frames = 0;
+extern "C" volatile long g_moh_idx3_gate_blocked;
+/* Lote M: contadores do detector de spin (kernel_bridge.c). */
+extern "C" volatile long g_moh_idx3_spin_enters;
+extern "C" volatile long g_moh_idx3_hot_windows;
+extern "C" volatile long g_moh_idx3_accum;
 
 namespace {
 std::atomic<bool> g_running{false};
@@ -1786,6 +1808,78 @@ static bool moh_26dde0_hook_install(void)
     return true;
 }
 
+/* Lote B: guest-CPU yield at sub_00149400 entry (PLT/GOT redirect).
+ *
+ * WHY: the Lote A device log (2026-12-13) boots clean past every old
+ * guard, installs D3D/NV2A sync and then freezes before the menu:
+ * game_frames=3, cpu_owner=main, cpu_waiting=3-4 for 5 minutes. The
+ * main thread spins in sub_000C77A0, the EA stream object's
+ * wait-for-completion (obj 0x003C96F8, state +0x24 set to 1=open /
+ * 2=read by sub_000C8320/sub_000C83C0, cleared to 0 or 5 only by the
+ * XAPI overlapped completion routines sub_000C77E0/sub_000C78B0).
+ * That completion runs on the XAPI worker thread (tid 1011, parked in
+ * NtWaitForSingleObject on the queue event), which needs the guest
+ * CPU to run guest code. The wait loop's body -- sub_000115F0 (timer
+ * callback pump) and sub_00149400(0) (audio update) -- makes no
+ * kernel call (the thread snapshot's caller and cs_enters stay frozen
+ * for the whole session), and the generated code contains zero
+ * RECOMP_BACK_EDGE yields, so the holder never hands the CPU over:
+ * the exact deadlock kernel_guest_cpu.c's header warns about. On the
+ * console the scheduler preempts the spin; here nothing does. The CS
+ * in the heartbeat (holder 0, depth 0, enters==leaves) is stale
+ * snapshot state, not a CS deadlock.
+ *
+ * FIX: sub_00149400 is defined in recomp_0010.c and called cross-TU
+ * from the wait loop in recomp_0006.c, so a GOT wrapper sees every
+ * iteration. The wrapper applies RECOMP_BACK_EDGE semantics at that
+ * entry: only when a waiter past its quantum has raised
+ * g_xbox_guest_cpu_preempt does it hand the CPU over
+ * (xbox_GuestCpuPreempt, which itself refuses at DISPATCH_LEVEL and
+ * queues this thread behind the waiters), then runs the real audio
+ * update. No flag, no cost beyond one relaxed atomic load -- the
+ * same price a lifted back edge pays. Gated on RECOMP_149400_YIELD
+ * (default 1): =0 skips the install and the boot freezes as in the
+ * Lote A log. The generic root fix remains regenerating with
+ * --back-edge-yield; this is the incremental step that unblocks the
+ * boot without a new archive. */
+static void (*g_149400_real_fn)(void) = nullptr;
+static unsigned g_149400_yields_logged = 0;
+
+extern "C" void moh_149400_entry_hook(void)
+{
+    if (__atomic_load_n(&g_xbox_guest_cpu_preempt, __ATOMIC_RELAXED)) {
+        if (g_149400_yields_logged < 8) {
+            ++g_149400_yields_logged;
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "[149400] guest CPU yield #%u (cpu_waiting=%d)",
+                     g_149400_yields_logged, xbox_GuestCpuWaiting());
+            appendRuntimeLog(line);
+        }
+        xbox_GuestCpuPreempt(0x00149400u);
+    }
+    if (g_149400_real_fn) g_149400_real_fn();
+}
+
+static bool moh_149400_hook_install(void)
+{
+    static bool tried = false;
+    if (tried) return false;
+    tried = true;
+    const char* off = getenv("RECOMP_149400_YIELD");
+    if (off && *off == '0') {
+        appendRuntimeLog("[149400] entry hook skipped"
+                         " (RECOMP_149400_YIELD=0)");
+        return false;
+    }
+    void* real = moh_install_got_hook(
+        "149400", "sub_00149400",
+        (uintptr_t)&moh_149400_entry_hook);
+    if (!real) return false;
+    g_149400_real_fn = reinterpret_cast<void (*)(void)>(real);
+    return true;
+}
+
 /* Round 19: cap for the sub_000BF900 vertex count (arg2, see the
  * heartbeat). Default 65536 vertices -- far above any sane draw
  * batch, so a count above it can only be a garbage count. 0 disables
@@ -3209,6 +3303,59 @@ void heartbeatThreadMain() {
          * count (xbox_VblankCount, 0 while RECOMP_VBLANK is off or
          * no raise ever happened) and the title's own counter at
          * 0x38DC8C, which only game_vblank_callback advances. */
+        /* Lote D: presentation counters (fb_present_android.c) --
+         * flips=guest FLIP_STALLs, presents=Present calls, shown=frames
+         * that reached the screen, present_fail, last draws/fb/pitch and
+         * age of the last shown frame. */
+        char presentInfo[640] = {0};
+        {
+            unsigned long long pFlips = 0, pPresents = 0, pShown = 0, pFail = 0;
+            unsigned int pDraws = 0, pFb = 0, pPitch = 0;
+            unsigned int pPxNz = 0, pPxMax = 0;
+            long long pAge = -1;
+            uint64_t padReads = 0, padDelivered = 0;
+            xbox_FramebufferPresentStats(&pFlips, &pPresents, &pShown, &pFail,
+                                         &pDraws, &pFb, &pPitch, &pAge,
+                                         &pPxNz, &pPxMax);
+            moh_android_pad_stats(&padReads, &padDelivered);
+            /* Lote J: sample the DirectSound teardown buffer chain
+             * obj=MEM32(0x5239B8), voice=MEM32(obj+0x20), state word
+             * MEM16(voice+0x12) -- the word GetStatus spins on
+             * (PLAYING while (state&3)==3). -1 when unreadable. */
+            uint32_t sndObj = 0, sndVoice = 0, sndDword = 0;
+            long sndState = -1;
+            if (heapMem32(0x5239B8u, &sndObj) && sndObj &&
+                heapMem32(sndObj + 0x04u, &sndVoice) && sndVoice &&
+                heapMem32(sndVoice + 0x10u, &sndDword))
+                sndState = (long)((sndDword >> 16) & 0xFFFFu);
+            long idx3Armed=0, idx3Arms=0, idx3Posts=0, listPosts=0,
+                 retirePres=0, retireClr=0;
+            mcpx_apu_idx3_heartbeat(&idx3Armed, &idx3Arms, &idx3Posts,
+                                    &listPosts, &retirePres, &retireClr);
+            snprintf(presentInfo, sizeof(presentInfo),
+                     " flips=%llu presents=%llu shown=%llu present_fail=%llu"
+                     " last_draws=%u fb=0x%08X pitch=%u present_age_ms=%lld"
+                     " px_nonzero=%u px_max=0x%06X"
+                     " pad_reads=%llu pad_delivered=%llu"
+                     " au_underruns=%u au_queued=%d au_loop_notify=%ld"
+                     " snd_obj=0x%08X snd_voice=0x%08X snd_state=0x%04lX"
+                     " idx3_armed=%ld idx3_arms=%ld idx3_posts=%ld"
+                     " list_posts=%ld retire=%ld/%ld idx3_gate_blocked=%ld"
+                     " idx3_spin_enters=%ld idx3_hot_windows=%ld"
+                     " idx3_accum=%ld",
+                     pFlips, pPresents, pShown, pFail, pDraws, pFb, pPitch,
+                     pAge, pPxNz, pPxMax,
+                     (unsigned long long)padReads,
+                     (unsigned long long)padDelivered,
+                     xa2_underruns(), xa2_queued_samples(),
+                     (long)g_apu_loop_notify_fired,
+                     sndObj, sndVoice, (unsigned long)sndState,
+                     idx3Armed, idx3Arms, idx3Posts, listPosts,
+                     retirePres, retireClr, (long)g_moh_idx3_gate_blocked,
+                     (long)g_moh_idx3_spin_enters,
+                     (long)g_moh_idx3_hot_windows,
+                     (long)g_moh_idx3_accum);
+        }
         const uint32_t vblankCount = xbox_VblankCount();
         uint32_t gameVb = 0;
         (void)heapMem32(0x38DC8Cu, &gameVb);
@@ -3221,7 +3368,7 @@ void heartbeatThreadMain() {
                  " cs_enters=%d cs_leaves=%d"
                  " cpu_owner=%lu cpu_waiting=%d"
                  " stack_ret=0x%08X,0x%08X,0x%08X,0x%08X"
-                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s",
+                 " icall_ring=0x%08X,0x%08X,0x%08X,0x%08X%s%s",
                  ms / 1000, ms % 1000, g_runtime_stage.load(),
                  g_frames.load(), g_game_frames.load(), vblankCount, gameVb, esp, eax, ecx, edx,
                  (unsigned long long)g_icall_count, lastIcall,
@@ -3237,7 +3384,7 @@ void heartbeatThreadMain() {
                  g_icall_trace[(g_icall_trace_idx - 2u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 3u) & 15u],
                  g_icall_trace[(g_icall_trace_idx - 4u) & 15u],
-                 allocInfo);
+                 allocInfo, presentInfo);
         /* Round 7: rate-limit identical heartbeats while frozen. The
          * 16:20 shared log was 48 KiB of identical 2 s heartbeats and
          * the early lines (init, [WAIT] caps, [CS] RE-ENTRY) were cut
@@ -7164,6 +7311,16 @@ void initializeXboxRuntimeLocked() {
 
     logStep("BEGIN", "runtime switches (Windows parity)");
     appendRuntimeLog("Runtime: starting Xbox guest memory initialization");
+#if defined(MOH_LOTE_A_XRECOMP_GEN)
+    appendRuntimeLog("[LOTE-M] gatilho IDX3 por acumulo (Lote L barrou o logo mas nunca armou no Start: spin intermitente, janela fria zerava o episodio): mantem game_frames>=200 (RECOMP_APU_IDX3_MIN_FRAMES) e arma com >=2000 enters especificos em janela deslizante de 10 s cobrindo span >=3000 ms (RECOMP_APU_IDX3_ACCUM_ENTERS/WINDOW_MS/SPAN_MS); ACCUM_ENTERS=0 e MIN_FRAMES=0 reproduz Lote K; heartbeat idx3_spin_enters/idx3_hot_windows/idx3_accum; mecanismo IDX3/LIST_POST/IDLE_RETIRE intocado");
+    appendRuntimeLog("[LOTE-L] gatilho IDX3 corrigido (Lote K armou no logo EA e congelou): so arma com spin sustentado >=4000 ms de janelas >1000 enters/s E game_frames>=200; rajada do logo barrada com log [IDX3-GATE] + heartbeat idx3_gate_blocked; mecanismo intocado");
+    appendRuntimeLog("[LOTE-K] IDX3 sob demanda + LIST_POST + IDLE_RETIRE (mecanismo XRecomp v11-v14, MIT): slot indice 3 so ao detectar spin teardown cs=0x002F48D8 caller=0x002EBF98, slot3 nos membros das listas DSOUND, trap FEV idle limpa 0x8000; switches RECOMP_APU_IDX3_ONDEMAND/RECOMP_APU_IDX3_LIST_POST/RECOMP_APU_IDLE_RETIRE =0 restaura Lote J");
+    appendRuntimeLog("[LOTE-J] diagnostic: per-slot notifier counters + [LOOPWATCH] loop voices/notifier bytes + heartbeat snd_obj/snd_voice/snd_state (MEM16(voice+0x12)); Lote I proved SSLA claimed but guest never leaves the DirectSound wait");
+    appendRuntimeLog("[LOTE-I] loop-wrap notifier coalesced (valid-byte edge + 100ms cap, RECOMP_APU_LOOP_COALESCE); Lote H storm was ~6000 fires/s, EA logo frozen; ");
+    appendRuntimeLog("[LOTE-A] generated code: XRecomp 0.19.6 tools (cleiltonBR/Xrecomp c34529a) WITH --back-edge-yield (Lote C) + Lote D guest-flip EGL present (RECOMP_ANDROID_PRESENT), 0 unresolved stubs expected; guards from rounds 58-69 still armed and should stay silent");
+#else
+    appendRuntimeLog("[LOTE-A] generated code: private recompilation.zip (pre-Lote-A gen); XRecomp archive NOT in this build");
+#endif
     g_runtime_stage.store(1);
     g_runtime_status = "reserving the 4 GiB Xbox guest address window";
     /* Playbook ADR 0003: Android reserves the complete 32-bit guest VA range
@@ -7277,6 +7434,9 @@ void initializeXboxRuntimeLocked() {
         {"RECOMP_APU_LAG_BA", "00001E70-00001E7C"},
         {"RECOMP_APU_LAG_LOOP", "2400"},
         {"RECOMP_WAIT_CAP_MS", "10000"},
+        /* Lote D: present each guest flip on the EGL surface
+         * (fb_present_android.c); =0 restores capture-only. */
+        {"RECOMP_ANDROID_PRESENT", "1"},
     };
     for (const auto &kv : kMohRuntimeDefaults) {
         if (!getenv(kv[0]) && setenv(kv[0], kv[1], 1) != 0) {
@@ -7564,6 +7724,11 @@ void initializeXboxRuntimeLocked() {
      * spins in the free insert walk as before, with the widened
      * heartbeat repair gate as fallback. */
     moh_1f25f7_hook_install();
+    /* Lote B: install the sub_00149400 guest-CPU yield wrapper
+     * (PLT/GOT redirect) -- see moh_149400_hook_install above. A
+     * failed install only logs; the stream wait then starves the
+     * XAPI worker of the guest CPU as in the Lote A log. */
+    moh_149400_hook_install();
     logStep("BEGIN", "entry()");
     entry();
     logStep("END", "entry() returned");
@@ -7623,6 +7788,7 @@ void renderLoop(ANativeWindow* window) {
             surface = EGL_NO_SURFACE;
         }
         d3d8_android_set_egl_surface(EGL_NO_DISPLAY, EGL_NO_SURFACE, 0, 0);
+        xbox_FramebufferAndroidSetEgl(nullptr, nullptr, nullptr);
         if (window) { ANativeWindow_release(window); window = nullptr; }
         surface_attached = false;
     };
@@ -7641,6 +7807,7 @@ void renderLoop(ANativeWindow* window) {
         window = newWindow;
         surface_attached = true;
         d3d8_android_set_egl_surface(display, surface, (int)w, (int)h);
+        xbox_FramebufferAndroidSetEgl(display, surface, context);
         return true;
     };
     if (!attachSurface(window)) {
@@ -7700,8 +7867,19 @@ void renderLoop(ANativeWindow* window) {
                 appendRuntimeLog("UI: render thread accepted game start request");
                 std::lock_guard<std::mutex> lock(g_game_dir_mutex);
                 appendRuntimeLog("UI: game start request acquired game directory mutex");
+                /* Lote D: entry() blocks this thread for the whole
+                 * session, so the loop's Clear/Present never runs while
+                 * the game does (render_frames frozen, blue clear on
+                 * screen). Release the EGL context so the flip path
+                 * (fb_present_android.c, on the guest thread that kicked
+                 * the pushbuffer) can acquire it per present. */
+                eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                               EGL_NO_CONTEXT);
                 shutdownXboxRuntimeLocked();
                 initializeXboxRuntimeLocked();
+                if (surface_attached) {
+                    eglMakeCurrent(display, surface, surface, context);
+                }
                 {
                     char line[256];
                     snprintf(line, sizeof(line),
@@ -7756,7 +7934,8 @@ void renderLoop(ANativeWindow* window) {
 
 /* Called by the translated game's frame-limiter hook once the real game loop is active. */
 extern "C" void moh_android_note_frame(void) {
-    g_game_frames.fetch_add(1, std::memory_order_relaxed);
+    g_moh_game_frames =
+        (unsigned long)g_game_frames.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 /* Runtime-log sink for other translation units (e.g. the D3D/NV2A hook in
@@ -7844,21 +8023,26 @@ Java_com_cleiltonbr_moheuropeanassault_MainActivity_nativeStatus(JNIEnv* env, jo
      * answered "runtime ocupado" exactly while the guest was running. The
      * XBE fields below are import-time snapshots (see
      * nativeSetGameDirectory); everything else is atomic. */
-    char message[512];
+    char message[640];
     const bool xbeReady = hasGameXbe();
+    /* Lote D: shown= na linha de status da UI (frames guest na tela). */
+    unsigned long long pShown = 0, pFlips = 0;
+    xbox_FramebufferPresentStats(&pFlips, nullptr, &pShown, nullptr,
+                                 nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr);
     const long long entryMs = g_entry_start_ms.load();
     if (g_entry_running.load() && entryMs >= 0) {
         const long long elapsed = bootElapsedMs() - entryMs;
         snprintf(message, sizeof(message),
-            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). entry_running=1 elapsed=%llds.",
-            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            "stage=%d render_frames=%llu game_frames=%llu flips=%llu shown=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). entry_running=1 elapsed=%llds.",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), pFlips, pShown, static_cast<unsigned int>(g_error.load()),
             xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
             g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str(),
             elapsed / 1000);
     } else {
         snprintf(message, sizeof(message),
-            "stage=%d render_frames=%llu game_frames=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
-            g_stage.load(), g_frames.load(), g_game_frames.load(), static_cast<unsigned int>(g_error.load()),
+            "stage=%d render_frames=%llu game_frames=%llu flips=%llu shown=%llu error=0x%08X. XBE %s (%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
+            g_stage.load(), g_frames.load(), g_game_frames.load(), pFlips, pShown, static_cast<unsigned int>(g_error.load()),
             xbeReady ? "imported" : "not imported", g_xbe_bytes_cached, g_xbe_validation_cached,
             g_xbe_entry_cached, g_xbe_thunk_cached, g_runtime_stage.load(), g_runtime_status.c_str());
     }

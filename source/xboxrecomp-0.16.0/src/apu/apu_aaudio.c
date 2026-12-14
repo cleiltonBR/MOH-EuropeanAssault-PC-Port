@@ -12,12 +12,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include <stdlib.h>
 
 #include "apu_xaudio2.h"
 
 #define AA2_SAMPLE_RATE       48000
 #define AA2_CHANNELS          2
-#define AA2_BUFFER_COUNT      4
+/* Lote F: 8 bursts of device buffering (was 4). The APU producer
+ * thread shares the device with a spinning guest and the present
+ * path; with only 4 low-latency bursts queued the ring ran dry in
+ * bursts and the callback padded silence -- audible crackling in
+ * logos/cutscenes. RECOMP_AAUDIO_BUFFERS=4 restores the old depth. */
+#define AA2_BUFFER_COUNT      8
 #define AA2_RING_FRAMES       16384u
 #define AA2_RING_MASK         (AA2_RING_FRAMES - 1u)
 #define AA2_DEFAULT_BURST     256
@@ -36,6 +42,17 @@ static _Atomic unsigned g_underruns;
 static _Atomic int g_dry = 1;
 static int16_t g_ring[AA2_RING_FRAMES * AA2_CHANNELS];
 static int g_buffer_samples = AA2_DEFAULT_BURST;
+static int aa2_buffer_count(void)
+{
+    static int count = -1;
+    if (count < 0) {
+        const char *e = getenv("RECOMP_AAUDIO_BUFFERS");
+        count = e && *e ? atoi(e) : AA2_BUFFER_COUNT;
+        if (count < 2) count = 2;
+        if (count > 32) count = 32;
+    }
+    return count;
+}
 
 static aaudio_data_callback_result_t aa2_data_callback(
     AAudioStream *stream, void *user_data, void *audio_data, int32_t num_frames)
@@ -149,7 +166,7 @@ int xa2_init(void)
     /* Request four hardware bursts of buffering; the software ring remains
      * separately bounded and is what xa2_queued_samples reports. */
     AAudioStream_setBufferSizeInFrames(
-        g_stream, g_buffer_samples * AA2_BUFFER_COUNT);
+        g_stream, g_buffer_samples * aa2_buffer_count());
 
     result = AAudioStream_requestStart(g_stream);
     if (result != AAUDIO_OK) {
@@ -162,7 +179,7 @@ int xa2_init(void)
 
     atomic_store_explicit(&g_initialized, 1, memory_order_release);
     fprintf(stderr, "[AAudio] output active: 48 kHz stereo PCM16, %d-frame burst, %d bursts\n",
-            g_buffer_samples, AA2_BUFFER_COUNT);
+            g_buffer_samples, aa2_buffer_count());
     return 1;
 }
 
@@ -227,7 +244,7 @@ int xa2_get_buffer_size(void)
 
 int xa2_get_buffer_count(void)
 {
-    return AA2_BUFFER_COUNT;
+    return aa2_buffer_count();
 }
 
 int xa2_queued_samples(void)

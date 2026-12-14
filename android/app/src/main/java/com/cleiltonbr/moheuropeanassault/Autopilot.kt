@@ -27,7 +27,10 @@ import android.os.SystemClock
  * a repeatable route for fps measurement. A slow title (<<1 fps) needs
  * long holds: a tap that is shorter than one guest frame is lost.
  */
-class Autopilot(private val onState: (PadState) -> Unit) {
+class Autopilot(
+    private val onLog: (String) -> Unit = {},
+    private val onState: (PadState) -> Unit
+) {
 
     data class Step(val startS: Double, val durationS: Double, val state: PadState)
 
@@ -35,6 +38,7 @@ class Autopilot(private val onState: (PadState) -> Unit) {
     private var steps: List<Step> = emptyList()
     private var t0Ms: Long = 0L
     private var running = false
+    private var lastSig = ""
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
@@ -45,6 +49,14 @@ class Autopilot(private val onState: (PadState) -> Unit) {
                 if (t >= s.startS && t < s.startS + s.durationS) {
                     merged.mergeFrom(s.state); active = true
                 }
+            }
+            // Lote D: log each step edge so the shared log proves the script ran.
+            val sig = merged.buttons.toString() + "/" + merged.analog.joinToString(",")
+            if (sig != lastSig) {
+                lastSig = sig
+                onLog("Autopilot: t=" + String.format("%.1f", t) +
+                    "s buttons=0x" + merged.buttons.toString(16) +
+                    " A=" + merged.analog[PadAnalog.A])
             }
             onState(merged)
             if (active || steps.any { it.startS + it.durationS > t }) {

@@ -84,6 +84,30 @@ option(MOH_BUILD_GENERATED_RECOMP "Compile private generated game code for Andro
 set(RECOMP_GEN_DIR "" CACHE PATH "Private directory containing generated recompilation C sources")
 set(RECOMP_ROOT_DIR "" CACHE PATH "Private recompilation root containing dispatcher and unresolved stubs")
 if(MOH_BUILD_GENERATED_RECOMP)
+    # Lote A (2026-12-13): the XRecomp-generated game code ships in the
+    # private repo as a base64 tarball (the connector cannot push the
+    # binary zip). When present it wins over recompilation.zip, so one
+    # CI run builds exactly the Lote A gen; remove the archive from the
+    # private repo to fall back. The boot log line [LOTE-A] says which
+    # gen a build carries.
+    set(MOH_LOTE_A_ARCHIVE "$ENV{GITHUB_WORKSPACE}/private-generated/recompilation-lote-a.tar.gz.b64.00")
+    if(EXISTS "${MOH_LOTE_A_ARCHIVE}")
+        set(MOH_LOTE_A_DIR "${CMAKE_CURRENT_BINARY_DIR}/lote-a-gen")
+        file(MAKE_DIRECTORY "${MOH_LOTE_A_DIR}")
+        execute_process(
+            COMMAND bash -c "cat \"$ENV{GITHUB_WORKSPACE}/private-generated/recompilation-lote-a.tar.gz.b64.\"?? | base64 -d | tar --no-same-owner -xz -C '${MOH_LOTE_A_DIR}'"
+            RESULT_VARIABLE MOH_LOTE_A_RC)
+        if(NOT MOH_LOTE_A_RC EQUAL 0)
+            message(FATAL_ERROR "Lote A archive decode failed (${MOH_LOTE_A_RC})")
+        endif()
+        set(RECOMP_GEN_DIR "${MOH_LOTE_A_DIR}/gen")
+        set(RECOMP_ROOT_DIR "${MOH_LOTE_A_DIR}/gen")
+        add_compile_definitions(MOH_LOTE_A_XRECOMP_GEN=1)
+        # moh_android was created above, so the directory definition does
+        # not reach native_entry.cpp's boot log; add it to the target.
+        target_compile_definitions(moh_android PRIVATE MOH_LOTE_A_XRECOMP_GEN=1)
+        message(STATUS "Lote A: using XRecomp-generated code from ${MOH_LOTE_A_ARCHIVE}")
+    endif()
     if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         message(FATAL_ERROR "MOH_BUILD_GENERATED_RECOMP requires an Android arm64-v8a build")
     endif()
@@ -122,6 +146,10 @@ if(MOH_BUILD_GENERATED_RECOMP)
     target_compile_definitions(moh_generated_recomp_arm64 PRIVATE
         RECOMP_GENERATED_CODE=1
         MOH_ANDROID_RUNTIME=1
+        # Lote A: the gen's TLS-slot fast path needs API 29+ and real ELF
+        # TLS; this build is minSdk 26 with emulated TLS, so g_cpu is
+        # reached the plain way, exactly like the runtime reaches it.
+        RECOMP_CPU_SLOT=0
     )
     target_compile_options(moh_generated_recomp_arm64 PRIVATE
         -include "${CMAKE_CURRENT_SOURCE_DIR}/recomp_sse_compat.h"

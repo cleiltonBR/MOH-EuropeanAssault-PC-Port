@@ -77,6 +77,113 @@ static bool apu_ssl_advance(void)
     return s_ssl_advance != 0;
 }
 
+/* RECOMP_APU_LOOP_NOTIFY (default 1; =0 restores the old silence):
+ * a non-stream looping voice that wraps at its EBO fires the VP
+ * completion notifier + APU IRQ, as hardware does at the end of
+ * each pass. Without it, a DirectSound teardown waiting for a
+ * LOOPING buffer to finish (GetStatus while PLAYING, completion
+ * flag written by the guest notifier handler on the IRQ) waits
+ * forever: Medal of Honor: European Assault's front-end/mission
+ * load spins on voices of 31 silent samples looping endlessly
+ * (cs=0x002F48D8), menu black, pad never polled. */
+static int s_loop_notify = -1;
+
+static bool apu_loop_notify(void)
+{
+    if (s_loop_notify < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_NOTIFY");
+        s_loop_notify = !(e && *e && !strcmp(e, "0"));
+    }
+    return s_loop_notify != 0;
+}
+
+/* Lote G: the Lote F test log could not tell whether the loop notifier
+ * ever fired -- its [APU-LOOP-NOTIFY] line went to stderr, which the
+ * Android log ZIP does not capture, and the menu stayed black with
+ * pad_reads=0. Count every fire in a global the heartbeat prints
+ * (au_loop_notify=) and mirror the first few into the runtime log.
+ * Lote H: the VOICE_OFF slot (3) on the wrap is OFF by default
+ * (RECOMP_APU_LOOP_VOICE_OFF=1 re-enables). Lote G device test
+ * regressed: only 7 wraps fired (voices 64-67, 224-226, once each),
+ * then the voices stopped, game_frames froze at 29, flips at 38 and
+ * the EA logo stayed on screen -- the guest ISR/lib treated the
+ * VOICE_OFF status as voice-ended and wedged earlier than Lote F
+ * (which kept presenting the black menu at ~55 fps). SSLA_DONE only,
+ * as in Lote F, but now the counter proves whether it fires. */
+volatile long g_apu_loop_notify_fired;
+/* Lote J (diagnostic): per-slot notifier counters + per-voice loop-wrap
+ * record. Lote I proved the SSLA notifier fires coalesced (~70/s) and
+ * the guest ISR claims the IRQ, yet the guest never leaves the
+ * DirectSound wait (cs=0x002F48D8) and the state word GetStatus reads
+ * (MEM16(voice+0x12)) never leaves PLAYING. The slot is interpreted
+ * inside the per-buffer vtable+0x18 method (DPC sub_002EEEBE ->
+ * sub_002EE885), not in the ISR, so name what actually fires per slot
+ * and whether the guest consumes (clears) the valid byte per slot. */
+volatile long g_apu_notify_slot[4];
+volatile long g_apu_loop_wraps[256];
+volatile uint32_t g_apu_loop_ebo[256];
+static int s_loop_voice_off = -1;
+
+static bool apu_loop_voice_off(void)
+{
+    if (s_loop_voice_off < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_VOICE_OFF");
+        s_loop_voice_off = (e && *e && !strcmp(e, "1"));
+    }
+    return s_loop_voice_off != 0;
+}
+
+#ifdef __ANDROID__
+extern void moh_android_log(const char *message);
+#endif
+
+/* Lote I: coalesce the loop-wrap notifier. Lote H device log proved
+ * the SSLA notifier fires and the guest ISR claims the IRQ
+ * (raise==claimed), but a 31-sample loop wraps ~1500x/s per voice:
+ * au_loop_notify reached 427518 in ~70 s (~6000 fires/s over 4
+ * voices, ~1500 IRQ raises/s), game_frames froze at 27 and the EA
+ * logo never left the screen -- the notifier/IRQ storm starves the
+ * guest main thread spinning on cs=0x002F48D8 (~700 CS enters/s vs
+ * ~1.39M/s in XRecomp). The notifier is a status byte + valid byte
+ * the guest handler consumes; re-firing while the previous status
+ * is still unconsumed is redundant. Fire only when the valid byte
+ * was consumed (cleared) or 100 ms elapsed since the last fire for
+ * this voice, so a later teardown still gets its completion even
+ * if the handler never clears the byte. RECOMP_APU_LOOP_COALESCE=0
+ * restores fire-on-every-wrap (Lote F/H behaviour). */
+static int s_loop_coalesce = -1;
+static uint32_t s_loop_notify_last_ms[256];
+
+static bool apu_loop_coalesce(void)
+{
+    if (s_loop_coalesce < 0) {
+        const char *e = getenv("RECOMP_APU_LOOP_COALESCE");
+        s_loop_coalesce = !(e && *e && !strcmp(e, "0"));
+    }
+    return s_loop_coalesce != 0;
+}
+
+static bool apu_loop_notify_due(MCPXAPUState *d, uint32_t v)
+{
+    if (!apu_loop_coalesce() || v >= 256)
+        return true;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_loop_notify_last_ms[v] >= 100) {
+        s_loop_notify_last_ms[v] = now;
+        return true;
+    }
+    hwaddr notify_offset = d->regs[NV_PAPU_FENADDR];
+    notify_offset += 16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                           v * MCPX_HW_NOTIFIER_COUNT +
+                           MCPX_HW_NOTIFIER_SSLA_DONE);
+    notify_offset += 14; /* valid byte (status is at +15) */
+    if (ldub_phys(address_space_memory, notify_offset) == 0) {
+        s_loop_notify_last_ms[v] = now;
+        return true;
+    }
+    return false;
+}
+
 /* ============================================================
  * Voice list register table
  * ============================================================ */
@@ -104,6 +211,8 @@ static void set_notify_status(MCPXAPUState *d, uint32_t v, int notifier,
     stb_phys(address_space_memory, notify_offset, (uint8_t)status);
     stb_phys(address_space_memory, notify_offset - 1, 1);
     InterlockedIncrement(&g_apu_dbg_notify);
+    if (notifier >= 0 && notifier < 4)
+        InterlockedIncrement(&g_apu_notify_slot[notifier]);
 
     qatomic_or(&d->regs[NV_PAPU_ISTS],
                NV_PAPU_ISTS_FEVINTSTS | NV_PAPU_ISTS_FENINTSTS);
@@ -221,6 +330,368 @@ int mcpx_apu_active_voices(MCPXAPUState *d)
         if (voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE))
             n++;
     return n;
+}
+
+/* Lote J: one [LOOPWATCH] line per SNDWATCH tick: per-slot notifier
+ * totals and, for each voice seen wrapping in a loop, its wrap count,
+ * EBO and the valid/status bytes of all 4 notifier slots in guest
+ * memory. valid=1 stuck means the guest handler never consumed that
+ * slot; valid toggling 0 means it does. */
+void mcpx_apu_loop_watch(MCPXAPUState *d)
+{
+    char line[1024];
+    int n = snprintf(line, sizeof(line),
+                     "[LOOPWATCH] slot0=%ld slot1=%ld slot2=%ld slot3=%ld",
+                     g_apu_notify_slot[0], g_apu_notify_slot[1],
+                     g_apu_notify_slot[2], g_apu_notify_slot[3]);
+    int shown = 0;
+    for (uint32_t v = 0; v < 256 && shown < 12; v++) {
+        if (!g_apu_loop_wraps[v])
+            continue;
+        shown++;
+        n += snprintf(line + n, sizeof(line) - n,
+                      " v%u wraps=%ld ebo=%u nb=",
+                      v, g_apu_loop_wraps[v], g_apu_loop_ebo[v]);
+        for (int slot = 0; slot < 4; slot++) {
+            hwaddr off = d->regs[NV_PAPU_FENADDR] +
+                         16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                               v * MCPX_HW_NOTIFIER_COUNT + slot) + 14;
+            n += snprintf(line + n, sizeof(line) - n, "%02X/%02X%s",
+                          ldub_phys(address_space_memory, off),
+                          ldub_phys(address_space_memory, off + 1),
+                          slot < 3 ? "," : "");
+        }
+        if (n > (int)sizeof(line) - 96)
+            break;
+    }
+    fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+    moh_android_log(line);
+#endif
+}
+
+
+/* ============================================================
+ * Lote K: mecanismo provado no fork XRecomp v11-v14 (MIT,
+ * cleiltonBR/Xrecomp logs-compartilhar 639c5808/c7f9f67/
+ * db0c1c0/57eba48) para destravar a espera DirectSound que
+ * mantem o Start preto neste port (mesmo spin cs=0x002F48D8
+ * caller=0x002EBF98 dos Lotes F-J):
+ *  - v11: o metodo done guest (vtable+0x18) le o slot notifier
+ *    indice 3; este runtime postava o indice 0 (SSLA_DONE).
+ *    Postar idx3 desde o boot encerra vozes cedo (logo EA
+ *    congela, igual VOICE_OFF Lote G): nunca no boot/menu.
+ *  - v12: armar idx3 sob demanda ao detectar o spin do
+ *    teardown (detector em kernel_bridge.c, limiar calibrado
+ *    p/ a taxa deste port ~6,7k enters/s no Lote I).
+ *  - v13: LIST_POST escreve slot3=1 direto nos membros das
+ *    listas DSOUND (ctx+0x488/490/498 no voice+0x4C,
+ *    ctx+0x4A0 no voice+0x54) enquanto armado -- o buffer do
+ *    teardown (HW paradas, sem wrap) nunca recebia pelo wrap.
+ *    Consumo provado: word 0x030B->0x8101, mas 0x8000 mantem
+ *    PLAYING.
+ *  - v14: IDLE_RETIRE apresenta o trap FEV idle
+ *    (SE2FE_IDLE_VOICE) do ultimo HW ao membro preso
+ *    ((word&0x8001)==0x8001, cls<3, nhw>0) apos o arme; so o
+ *    retire guest limpa 0x8000. No fork destravou a missao.
+ * Switches (default on, =0 restaura Lote J):
+ * RECOMP_APU_IDX3_ONDEMAND, RECOMP_APU_IDX3_LIST_POST,
+ * RECOMP_APU_IDLE_RETIRE. Dosagem: janela 5 s, teto 64 posts
+ * de wrap, LIST_POST/RETIRE 1 ciclo/500 ms, 1 trap/ciclo.
+ * ctx DSOUND capturado no executor de DPC (kernel_bridge.c)
+ * e validado pelas 4 cabecas de lista (layout generico da
+ * lib DSOUND, sem enderecos do titulo no mecanismo).
+ * ============================================================ */
+static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument);
+
+#define IDX3_OD_WINDOW_MS 5000u
+#define IDX3_OD_MAX_POSTS 64
+static int s_idx3_ondemand = -1, s_list_post_sw = -1, s_idle_retire_sw = -1;
+static volatile int s_idx3_armed;
+static volatile uint32_t s_idx3_deadline_ms, s_idx3_last_arm_ms;
+static volatile long s_idx3_arms, s_idx3_od_posts, s_idx3_od_window;
+static volatile long s_list_posts, s_list_post_calls;
+static volatile long s_retire_presented, s_retire_cleared;
+static volatile long s_retire_still, s_retire_blocked;
+static volatile uint32_t s_ds_ctx;
+static MCPXAPUState *s_idx3_d;
+static uint32_t s_list_post_last_ms, s_retire_last_ms;
+static uint32_t s_retire_pending_voice;
+static int s_retire_pending_word, s_retire_pending_hw;
+static int s_retire_log_left = 16;
+
+static int lotek_switch(int *slot, const char *name)
+{
+    if (*slot < 0) {
+        const char *e = getenv(name);
+        *slot = !(e && *e && !strcmp(e, "0"));
+    }
+    return *slot;
+}
+
+static void lotek_log(const char *line)
+{
+    fprintf(stderr, "%s\n", line);
+#ifdef __ANDROID__
+    moh_android_log(line);
+#endif
+}
+
+static int snd_ptr_sane(uint32_t p)
+{
+    return (p >= 0x10000 && p < 0x04000000) ||
+           (p >= 0x80000000u && p < 0x84000000u);
+}
+
+static const struct { uint32_t head, node; } s_ds_lists[4] = {
+    { 0x488, 0x4C }, { 0x490, 0x4C }, { 0x498, 0x4C }, { 0x4A0, 0x54 },
+};
+
+static int ds_ctx_valid(uint32_t ctx)
+{
+    if (!g_apu_ram_ptr || !snd_ptr_sane(ctx))
+        return 0;
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int li = 0; li < 4; li++) {
+        uint32_t head = ctx + s_ds_lists[li].head;
+        uint32_t flink = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head);
+        uint32_t blink = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head + 4);
+        int fl_ok = flink == head || (flink ^ 0x80000000u) == head ||
+                    snd_ptr_sane(flink);
+        int bl_ok = blink == head || (blink ^ 0x80000000u) == head ||
+                    snd_ptr_sane(blink);
+        if (!fl_ok || !bl_ok)
+            return 0;
+    }
+    return 1;
+}
+
+struct ds_member { uint32_t voice, slots; int cls, nhw, word, s3_lo, s3_win; };
+
+static int ds_snapshot(uint32_t ctx, struct ds_member *m, int max)
+{
+    int n = 0;
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int li = 0; li < 4; li++) {
+        uint32_t head = ctx + s_ds_lists[li].head;
+        uint32_t node = *(uint32_t *)(g_apu_ram_ptr + ca + s_ds_lists[li].head);
+        int count = 0;
+        while (node != head && count < 64) {
+            if ((node ^ 0x80000000u) == head)
+                break; /* alias end */
+            if (!snd_ptr_sane(node) || node < s_ds_lists[li].node)
+                break; /* BAD node: para esta lista */
+            uint32_t objv = node - s_ds_lists[li].node;
+            uint32_t oa = objv & 0x03FFFFFFu;
+            if (n < max) {
+                struct ds_member *e = &m[n++];
+                e->voice = objv;
+                e->cls = g_apu_ram_ptr[oa + 0x65];
+                e->nhw = g_apu_ram_ptr[oa + 0x64];
+                e->word = *(uint16_t *)(g_apu_ram_ptr + oa + 0x12);
+                e->slots = *(uint32_t *)(g_apu_ram_ptr + oa + 0x68);
+                e->s3_lo = e->s3_win = -1;
+                if (snd_ptr_sane(e->slots)) {
+                    uint32_t sa = e->slots & 0x03FFFFFFu;
+                    e->s3_lo = g_apu_ram_ptr[sa + 0x3F];
+                    e->s3_win = g_apu_ram_ptr[0x80000000u + sa + 0x3F];
+                }
+            }
+            node = *(uint32_t *)(g_apu_ram_ptr + (node & 0x03FFFFFFu));
+            count++;
+        }
+    }
+    return n;
+}
+
+static void idle_retire_maybe(const char *why)
+{
+    if (!lotek_switch(&s_idle_retire_sw, "RECOMP_APU_IDLE_RETIRE"))
+        return;
+    MCPXAPUState *d = s_idx3_d;
+    if (!d || !g_apu_ram_ptr)
+        return;
+    if (!s_idx3_armed && s_idx3_arms == 0)
+        return; /* boot/menu intocados ate o primeiro spin */
+    uint32_t ctx = s_ds_ctx;
+    if (!ds_ctx_valid(ctx))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_retire_last_ms < 500)
+        return;
+    s_retire_last_ms = now;
+    char line[256];
+    if (s_retire_pending_voice) {
+        uint32_t va = s_retire_pending_voice & 0x03FFFFFFu;
+        int w = *(uint16_t *)(g_apu_ram_ptr + va + 0x12);
+        int cls = g_apu_ram_ptr[va + 0x65];
+        if (w & 0x8000) s_retire_still++; else s_retire_cleared++;
+        if (s_retire_log_left > 0) {
+            s_retire_log_left--;
+            snprintf(line, sizeof(line),
+                     "[RETIRE] result voice=0x%08X hw=%d word %04X->%04X "
+                     "cls=%d %s presented=%ld cleared=%ld still=%ld blocked=%ld",
+                     s_retire_pending_voice, s_retire_pending_hw,
+                     s_retire_pending_word, w, cls,
+                     (w & 0x8000) ? "STILL-8000" : "CLEARED",
+                     s_retire_presented, s_retire_cleared,
+                     s_retire_still, s_retire_blocked);
+            lotek_log(line);
+        }
+        s_retire_pending_voice = 0;
+    }
+    struct ds_member m[64];
+    int n = ds_snapshot(ctx, m, 64);
+    uint32_t ca = ctx & 0x03FFFFFFu;
+    for (int i = 0; i < n; i++) {
+        if ((m[i].word & 0x8001) != 0x8001 || m[i].nhw <= 0 || m[i].cls >= 3)
+            continue;
+        uint32_t va = m[i].voice & 0x03FFFFFFu;
+        int last_hw = *(uint16_t *)(g_apu_ram_ptr + va + m[i].nhw * 2 + 0xA);
+        uint32_t ctx84 = *(uint32_t *)(g_apu_ram_ptr + ca + 0x84);
+        uint32_t map = last_hw < 0x100 ?
+            *(uint32_t *)(g_apu_ram_ptr + ca + 0x88 + last_hw * 4) : 0;
+        uint32_t flink = *(uint32_t *)(g_apu_ram_ptr + va + 0x4C);
+        int linked = flink != m[i].voice + 0x4C;
+        int gate = !!(d->regs[NV_PAPU_FETFORCE1] &
+                      NV_PAPU_FETFORCE1_SE2FE_IDLE_VOICE);
+        int trapped = (d->regs[NV_PAPU_FECTL] &
+                       NV_PAPU_FECTL_FEMETHMODE) ==
+                      NV_PAPU_FECTL_FEMETHMODE_TRAPPED;
+        if (last_hw >= MCPX_HW_MAX_VOICES || trapped || !gate) {
+            s_retire_blocked++;
+            if (s_retire_log_left > 0) {
+                s_retire_log_left--;
+                snprintf(line, sizeof(line),
+                         "[RETIRE] blocked why=%s voice=0x%08X cls=%d word=%04X "
+                         "nhw=%d last_hw=%d ctx84=%u map_ok=%d linked=%d "
+                         "gate=%d trapped=%d blocked=%ld",
+                         why, m[i].voice, m[i].cls, m[i].word, m[i].nhw,
+                         last_hw, ctx84, map == m[i].voice, linked, gate,
+                         trapped, s_retire_blocked);
+                lotek_log(line);
+            }
+            return;
+        }
+        fe_method(d, SE2FE_IDLE_VOICE, (uint32_t)last_hw);
+        s_retire_presented++;
+        s_retire_pending_voice = m[i].voice;
+        s_retire_pending_word = m[i].word;
+        s_retire_pending_hw = last_hw;
+        if (s_retire_log_left > 0) {
+            s_retire_log_left--;
+            snprintf(line, sizeof(line),
+                     "[RETIRE] present why=%s voice=0x%08X cls=%d word=%04X "
+                     "nhw=%d last_hw=%d ctx84=%u map_ok=%d linked=%d gate=%d "
+                     "presented=%ld",
+                     why, m[i].voice, m[i].cls, m[i].word, m[i].nhw,
+                     last_hw, ctx84, map == m[i].voice, linked, gate,
+                     s_retire_presented);
+            lotek_log(line);
+        }
+        return; /* um trap por ciclo */
+    }
+}
+
+static void idx3_list_post_maybe(const char *why)
+{
+    if (!lotek_switch(&s_list_post_sw, "RECOMP_APU_IDX3_LIST_POST"))
+        return;
+    if (!s_idx3_armed || !g_apu_ram_ptr)
+        return;
+    uint32_t ctx = s_ds_ctx;
+    if (!ds_ctx_valid(ctx))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (now - s_list_post_last_ms < 500)
+        return;
+    s_list_post_last_ms = now;
+    struct ds_member m[64];
+    int n = ds_snapshot(ctx, m, 64);
+    int posted = 0;
+    for (int i = 0; i < n; i++) {
+        if (!snd_ptr_sane(m[i].slots))
+            continue;
+        if (m[i].s3_lo == 1 && m[i].s3_win == 1)
+            continue;
+        uint32_t sa = m[i].slots & 0x03FFFFFFu;
+        g_apu_ram_ptr[sa + 0x3E] = 1;
+        g_apu_ram_ptr[sa + 0x3F] = 1;
+        g_apu_ram_ptr[0x80000000u + sa + 0x3E] = 1;
+        g_apu_ram_ptr[0x80000000u + sa + 0x3F] = 1;
+        posted++;
+    }
+    idle_retire_maybe(why);
+    s_list_posts += posted;
+    s_list_post_calls++;
+    if (s_list_post_calls <= 8 || posted > 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[IDX3] list-post why=%s ctx=0x%08X members=%d posted=%d "
+                 "total_posts=%ld arms=%ld",
+                 why, ctx, n, posted, s_list_posts, s_idx3_arms);
+        lotek_log(line);
+    }
+}
+
+/* Chamado do detector de spin (kernel_bridge.c, thread guest). */
+void mcpx_apu_idx3_arm_ondemand(uint32_t cs, uint32_t caller)
+{
+    if (!lotek_switch(&s_idx3_ondemand, "RECOMP_APU_IDX3_ONDEMAND"))
+        return;
+    uint32_t now = (uint32_t)GetTickCount();
+    if (s_idx3_armed && now - s_idx3_last_arm_ms < IDX3_OD_WINDOW_MS)
+        return; /* janela vigente; spin persistente rearma apos 5 s */
+    s_idx3_last_arm_ms = now;
+    s_idx3_deadline_ms = now + IDX3_OD_WINDOW_MS;
+    s_idx3_od_window = 0;
+    s_idx3_arms++;
+    s_idx3_armed = 1;
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[IDX3] ARMED arm=%ld cs=0x%08X caller=0x%08X window_ms=%u "
+             "max_posts=%d od_posts=%ld list_posts=%ld",
+             s_idx3_arms, cs, caller, IDX3_OD_WINDOW_MS,
+             IDX3_OD_MAX_POSTS, s_idx3_od_posts, s_list_posts);
+    lotek_log(line);
+    idx3_list_post_maybe("arm");
+}
+
+/* Executor de DPC (kernel_bridge.c): captura o ctx DSOUND. */
+void mcpx_apu_dpc_ctx_note(uint32_t context)
+{
+    if (context && ds_ctx_valid(context))
+        s_ds_ctx = context;
+    if (s_idx3_armed)
+        idx3_list_post_maybe("dpc");
+}
+
+/* Heartbeat (native_entry.cpp): contadores + ciclo dosado. */
+void mcpx_apu_idx3_heartbeat(long *armed, long *arms, long *od_posts,
+                             long *list_posts, long *retire_presented,
+                             long *retire_cleared)
+{
+    if (s_idx3_armed &&
+        (uint32_t)GetTickCount() > s_idx3_deadline_ms) {
+        s_idx3_armed = 0;
+        char line[160];
+        snprintf(line, sizeof(line),
+                 "[IDX3] DISARMED timeout arms=%ld od_posts=%ld "
+                 "list_posts=%ld retire=%ld/%ld",
+                 s_idx3_arms, s_idx3_od_posts, s_list_posts,
+                 s_retire_presented, s_retire_cleared);
+        lotek_log(line);
+    }
+    if (s_idx3_armed)
+        idx3_list_post_maybe("heartbeat");
+    else
+        idle_retire_maybe("heartbeat");
+    *armed = s_idx3_armed;
+    *arms = s_idx3_arms;
+    *od_posts = s_idx3_od_posts;
+    *list_posts = s_list_posts;
+    *retire_presented = s_retire_presented;
+    *retire_cleared = s_retire_cleared;
 }
 
 /* ============================================================
@@ -528,7 +999,7 @@ static void set_hrir_coeff_tar(MCPXAPUState *d, int channel, int coeff_idx,
  * stack), the voice and the value written; the game function above DSOUND
  * that computes the pan is in there. Runs on whichever thread handles the
  * FE write: g_esp is that thread's guest stack pointer, 0 elsewhere. */
-extern RECOMP_TLS uint32_t g_esp;
+#include "../kernel/xbox_memory_layout.h"   /* Lote A: g_esp is g_cpu.r_esp */
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 static void vol_trace(MCPXAPUState *d, char kind, uint32_t argument)
@@ -2645,6 +3116,55 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
         } else {
             if (loop) {
                 cbo = lbo;
+                if (v < 256) {
+                    InterlockedIncrement(&g_apu_loop_wraps[v]);
+                    g_apu_loop_ebo[v] = ebo;
+                }
+                s_idx3_d = d;
+                if (s_idx3_armed)
+                    idx3_list_post_maybe("wrap");
+                if (apu_loop_notify() && apu_loop_notify_due(d, v)) {
+                    set_notify_status(d, v, MCPX_HW_NOTIFIER_SSLA_DONE,
+                                      NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                    if (s_idx3_armed && s_idx3_od_window < IDX3_OD_MAX_POSTS) {
+                        /* Lote K v11/v12: slot indice 3, so armado. */
+                        set_notify_status(d, v, 3,
+                                          NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                        if (g_apu_ram_ptr) {
+                            uint32_t a3 = (d->regs[NV_PAPU_FENADDR] +
+                                16 * (MCPX_HW_NOTIFIER_BASE_OFFSET +
+                                      v * MCPX_HW_NOTIFIER_COUNT + 3))
+                                & 0x03FFFFFFu;
+                            g_apu_ram_ptr[a3 + 14] = 1;
+                            g_apu_ram_ptr[a3 + 15] =
+                                NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS;
+                            g_apu_ram_ptr[0x80000000u + a3 + 14] = 1;
+                            g_apu_ram_ptr[0x80000000u + a3 + 15] =
+                                NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS;
+                        }
+                        s_idx3_od_posts++;
+                        s_idx3_od_window++;
+                    }
+                    if (apu_loop_voice_off())
+                        set_notify_status(d, v, MCPX_HW_NOTIFIER_VOICE_OFF,
+                                          NV1BA0_NOTIFICATION_STATUS_DONE_SUCCESS);
+                    long lap = InterlockedIncrement(&g_apu_loop_notify_fired);
+                    if (lap <= 40)
+                        fprintf(stderr,
+                                "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%ld "
+                                "(notifier+IRQ fired)\n",
+                                v, ebo, lap);
+#ifdef __ANDROID__
+                    if (lap <= 8) {
+                        char line[128];
+                        snprintf(line, sizeof(line),
+                                 "[APU-LOOP-NOTIFY] v=%u ebo=%u lap=%ld "
+                                 "voice_off_slot=%d (notifier+IRQ fired)",
+                                 v, ebo, lap, (int)apu_loop_voice_off());
+                        moh_android_log(line);
+                    }
+#endif
+                }
             } else {
                 cbo = ebo;
                 voice_off(d, (uint16_t)v);

@@ -2225,7 +2225,16 @@ uint32_t g_xbox_code_hi = 0;
 /* Global registers for recompiled code (via recomp_types.h) */
 /* Each guest thread's TIB. The first thread uses the one the loader built;
  * a spawned thread gets its own from xbox_AllocThreadTib(). */
-RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+/* Lote A: one thread-local register file (see xbox_memory_layout.h).
+ * Initial values are the old per-register globals': fs base at the main
+ * TIB, eflags IF+reserved, x87 control/status reset, mxcsr reset. */
+RECOMP_TLS RecompCpu g_cpu = {
+    .r_fs_base = XBOX_TIB_MAIN,
+    .r_eflags = 0x00000202u,
+    .r_mxcsr = 0x1F80u,
+    .r_fp_control_word = 0x037Fu,
+    .r_fp_cc = 0x4000,
+};
 
 /* The shape of the TLS block the loader built, so a new thread can be
  * given one just like it: where the initialised image data starts, how
@@ -2233,8 +2242,6 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
  * at is. Zero total means the image had no TLS directory. */
 static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
 
-RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
-RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -2296,9 +2303,6 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
 #endif
 
 /* SEH frame pointer bridge (see recomp_types.h for explanation) */
-RECOMP_TLS uint32_t g_seh_ebp = 0;
-RECOMP_TLS double g_fp_stack[8];
-RECOMP_TLS int g_fp_top = 0;
 
 /* Set once at startup. The generated code reads it at the ret of every
  * --force-return function, so it has to be cheap and it has to default to
@@ -2307,14 +2311,8 @@ RECOMP_TLS int g_fp_top = 0;
 int g_force_return = 0;
 /* x87 control and status. The reset default masks every exception and
  * rounds to nearest, which is what the CRT expects before _control87. */
-RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
-RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
-RECOMP_TLS int g_fp_cmp = 0;
-RECOMP_TLS uint16_t g_fp_cc = 0x4000;
 
 /* Defined below, with the other guest registers. */
-extern RECOMP_TLS uint32_t g_ebp;
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
 
 /* ---- non-local jumps ---------------------------------------------------
  *
@@ -2363,6 +2361,10 @@ typedef struct {
      * frame_ok=0 for every other setjmp site. */
     uint32_t f_m72, f_0, f_p4, f_p8, f_p12, f_p16;
     int frame_ok;
+    /* Lote A: frame shadow-stack top (g_cpu.r_ftop) when armed; a
+     * longjmp over lifted frames restores it, or the shadow chain
+     * leaks upward on every pcall/throw cycle. */
+    RecompFrame *ftop;
 } recomp_jmp_slot;
 
 /* Round 64: capture the pcall frame cells (see the struct comment
@@ -2482,6 +2484,7 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
             s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
             s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
             s_jmp[i].esp = g_esp;
+            s_jmp[i].ftop = g_cpu.r_ftop;
             recomp_jmp_snapshot_frame(&s_jmp[i], buf_va);
             return &s_jmp[i].native;
         }
@@ -2563,6 +2566,7 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
     s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
     s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
     s_jmp[s_jmp_used].esp = g_esp;
+    s_jmp[s_jmp_used].ftop = g_cpu.r_ftop;
     recomp_jmp_snapshot_frame(&s_jmp[s_jmp_used], buf_va);
     return &s_jmp[s_jmp_used++].native;
 }
@@ -3202,6 +3206,7 @@ static void recomp_longjmp_fallback_to_live_slot(uint32_t bad_buf,
     }
 
     s_jmp_used = i + 1;   /* the inner buffers died with their frames */
+    if (s_jmp[i].ftop) g_cpu.r_ftop = s_jmp[i].ftop;   /* Lote A shadow stack */
     longjmp(s_jmp[i].native, value ? (int)value : 1);
 }
 
@@ -3414,6 +3419,7 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
         }
 
         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
+        if (s_jmp[i].ftop) g_cpu.r_ftop = s_jmp[i].ftop;   /* Lote A shadow stack */
         longjmp(s_jmp[i].native, value ? (int)value : 1);
     }
     /* Round 48: validate the no-slot fallback before handing the buf
@@ -4296,13 +4302,8 @@ void xbox_WatchdogStart(void)
 }
 
 /* SSE. 128 bits of architectural state, per-thread like the rest. */
-RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
-RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
-RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
-RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
 /* Last frame established by `mov ebp, esp`. Read by frameless functions
  * that address their caller's frame through ebp. */
-RECOMP_TLS uint32_t g_ebp = 0;
 
 /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
  * ABI's resting state and what almost every one of them does -- so this is
@@ -4311,10 +4312,8 @@ RECOMP_TLS uint32_t g_ebp = 0;
  * `std; repne scasb`, and memmove goes backwards when its regions overlap the
  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
  * in different lifted bodies of the same guest routine. */
-RECOMP_TLS int g_df = 0;
 /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
  * always set and IF is on, as in any guest thread the kernel schedules. */
-RECOMP_TLS uint32_t g_eflags = 0x00000202u;
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};

@@ -69,12 +69,16 @@ class TouchControls @JvmOverloads constructor(
     // Geometry, recomputed in onSizeChanged.
     private var stickBaseX = 0f; private var stickBaseY = 0f; private var stickR = 0f
     private var knobX = 0f; private var knobY = 0f
+    // Lote D: analógico direito visível (base + botão), além do arrastar p/ mirar.
+    private var rStickBaseX = 0f; private var rStickBaseY = 0f
+    private var rKnobX = 0f; private var rKnobY = 0f
+    private var rStickPointer = -1
     private val buttonRects = mutableMapOf<String, RectF>()
     private val buttonLabels = mapOf(
         "A" to "A", "B" to "B", "X" to "X", "Y" to "Y",
-        "START" to "START", "BACK" to "BACK",
-        "LT" to "LT", "RT" to "RT", "LB" to "LB", "RB" to "RB",
-        "FIRE" to "FIRE",
+        "START" to "START", "BACK" to "VOLTAR",
+        "LT" to "LT", "RT" to "RT", "LB" to "BRANCO", "RB" to "PRETO",
+        "FIRE" to "ATIRAR", "L3" to "L3", "R3" to "R3",
         "UP" to "▲", "DOWN" to "▼", "LEFT" to "◀", "RIGHT" to "▶"
     )
 
@@ -93,6 +97,8 @@ class TouchControls @JvmOverloads constructor(
         stickBaseX = w * 0.16f
         stickBaseY = h * 0.74f
         knobX = stickBaseX; knobY = stickBaseY
+        rStickBaseX = w * 0.66f; rStickBaseY = h * 0.74f
+        rKnobX = rStickBaseX; rKnobY = rStickBaseY
         val br = f * 0.075f // face-button radius
         val cx = w * 0.86f; val cy = h * 0.72f
         fun circle(name: String, x: Float, y: Float, r: Float) {
@@ -103,7 +109,10 @@ class TouchControls @JvmOverloads constructor(
         circle("B", cx + br * 1.9f, cy, br)
         circle("A", cx, cy + br * 1.9f, br)
         // FIRE: large button right of the face cluster.
-        circle("FIRE", w * 0.70f, h * 0.88f, br * 1.25f)
+        circle("FIRE", w * 0.90f, h * 0.40f, br * 1.25f)
+        // Cliques dos analógicos (L3/R3), pequenos, acima de cada base.
+        circle("L3", w * 0.16f, h * 0.54f, br * 0.62f)
+        circle("R3", w * 0.66f, h * 0.54f, br * 0.62f)
         // D-pad, left side above the stick.
         val dr = f * 0.055f; val dx = w * 0.16f; val dy = h * 0.38f
         circle("UP", dx, dy - dr * 1.7f, dr)
@@ -111,12 +120,12 @@ class TouchControls @JvmOverloads constructor(
         circle("LEFT", dx - dr * 1.7f, dy, dr)
         circle("RIGHT", dx + dr * 1.7f, dy, dr)
         // Shoulders + Start/Back along the top.
-        buttonRects["LT"] = RectF(w * 0.08f, h * 0.06f, w * 0.20f, h * 0.12f)
-        buttonRects["LB"] = RectF(w * 0.22f, h * 0.06f, w * 0.34f, h * 0.12f)
-        buttonRects["START"] = RectF(w * 0.42f, h * 0.06f, w * 0.58f, h * 0.12f)
-        buttonRects["BACK"] = RectF(w * 0.60f, h * 0.06f, w * 0.70f, h * 0.12f)
-        buttonRects["RB"] = RectF(w * 0.72f, h * 0.06f, w * 0.84f, h * 0.12f)
-        buttonRects["RT"] = RectF(w * 0.86f, h * 0.06f, w * 0.98f, h * 0.12f)
+        buttonRects["LT"] = RectF(w * 0.08f, h * 0.10f, w * 0.20f, h * 0.16f)
+        buttonRects["LB"] = RectF(w * 0.22f, h * 0.10f, w * 0.34f, h * 0.16f)
+        buttonRects["START"] = RectF(w * 0.42f, h * 0.10f, w * 0.58f, h * 0.16f)
+        buttonRects["BACK"] = RectF(w * 0.60f, h * 0.10f, w * 0.70f, h * 0.16f)
+        buttonRects["RB"] = RectF(w * 0.72f, h * 0.10f, w * 0.84f, h * 0.16f)
+        buttonRects["RT"] = RectF(w * 0.86f, h * 0.10f, w * 0.98f, h * 0.16f)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -125,12 +134,15 @@ class TouchControls @JvmOverloads constructor(
         canvas.drawCircle(stickBaseX, stickBaseY, stickR, fillPaint)
         canvas.drawCircle(stickBaseX, stickBaseY, stickR, ringPaint)
         canvas.drawCircle(knobX, knobY, stickR * 0.45f, knobPaint)
+        canvas.drawCircle(rStickBaseX, rStickBaseY, stickR, fillPaint)
+        canvas.drawCircle(rStickBaseX, rStickBaseY, stickR, ringPaint)
+        canvas.drawCircle(rKnobX, rKnobY, stickR * 0.45f, knobPaint)
         for ((name, rect) in buttonRects) {
             val active = name in heldButtons
             canvas.drawRoundRect(rect, 18f, 18f, if (active) activePaint else fillPaint)
             canvas.drawRoundRect(rect, 18f, 18f, ringPaint)
             val label = buttonLabels[name] ?: name
-            val paint = if (name == "START" || name == "BACK") smallTextPaint else textPaint
+            val paint = if (label.length > 2) smallTextPaint else textPaint
             canvas.drawText(label, rect.centerX(), rect.centerY() + paint.textSize * 0.35f, paint)
         }
     }
@@ -149,6 +161,9 @@ class TouchControls @JvmOverloads constructor(
                     stickPointer == -1 && dist(x, y, stickBaseX, stickBaseY) <= stickR * 1.6f -> {
                         stickPointer = id; updateStick(x, y)
                     }
+                    rStickPointer == -1 && dist(x, y, rStickBaseX, rStickBaseY) <= stickR * 1.6f -> {
+                        rStickPointer = id; updateRightStick(x, y)
+                    }
                     hit == null && x > width * 0.45f -> {
                         // Right-side drag = look (only if not on a button).
                         lookPointer = id; lookStartX = x; lookStartY = y
@@ -161,6 +176,7 @@ class TouchControls @JvmOverloads constructor(
                     val px = event.getX(i); val py = event.getY(i)
                     when (pid) {
                         stickPointer -> updateStick(px, py)
+                        rStickPointer -> updateRightStick(px, py)
                         lookPointer -> updateLook(px, py)
                         firePointer -> updateFireAim(px, py)
                     }
@@ -170,6 +186,8 @@ class TouchControls @JvmOverloads constructor(
                 when (id) {
                     stickPointer -> { stickPointer = -1; knobX = stickBaseX; knobY = stickBaseY
                         state.lx = 0; state.ly = 0 }
+                    rStickPointer -> { rStickPointer = -1; rKnobX = rStickBaseX; rKnobY = rStickBaseY
+                        state.rx = 0; state.ry = 0 }
                     lookPointer -> { lookPointer = -1; state.rx = 0; state.ry = 0 }
                     firePointer -> { firePointer = -1; state.analog[PadAnalog.RT] = 0
                         state.rx = 0; state.ry = 0 }
@@ -206,6 +224,8 @@ class TouchControls @JvmOverloads constructor(
             "RB" -> state.analog[PadAnalog.BLACK] = 255
             "LT" -> state.analog[PadAnalog.LT] = 255
             "RT" -> state.analog[PadAnalog.RT] = 255
+            "L3" -> state.buttons = state.buttons or PadButtons.LEFT_THUMB
+            "R3" -> state.buttons = state.buttons or PadButtons.RIGHT_THUMB
             "START" -> state.buttons = state.buttons or PadButtons.START
             "BACK" -> state.buttons = state.buttons or PadButtons.BACK
             "UP" -> state.buttons = state.buttons or PadButtons.DPAD_UP
@@ -236,6 +256,8 @@ class TouchControls @JvmOverloads constructor(
             "RB" -> state.analog[PadAnalog.BLACK] = 0
             "LT" -> state.analog[PadAnalog.LT] = 0
             "RT" -> state.analog[PadAnalog.RT] = 0
+            "L3" -> state.buttons = state.buttons and PadButtons.LEFT_THUMB.inv()
+            "R3" -> state.buttons = state.buttons and PadButtons.RIGHT_THUMB.inv()
             "START" -> state.buttons = state.buttons and PadButtons.START.inv()
             "BACK" -> state.buttons = state.buttons and PadButtons.BACK.inv()
             "UP" -> state.buttons = state.buttons and PadButtons.DPAD_UP.inv()
@@ -257,6 +279,18 @@ class TouchControls @JvmOverloads constructor(
         val (ox, oy) = applyStickDeadzone(cx, -cy)
         state.lx = axisToInt16(ox)
         state.ly = axisToInt16(oy)
+    }
+
+    private fun updateRightStick(x: Float, y: Float) {
+        val dx = (x - rStickBaseX) / stickR
+        val dy = (y - rStickBaseY) / stickR
+        val mag = sqrt(dx * dx + dy * dy)
+        val (cx, cy) = if (mag > 1f) (dx / mag) to (dy / mag) else dx to dy
+        rKnobX = rStickBaseX + cx * stickR
+        rKnobY = rStickBaseY + cy * stickR
+        val (ox, oy) = applyStickDeadzone(cx, -cy)
+        state.rx = axisToInt16(ox)
+        state.ry = axisToInt16(oy)
     }
 
     private fun updateLook(x: Float, y: Float) {
@@ -293,8 +327,9 @@ class TouchControls @JvmOverloads constructor(
     /** Called by MainActivity when the overlay is hidden (physical pad). */
     fun releaseAll() {
         heldButtons.toList().forEach { releaseButton(it) }
-        stickPointer = -1; lookPointer = -1; firePointer = -1
+        stickPointer = -1; lookPointer = -1; firePointer = -1; rStickPointer = -1
         knobX = stickBaseX; knobY = stickBaseY
+        rKnobX = rStickBaseX; rKnobY = rStickBaseY
         state.clear()
         emit()
         invalidate()

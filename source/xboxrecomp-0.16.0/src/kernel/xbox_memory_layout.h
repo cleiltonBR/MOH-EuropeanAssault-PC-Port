@@ -377,6 +377,10 @@ void xbox_WatchInit(void);
 #  define RECOMP_TLS _Thread_local
 #endif
 
+/* Lote A (2026-12-13): guest CPU register model ported from
+ * cleiltonBR/Xrecomp (MIT, sp00nz + Android contributors), head c34529a,
+ * src/kernel/xbox_memory_layout.h -- identical to the generated code's
+ * recomp_types.h so runtime and lifted code share one register file. */
 /* SSE register storage, shared with the generated code. Defined in both this
  * header and templates/runtime/recomp_types.h -- a translation unit can end up
  * including both, so the guard keeps that from being a redefinition. Keep the
@@ -397,16 +401,297 @@ typedef union RecompMmx {
 
 #ifndef RECOMP_XMM_DEFINED
 #define RECOMP_XMM_DEFINED
-#define XMM_INTRIN 1
 typedef union RecompXmm {
     float    f[4];
     double   d[2];
     uint32_t u[4];
     int32_t  i[4];
     uint64_t q[2];
-    __m128   m;
 } RecompXmm;
 #endif
+
+/* The guest CPU: every per-thread register in one thread-local struct.
+ *
+ * Each register used to be its own thread-local variable (g_eax, g_esp,
+ * g_xmm0, ...). On Mach-O every thread-local is reached through its own
+ * descriptor and a call to _tlv_get_addr, so a lifted function paid one call
+ * per register it touched: 27-33 % of the guest thread's own CPU in Fable.
+ * In one struct a function resolves the thread's block once (the address is
+ * constant per thread, and clang hoists it across calls), and on ELF hosts a
+ * dlopen'd library (Android's libmain.so) pays one TLSDESC call instead of
+ * one per register.
+ *
+ * The old names stay: g_eax is a macro for g_cpu.r_eax, so code that reads or
+ * writes registers compiles unchanged. What no longer compiles is a
+ * declaration of one of them (`extern RECOMP_TLS uint32_t g_eax;`): delete
+ * it, this header declares them all. Taking an address (&g_esp) still gives
+ * the calling thread's register.
+ *
+ * Defined identically in templates/runtime/recomp_types.h and
+ * src/kernel/xbox_memory_layout.h (a translation unit can include both, hence
+ * the guard). The members are r_eax, r_esp, ... rather than eax, esp: in
+ * generated code `ebx` is itself a macro (for g_ebx), so a member called ebx
+ * would be rewritten when g_ebx expands. Designated initializers name them
+ * (`RecompCpu g_cpu = { .r_fs_base = ... }`). The generated code and the
+ * runtime must agree on the layout; tools/recomp/test_cpu_struct.py checks
+ * that the two copies match. */
+#ifndef RECOMP_CPU_DEFINED
+#define RECOMP_CPU_DEFINED
+/* The guest frame shadow stack (XBA-247, docs/technical/xbox-save-states.md).
+ *
+ * Lifted code keeps its return path in host frames and ebp in a C local, so
+ * the host frames of a parked thread cannot be read. Every lifted function
+ * that may reach a park point (a kernel call or a host wait; the translator's
+ * _park_plan) records itself on entry: one RecompFrame, the guest esp it was
+ * entered with (it points at its return address) and g_ebp, the ebp its
+ * caller published before the call. It drops the frame at every return. So at
+ * any park point the thread's whole guest call chain is in memory: a save
+ * state reads it (the chain signature) and a load compares it. Functions that
+ * can never park, and calls into them, pay nothing.
+ *
+ * The frames are a heap array per host thread (1024 of them and two spare),
+ * allocated the first time the thread enters such a function
+ * (recomp_frames_slow); g_cpu keeps only the pointers, so the thread-local
+ * block stays the register file and fits any static TLS reserve. Past 1024
+ * frames (deep recursion) the frames go to a spare slot, shared and never
+ * read: the code stays correct, the chain is unreadable (OVERFLOW). The
+ * registers come first and are a RecompCpuRegs (the same members,
+ * RECOMP_CPU_REGS): what the park records copy and the state stores. */
+#define RECOMP_FRAME_SLOTS 1024
+typedef struct RecompFrame {
+    uint32_t f_ebp;             /* g_ebp at the function's entry: its caller's published ebp */
+    uint32_t f_esp;             /* guest esp at its entry (at its return address); not `esp`:
+                                 * generated code has a macro of that name */
+} RecompFrame;
+
+#define RECOMP_CPU_REGS \
+    uint32_t r_eax, r_ecx, r_edx, r_esp, r_ebx, r_esi, r_edi; \
+    uint32_t r_ebp;             /* last frame published by `mov ebp, esp` */ \
+    uint32_t r_seh_ebp;         /* SEH prolog/epilog frame bridge */ \
+    uint32_t r_fs_base;         /* linear base of fs: (this thread's TIB) */ \
+    uint32_t r_eflags;          /* EFLAGS image: pushfd, popfd, calls */ \
+    uint32_t r_mxcsr;           /* SSE control/status */ \
+    int r_df;                   /* EFLAGS.DF */ \
+    int r_fp_top;               /* x87 stack top */ \
+    int r_fp_cmp; \
+    uint16_t r_fp_control_word; \
+    uint16_t r_fp_cc;           /* x87 status word condition bits */ \
+    double r_fp_stack[8]; \
+    RecompXmm r_xmm0, r_xmm1, r_xmm2, r_xmm3, r_xmm4, r_xmm5, r_xmm6, r_xmm7; \
+    RecompMmx r_mm0, r_mm1, r_mm2, r_mm3, r_mm4, r_mm5, r_mm6, r_mm7;
+
+typedef struct RecompCpuRegs {
+    RECOMP_CPU_REGS
+} RecompCpuRegs;
+
+typedef struct RecompCpu {
+    RECOMP_CPU_REGS
+    RecompFrame *r_ftop;        /* the next frame (XBA-247); NULL until the first */
+    RecompFrame *r_fbase;       /* the thread's frames, RECOMP_FRAME_SLOTS + 2 */
+    RecompFrame *r_flimit;      /* r_fbase + RECOMP_FRAME_SLOTS; r_fbase while resuming (XBA-250) */
+    void *r_resume;             /* the thread's resume plan while it re-enters its chain (XBA-250), else NULL */
+} RecompCpu;
+
+/* What the lifter emits in a function that may park (XBA-247):
+ *
+ *   void sub_X(void)
+ *   {
+ *       RECOMP_FRAME_ENTRY();
+ *       ...
+ *       RECOMP_FRAME_LEAVE(); return;     (at every return, and at the end)
+ *   }
+ *
+ * ENTRY: one compare on the way in (the array exists and has room), the
+ * frame's two words and the top bumped; LEAVE: the top put back. Nothing per
+ * call. A longjmp or an SEH resume over frames puts the top back too
+ * (xbox_SehRuntimeSnapshot). -DRECOMP_FRAME_SHADOW=0 compiles them out: a
+ * measurement switch for tools/bench, not a build option (no chains then). */
+#if defined(__GNUC__) || defined(__clang__)
+#define RECOMP_FRAME_COLD inline __attribute__((cold))
+#define RECOMP_FRAME_RARE(x) __builtin_expect(!!(x), 0)
+#else
+#define RECOMP_FRAME_COLD __inline
+#define RECOMP_FRAME_RARE(x) (x)
+#endif
+void *calloc(size_t, size_t);
+extern RECOMP_TLS RecompCpu g_cpu;
+/* The guest CPU through a reserved thread slot, in Android's generated code (XBA-273).
+ *
+ * On Android the lifted code lives in a library loaded with dlopen (a title pack's libtitle.so, or libmain.so for a
+ * title linked in, which System.loadLibrary dlopens too) and g_cpu belongs to libmain.so. Bionic gives such a library
+ * no static TLS (bionic docs/elf-tls.md: no surplus for dlopen), so every lifted function that touches a register
+ * began with a TLS descriptor call into bionic's dynamic resolver, about twenty instructions, once per call of the
+ * function (XBA-37, XBA-238: +27..31 % on call-heavy code against an executable).
+ *
+ * Bionic reserves a slot of the thread block for the app: TLS_SLOT_APP (bionic tls_defines.h, index 2 on arm64:
+ * "Available for use by apps in API level 29 and later"; the app's minSdk is 30). Generated code reads g_cpu's address
+ * from it: mrs + ldr + cbnz, and the first time a thread gets there (the slot of a new thread is zero) the binding
+ * below, which reaches &g_cpu the usual way and stores it. The read is an asm without memory operands, so the compiler
+ * treats it as constant and keeps one per function, across calls, as it did with the TLS address; what a function
+ * sees is always this thread's g_cpu (a slot once set never changes; a stale zero only takes the binding again).
+ *
+ * Why it is safe for the app's packs: the slot holds the address of libmain.so's g_cpu for the calling thread. A
+ * pack never owns it (libtitle.so links against libmain.so), libmain.so is never unloaded (the game's process ends
+ * with recomp_quit), and a thread's slot dies with its thread, so a pack dlclosed after a failed load, or a new pack,
+ * finds the same g_cpu. Nothing else in the game's process is known to use TLS_SLOT_APP (in-tree code, consoles/,
+ * third_party and SDL2 checked when this landed; GPU drivers use their own TLS_SLOT_OPENGL slots); as a canary the
+ * runtime binds it on each guest thread it starts and logs a foreign value (recomp_cpu_slot_check).
+ * Initial-exec TLS is not an option (no static TLS for dlopen'ed libraries on bionic), and a context pointer passed
+ * to every function would change every signature of the generated code.
+ *
+ * Only generated code reads the slot: the runtime keeps g_cpu (one call per runtime function, off the hot paths).
+ * Other hosts are unchanged: an executable already reaches g_cpu at a fixed offset (Linux, Windows), and Mach-O
+ * reserves its thread slots for the system. -DRECOMP_CPU_SLOT=0 restores the TLS access (tools/bench variant
+ * cpuslot0); RECOMP_CPU_SLOT_INDEX moves the slot (tools/bench emulates bionic's on glibc, see bench_main.c). */
+#ifndef RECOMP_CPU_SLOT
+#  if defined(RECOMP_GENERATED_CODE) && defined(__ANDROID__) && defined(__aarch64__) && \
+      (defined(__clang__) || defined(__GNUC__))
+#    define RECOMP_CPU_SLOT 1
+#  else
+#    define RECOMP_CPU_SLOT 0
+#  endif
+#endif
+#if RECOMP_CPU_SLOT
+#  if !defined(__aarch64__)
+#    error "RECOMP_CPU_SLOT: arm64 only"
+#  endif
+#  ifndef RECOMP_CPU_SLOT_INDEX
+#    define RECOMP_CPU_SLOT_INDEX 2     /* bionic TLS_SLOT_APP */
+#  endif
+#  define RECOMP_CPU_SLOT_STR2(x) #x
+#  define RECOMP_CPU_SLOT_STR(x) RECOMP_CPU_SLOT_STR2(x)
+/* The binding is inside the asm, so the compiler sees one value that is never null and has no slow path to lay out
+ * (in C, the null arm was threaded through the whole function: a bind before each register access, a cloned body,
+ * callee-saved registers spilled and the test repeated in loops). It is the standard TLS descriptor sequence for
+ * g_cpu, whose call preserves every register but x0 and x30 (the AArch64 TLSDESC convention), then the store. x30
+ * is kept on the stack around that call rather than declared clobbered: a clobber would make every leaf function
+ * save and restore it on the fast path (2 instructions per call); below sp is free on AArch64 (no red zone), and sp
+ * stays 16-byte aligned. */
+static inline __attribute__((always_inline)) RecompCpu *recomp_cpu(void)
+{
+    RecompCpu *p;
+    __asm__("mrs %0, tpidr_el0\n\t"
+            "ldr %0, [%0, #" RECOMP_CPU_SLOT_STR(RECOMP_CPU_SLOT_INDEX) " * 8]\n\t"
+            "cbnz %0, 1f\n\t"
+            "str x30, [sp, #-16]!\n\t"
+            "adrp x0, :tlsdesc:g_cpu\n\t"
+            "ldr x1, [x0, :tlsdesc_lo12:g_cpu]\n\t"
+            "add x0, x0, :tlsdesc_lo12:g_cpu\n\t"
+            ".tlsdesccall g_cpu\n\t"
+            "blr x1\n\t"
+            "ldr x30, [sp], #16\n\t"
+            "mrs x1, tpidr_el0\n\t"
+            "add %0, x1, x0\n\t"
+            "str %0, [x1, #" RECOMP_CPU_SLOT_STR(RECOMP_CPU_SLOT_INDEX) " * 8]\n"
+            "1:"
+            : "=r"(p) : : "x0", "x1", "cc");
+    return p;
+}
+#  define RECOMP_CPU_REF (*recomp_cpu())
+#else
+#  define RECOMP_CPU_REF g_cpu
+#endif
+/* The thread's first frame (the array allocated), or past the last slot the
+ * spare. Without memory, a scratch pair: frames go nowhere, the chain is
+ * unreadable, the code runs. */
+static RECOMP_FRAME_COLD RecompFrame *recomp_frames_slow(void)
+{
+    static RecompFrame s_nowhere[2];
+    if (!RECOMP_CPU_REF.r_fbase) {
+        RecompFrame *f = (RecompFrame *)calloc(RECOMP_FRAME_SLOTS + 2, sizeof *f);
+        if (!f)
+            return s_nowhere;
+        RECOMP_CPU_REF.r_fbase = f;
+        RECOMP_CPU_REF.r_flimit = RECOMP_CPU_REF.r_resume ? f : f + RECOMP_FRAME_SLOTS;
+        RECOMP_CPU_REF.r_ftop = f;
+        return RECOMP_CPU_REF.r_ftop;
+    }
+    /* Resuming (XBA-250): the limit was lowered to the base so every entry comes here; the frame is the next one.
+     * A plan is never deeper than the slots (an OVERFLOW chain is not resumable). */
+    if (RECOMP_FRAME_RARE(RECOMP_CPU_REF.r_resume != 0))
+        return RECOMP_CPU_REF.r_ftop && RECOMP_CPU_REF.r_ftop < RECOMP_CPU_REF.r_fbase + RECOMP_FRAME_SLOTS ? RECOMP_CPU_REF.r_ftop : RECOMP_CPU_REF.r_fbase;
+    /* Past the slots: the two spares, the second shared by everything deeper (never read). The first keeps the
+     * top exact for a function 1024 deep; deeper, the chain says OVERFLOW whatever the top. */
+    return RECOMP_CPU_REF.r_ftop == RECOMP_CPU_REF.r_flimit ? RECOMP_CPU_REF.r_flimit : RECOMP_CPU_REF.r_flimit + 1;
+}
+#if !defined(RECOMP_FRAME_SHADOW) || RECOMP_FRAME_SHADOW
+#define RECOMP_FRAME_ENTRY() \
+    RecompFrame *_gff = RECOMP_CPU_REF.r_ftop; \
+    if (RECOMP_FRAME_RARE((uintptr_t)_gff >= (uintptr_t)RECOMP_CPU_REF.r_flimit)) _gff = recomp_frames_slow(); \
+    _gff->f_ebp = RECOMP_CPU_REF.r_ebp; _gff->f_esp = RECOMP_CPU_REF.r_esp; RECOMP_CPU_REF.r_ftop = _gff + 1
+#define RECOMP_FRAME_LEAVE() (RECOMP_CPU_REF.r_ftop = _gff)
+/* The same with a resume entry (XBA-250): while the thread re-enters its saved chain (r_resume set, the limit
+ * lowered so the compare above already fails), the frame is recorded and the function jumps to its resume
+ * block (_recomp_resume, emitted by the lifter at its end), which goes to the call it was in. The check is
+ * inside the slow path: nothing more on the way in. */
+#define RECOMP_FRAME_ENTRY_R() \
+    RecompFrame *_gff = RECOMP_CPU_REF.r_ftop; \
+    if (RECOMP_FRAME_RARE((uintptr_t)_gff >= (uintptr_t)RECOMP_CPU_REF.r_flimit)) { \
+        _gff = recomp_frames_slow(); \
+        if (RECOMP_FRAME_RARE(RECOMP_CPU_REF.r_resume != 0)) { \
+            _gff->f_ebp = RECOMP_CPU_REF.r_ebp; _gff->f_esp = RECOMP_CPU_REF.r_esp; RECOMP_CPU_REF.r_ftop = _gff + 1; \
+            goto _recomp_resume; \
+        } \
+    } \
+    _gff->f_ebp = RECOMP_CPU_REF.r_ebp; _gff->f_esp = RECOMP_CPU_REF.r_esp; RECOMP_CPU_REF.r_ftop = _gff + 1
+#else
+#define RECOMP_FRAME_ENTRY() (void)0
+#define RECOMP_FRAME_LEAVE() (void)0
+#define RECOMP_FRAME_ENTRY_R() if (0) goto _recomp_resume
+#endif
+/* The runtime's side of a resume entry (src/kernel/xbox_resume.c): the site the function re-enters (a call's
+ * return VA, or 0x80000000 | the VA of a host wait), the ebp it held there, the target of an indirect call re-made,
+ * and a site the function has no entry for (fatal). The ebp comes from its own call, not an out-parameter: an
+ * address-taken local would give every function that may park a stack slot and a longer prologue. */
+uint32_t recomp_resume_site(uint32_t func);
+uint32_t recomp_resume_ebp(void);
+uint32_t recomp_resume_target(void);
+void recomp_resume_lost(uint32_t func, uint32_t site);
+/* A constant the compiler must not fold into its neighbours: the resume block's function VA, which it would
+ * otherwise share with the return addresses the normal path pushes (an add more on that path, measured on arm64). */
+#if defined(__GNUC__) || defined(__clang__)
+#define RECOMP_OPAQUE32(x) __extension__ ({ uint32_t _rso = (x); __asm__("" : "+r"(_rso)); _rso; })
+#else
+#define RECOMP_OPAQUE32(x) (x)
+#endif
+
+extern RECOMP_TLS RecompCpu g_cpu;
+
+#define g_eax             RECOMP_CPU_REF.r_eax
+#define g_ecx             RECOMP_CPU_REF.r_ecx
+#define g_edx             RECOMP_CPU_REF.r_edx
+#define g_esp             RECOMP_CPU_REF.r_esp
+#define g_ebx             RECOMP_CPU_REF.r_ebx
+#define g_esi             RECOMP_CPU_REF.r_esi
+#define g_edi             RECOMP_CPU_REF.r_edi
+#define g_ebp             RECOMP_CPU_REF.r_ebp
+#define g_seh_ebp         RECOMP_CPU_REF.r_seh_ebp
+#define g_fs_base         RECOMP_CPU_REF.r_fs_base
+#define g_eflags          RECOMP_CPU_REF.r_eflags
+#define g_mxcsr           RECOMP_CPU_REF.r_mxcsr
+#define g_df              RECOMP_CPU_REF.r_df
+#define g_fp_top          RECOMP_CPU_REF.r_fp_top
+#define g_fp_cmp          RECOMP_CPU_REF.r_fp_cmp
+#define g_fp_control_word RECOMP_CPU_REF.r_fp_control_word
+#define g_fp_cc           RECOMP_CPU_REF.r_fp_cc
+#define g_fp_stack        RECOMP_CPU_REF.r_fp_stack
+#define g_xmm0            RECOMP_CPU_REF.r_xmm0
+#define g_xmm1            RECOMP_CPU_REF.r_xmm1
+#define g_xmm2            RECOMP_CPU_REF.r_xmm2
+#define g_xmm3            RECOMP_CPU_REF.r_xmm3
+#define g_xmm4            RECOMP_CPU_REF.r_xmm4
+#define g_xmm5            RECOMP_CPU_REF.r_xmm5
+#define g_xmm6            RECOMP_CPU_REF.r_xmm6
+#define g_xmm7            RECOMP_CPU_REF.r_xmm7
+#define g_mm0             RECOMP_CPU_REF.r_mm0
+#define g_mm1             RECOMP_CPU_REF.r_mm1
+#define g_mm2             RECOMP_CPU_REF.r_mm2
+#define g_mm3             RECOMP_CPU_REF.r_mm3
+#define g_mm4             RECOMP_CPU_REF.r_mm4
+#define g_mm5             RECOMP_CPU_REF.r_mm5
+#define g_mm6             RECOMP_CPU_REF.r_mm6
+#define g_mm7             RECOMP_CPU_REF.r_mm7
+#endif /* RECOMP_CPU_DEFINED */
 
 /* The toolkit region: scratch structures, then the main stack, then the heap.
  *
@@ -469,7 +754,7 @@ extern uint32_t g_xbox_stack_size;
  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
  * it. */
 #define XBOX_TIB_MAIN       0x00004000
-extern RECOMP_TLS uint32_t g_fs_base;
+/* g_fs_base is g_cpu.r_fs_base (macro above). */
 #define XBOX_FS_BASE        g_fs_base
 
 #define XBOX_STACK_BASE     g_xbox_stack_base

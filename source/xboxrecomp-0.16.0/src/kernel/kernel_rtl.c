@@ -436,7 +436,7 @@ static CRITICAL_SECTION* xbox_cs_shadow(PRTL_CRITICAL_SECTION guest)
  * pointer does not. */
 extern ptrdiff_t g_xbox_mem_offset;
 
-extern RECOMP_TLS uint32_t g_esp;
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
 
 /* A guest backtrace, printed where the guest is standing.

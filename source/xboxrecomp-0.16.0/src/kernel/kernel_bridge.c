@@ -51,10 +51,10 @@
  * xbox_memory_layout.h and must match the definitions there -- a plain extern
  * here binds to the TLS template rather than the calling thread's copy, which
  * reads as every register being zero. */
-extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
-extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
 extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
-extern RECOMP_TLS uint32_t g_seh_ebp;
+/* Lote A: registers are g_cpu fields (xbox_memory_layout.h). */
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* Dispatch table lookup (for function pointer args) */
@@ -601,6 +601,15 @@ static void moh_bridge_logf(const char *fmt, ...)
     moh_android_log(buf);
 }
 #endif
+
+/* Lote L/M: episodios de spin barrados pelo gate do detector IDX3
+ * (rajada do logo ou frames insuficientes); heartbeat le daqui.
+ * Lote M soma os contadores do detector: enters especificos totais,
+ * janelas quentes (>=1000/s) e acumulo atual na janela deslizante. */
+volatile long g_moh_idx3_gate_blocked;
+volatile long g_moh_idx3_spin_enters;
+volatile long g_moh_idx3_hot_windows;
+volatile long g_moh_idx3_accum;
 
 /* Round 5: per-thread held-lock set. Called from xbox_cs_note_owner (take)
  * and xbox_cs_clear_owner (release at depth 0) in kernel_rtl.c. The slot
@@ -2348,6 +2357,146 @@ static void bridge_RtlEnterCriticalSection(void)
      * still blocked on a different CS. */
     g_moh_blocked_cs_va = cs_va;
     moh_thread_call_note(g_xbox_kernel_caller, 277, 1, cs_va);
+    {   /* Lote K/L/M: detector do spin de teardown DirectSound
+         * (cs/caller do GetStatus, Lotes F-J).
+         * Lote K (1000 enters/1 s) armou ja no logo EA e congelou
+         * (rajada ~4,9k/s por ~2 s, frames=10, 7 vozes encerradas).
+         * Lote L exigiu janelas quentes CONSECUTIVAS >=4000 ms +
+         * game_frames>=200: barrou o logo (gate_blocked=1, logos
+         * passaram, frames=1713), mas NUNCA armou no Start preto
+         * (arms=0 ate t=+73,8 s, snd_state=0x0303, pad_reads=0) --
+         * apos os logos o spin especifico e intermitente/abaixo de
+         * 1000 enters em algumas janelas de 1 s e a janela fria
+         * zerava o episodio. cs_enters total subia ~6,8k/s, mas
+         * esse total mistura outras CS.
+         * Lote M: ACUMULO em janela deslizante, gate de frames
+         * mantido (e ele que protege o logo). So contam enters com
+         * game_frames>=min_frames (default 200); arma quando os
+         * enters especificos acumulam >= accum_enters (default
+         * 2000) numa janela deslizante de accum_window_ms (default
+         * 10000) E o acumulo cobre um span >= accum_span_ms
+         * (default 3000) -- rajada unica que para nao arma, espera
+         * intermitente sustentada arma em poucos segundos.
+         * Switches: RECOMP_APU_IDX3_ACCUM_ENTERS /
+         * RECOMP_APU_IDX3_ACCUM_WINDOW_MS /
+         * RECOMP_APU_IDX3_ACCUM_SPAN_MS /
+         * RECOMP_APU_IDX3_MIN_FRAMES. ACCUM_ENTERS=0 e
+         * MIN_FRAMES=0 reproduzem o Lote K exato (1000/1 s, sem
+         * gate). Mecanismo IDX3/LIST_POST/IDLE_RETIRE intocado. */
+        static volatile uint32_t s_bucket_sec[16];
+        static volatile long s_bucket_cnt[16];
+        static volatile uint32_t s_last_sec;
+        static volatile uint32_t s_gate_open_ms;
+        static volatile uint32_t s_gate_log_ms;
+        static volatile uint32_t s_last_arm_ms;
+        static long s_accum_enters = -1, s_accum_window_ms = -1;
+        static long s_accum_span_ms = -1, s_min_frames = -1;
+        if (cs_va == 0x002F48D8u && g_xbox_kernel_caller == 0x002EBF98u) {
+            extern void mcpx_apu_idx3_arm_ondemand(uint32_t, uint32_t);
+#ifdef __ANDROID__
+            extern volatile unsigned long g_moh_game_frames;
+            unsigned long frames = g_moh_game_frames;
+#else
+            unsigned long frames = ~0ul;
+#endif
+            uint32_t now = (uint32_t)GetTickCount();
+            uint32_t sec = now / 1000;
+            long idx;
+            if (s_accum_enters < 0) {
+                const char *e = getenv("RECOMP_APU_IDX3_ACCUM_ENTERS");
+                s_accum_enters = e ? atol(e) : 2000;
+                if (s_accum_enters < 0) s_accum_enters = 0;
+                e = getenv("RECOMP_APU_IDX3_ACCUM_WINDOW_MS");
+                s_accum_window_ms = e ? atol(e) : 10000;
+                if (s_accum_window_ms < 1000) s_accum_window_ms = 1000;
+                if (s_accum_window_ms > 15000) s_accum_window_ms = 15000;
+                e = getenv("RECOMP_APU_IDX3_ACCUM_SPAN_MS");
+                s_accum_span_ms = e ? atol(e) : 3000;
+                if (s_accum_span_ms < 0) s_accum_span_ms = 0;
+                e = getenv("RECOMP_APU_IDX3_MIN_FRAMES");
+                s_min_frames = e ? atol(e) : 200;
+                if (s_min_frames < 0) s_min_frames = 0;
+            }
+            g_moh_idx3_spin_enters++;
+            /* Fecha o bucket anterior: janela quente e prova do
+             * gate do logo (frames insuficientes). */
+            if (s_last_sec && sec != s_last_sec) {
+                long prev = s_bucket_cnt[s_last_sec & 15];
+                if (s_bucket_sec[s_last_sec & 15] == s_last_sec &&
+                    prev >= 1000) {
+                    g_moh_idx3_hot_windows++;
+                    if (frames < (unsigned long)s_min_frames) {
+                        g_moh_idx3_gate_blocked++;
+                        if (now - s_gate_log_ms >= 5000) {
+                            s_gate_log_ms = now;
+#ifdef __ANDROID__
+                            moh_bridge_logf(
+                                "[IDX3-GATE] rajada barrada: "
+                                "hot_windows=%ld frames=%lu "
+                                "min_frames=%ld gate_blocked=%ld",
+                                g_moh_idx3_hot_windows, frames,
+                                s_min_frames, g_moh_idx3_gate_blocked);
+#else
+                            fprintf(stderr,
+                                "[IDX3-GATE] rajada barrada: "
+                                "hot_windows=%ld frames=%lu "
+                                "min_frames=%ld gate_blocked=%ld\n",
+                                g_moh_idx3_hot_windows, frames,
+                                s_min_frames, g_moh_idx3_gate_blocked);
+#endif
+                        }
+                    }
+                }
+            }
+            s_last_sec = sec;
+            idx = sec & 15;
+            if (s_bucket_sec[idx] != sec) {
+                s_bucket_sec[idx] = sec;
+                s_bucket_cnt[idx] = 0;
+            }
+            s_bucket_cnt[idx]++;
+            if (s_accum_enters == 0 && s_min_frames == 0) {
+                /* Lote K exato: 1000 enters no bucket de 1 s arma. */
+                if (s_bucket_cnt[idx] >= 1000 &&
+                    now - s_last_arm_ms >= 1000) {
+                    s_last_arm_ms = now;
+                    mcpx_apu_idx3_arm_ondemand(cs_va,
+                                               g_xbox_kernel_caller);
+                }
+            } else if (frames >= (unsigned long)s_min_frames) {
+                long sum = 0;
+                uint32_t oldest_ms = now;
+                int i;
+                if (!s_gate_open_ms)
+                    s_gate_open_ms = now;
+                for (i = 0; i < 16; i++) {
+                    uint32_t bsec = s_bucket_sec[i];
+                    uint32_t bms;
+                    if (!bsec || bsec > sec)
+                        continue;
+                    bms = bsec * 1000;
+                    /* So acumula pos-gate e dentro da janela. */
+                    if (bms + 1000 <= s_gate_open_ms)
+                        continue;
+                    if (now - bms > (uint32_t)s_accum_window_ms)
+                        continue;
+                    sum += s_bucket_cnt[i];
+                    if (bms < oldest_ms)
+                        oldest_ms = bms;
+                }
+                g_moh_idx3_accum = sum;
+                if (sum >= s_accum_enters &&
+                    now - oldest_ms >= (uint32_t)s_accum_span_ms &&
+                    now - s_last_arm_ms >= 1000) {
+                    /* Rearma a cada ~1 s se o spin persistir
+                     * (apu_vp ignora dentro da janela de 5 s). */
+                    s_last_arm_ms = now;
+                    mcpx_apu_idx3_arm_ondemand(cs_va,
+                                               g_xbox_kernel_caller);
+                }
+            }
+        }
+    }
     xbox_RtlEnterCriticalSection(XBOX_TO_NATIVE(cs_va));
     g_eax = 0;
 }
@@ -3139,6 +3288,10 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     context = BRIDGE_MEM32(dpc_va + 16);
     if (!routine)
         return 0;
+    {   /* Lote K: captura ctx DSOUND p/ LIST_POST/IDLE_RETIRE. */
+        extern void mcpx_apu_dpc_ctx_note(uint32_t);
+        mcpx_apu_dpc_ctx_note(context);
+    }
 
     fn = recomp_lookup(routine);
     if (!fn) fn = recomp_lookup_manual(routine);
